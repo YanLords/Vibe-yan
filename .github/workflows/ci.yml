@@ -111,7 +111,7 @@ jobs:
 
       - name: Verify CLI can start
         run: |
-          uv run vibe --help
+          uv run vibeyan --help
           uv run vibe-acp --help
 
       - name: Install ripgrep
@@ -235,9 +235,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
-            vibe=".smoke/Scripts/vibe"
+            vibe=".smoke/Scripts/vibeyan"
           else
-            vibe=".smoke/bin/vibe"
+            vibe=".smoke/bin/vibeyan"
           fi
           "$vibe" --version
 

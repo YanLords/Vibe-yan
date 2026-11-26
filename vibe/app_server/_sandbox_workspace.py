@@ -23,7 +23,7 @@ from mistralai_vibe_local_harness.vibe import (
     SandboxUnavailableError,
     sandbox_path,
 )
-from vibe.core.paths.conventions import AGENTS_MD_FILENAME
+from vibe.core.paths.conventions import INSTRUCTION_FILENAMES
 from vibe.core.system_prompt import (
     GIT_TIMEOUT_MESSAGE,
     GIT_UNAVAILABLE_MESSAGE,
@@ -168,19 +168,16 @@ async def find_sandbox_subdirectory_agents_md(
             checked.update(directories)
         try:
             docs = await asyncio.gather(
-                *(_read_agents_md(sandbox, directory) for directory in directories)
+                *(
+                    _read_instruction_doc(sandbox, directory)
+                    for directory in directories
+                )
             )
         except BaseException:
             if checked is not None:
                 checked.difference_update(directories)
             raise
-        return [
-            (directory, content)
-            for directory, content in reversed(
-                list(zip(directories, docs, strict=True))
-            )
-            if content
-        ]
+        return [doc for doc in reversed(docs) if doc is not None]
     return []
 
 
@@ -236,13 +233,9 @@ async def _root_docs(
         directories.update(dict.fromkeys(reversed(_walk_up(root, stop))))
     unique = list(directories)
     docs = await asyncio.gather(
-        *(_read_agents_md(sandbox, directory) for directory in unique)
+        *(_read_instruction_doc(sandbox, directory) for directory in unique)
     )
-    return [
-        (directory, content)
-        for directory, content in zip(unique, docs, strict=True)
-        if content
-    ]
+    return [doc for doc in docs if doc is not None]
 
 
 def _walk_up(start: Path, stop: Path) -> list[Path]:
@@ -253,15 +246,35 @@ def _walk_up(start: Path, stop: Path) -> list[Path]:
     return directories
 
 
-async def _read_agents_md(sandbox: SandboxAdapter, directory: Path) -> str:
-    path = str(directory / AGENTS_MD_FILENAME)
-    try:
-        raw = await sandbox.read_file(path, AGENTS_MD_MAX_BYTES)
-    except SANDBOX_FAILURES as exc:
-        raise SandboxUnavailableError(f"Sandbox failed to read {path}: {exc}") from exc
-    if raw is None:
-        return ""
-    return decode_safe(raw).text.strip()
+async def _read_instruction_doc(
+    sandbox: SandboxAdapter, directory: Path
+) -> tuple[Path, str] | None:
+    """Highest-precedence non-empty instruction file in *directory*, if any.
+
+    Mirrors the host's lookup: the first name in ``INSTRUCTION_FILENAMES`` that
+    holds content wins, and an empty file counts as absent.
+    """
+
+    # The candidates are read together, so they all reflect the sandbox as it
+    # was when the lookup began: a doc written meanwhile is found by the next
+    # lookup, not half-seen by this one.
+    async def read(path: Path) -> bytes | None:
+        try:
+            return await sandbox.read_file(str(path), AGENTS_MD_MAX_BYTES)
+        except SANDBOX_FAILURES as exc:
+            raise SandboxUnavailableError(
+                f"Sandbox failed to read {path}: {exc}"
+            ) from exc
+
+    paths = [directory / filename for filename in INSTRUCTION_FILENAMES]
+    raws = await asyncio.gather(*(read(path) for path in paths))
+    for path, raw in zip(paths, raws, strict=True):
+        if raw is None:
+            continue
+        text = decode_safe(raw).text.strip()
+        if text:
+            return path, text
+    return None
 
 
 __all__ = [

@@ -46,7 +46,7 @@ The terminal UI is `vibe/cli-rust`. Follow `vibe/cli-rust/AGENTS.md` and the `vi
 
 Always go through `uv` — never invoke bare `python` or `pip`.
 
-- `uv run vibe` / `uv run vibe-acp` — the two entry points.
+- `uv run vibeyan` / `uv run vibe-acp` — the two entry points.
 - `uv run pytest` — full suite (parallel via `pytest-xdist`).
 - `uv run pyright` — strict type check.
 - `uv run ruff check --fix .` and `uv run ruff format .` — run both after every code change and report the files modified.

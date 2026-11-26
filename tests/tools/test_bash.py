@@ -1741,9 +1741,9 @@ class TestDenylistWordBoundary:
         assert isinstance(result, PermissionContext)
         assert result.permission is ToolPermission.NEVER
 
-    def test_vi_does_not_block_vibe(self):
+    def test_vi_does_not_block_vibeyan(self):
         bash_tool = self._make_bash(denylist=["vi"])
-        result = bash_tool.resolve_permission(BashArgs(command="vibe -p hello"))
+        result = bash_tool.resolve_permission(BashArgs(command="vibeyan -p hello"))
         assert result is None or result.permission is not ToolPermission.NEVER
 
     def test_multiword_pattern_still_works(self):

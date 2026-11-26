@@ -370,12 +370,15 @@ def test_fetch_git_status_does_not_execute_malicious_fsmonitor_hook(
 
 
 def test_get_agents_md_section_returns_none_without_docs() -> None:
-    assert get_agents_md_section("", []) is None
-    assert get_agents_md_section("   \n   ", []) is None
+    assert get_agents_md_section(None, []) is None
+    assert get_agents_md_section((Path("/user/AGENTS.md"), "   \n   "), []) is None
 
 
 def test_get_agents_md_section_renders_user_and_project_docs() -> None:
-    section = get_agents_md_section("# User doc", [(Path("/repo"), "# Project doc")])
+    section = get_agents_md_section(
+        (Path("/user/AGENTS.md"), "# User doc"),
+        [(Path("/repo/AGENTS.md"), "# Project doc")],
+    )
     assert section is not None
     assert section.startswith("Codebase and user instructions are shown below.")
     assert "## User instructions" in section
@@ -392,17 +395,18 @@ def test_get_agents_md_section_renders_user_and_project_docs() -> None:
 
 
 def test_get_agents_md_section_renders_project_docs_only() -> None:
-    section = get_agents_md_section("", [(Path("/repo"), "# Project doc")])
+    section = get_agents_md_section(None, [(Path("/repo/CLAUDE.md"), "# Project doc")])
     assert section is not None
     assert "## User instructions" not in section
     assert "## Project instructions (checked into the codebase)" in section
-    assert "Contents of /repo/AGENTS.md" in section
+    # The label names the file that was actually loaded, not always AGENTS.md.
+    assert "Contents of /repo/CLAUDE.md" in section
 
 
 def test_get_agents_md_section_puts_given_project_instructions_first() -> None:
     section = get_agents_md_section(
-        "# User doc",
-        [(Path("/repo"), "# Project doc")],
+        (Path("/user/AGENTS.md"), "# User doc"),
+        [(Path("/repo/AGENTS.md"), "# Project doc")],
         project_instructions="  # Given instructions\n",
     )
     assert section is not None
@@ -416,13 +420,13 @@ def test_get_agents_md_section_puts_given_project_instructions_first() -> None:
 
 
 def test_get_agents_md_section_renders_given_project_instructions_alone() -> None:
-    section = get_agents_md_section("", [], project_instructions="# Given")
+    section = get_agents_md_section(None, [], project_instructions="# Given")
     assert section is not None
     assert "## Project instructions\n\nInstructions for this project:" in section
     assert "## User instructions" not in section
     assert "may or may not be relevant" not in section
     assert section.rstrip().endswith("# Given")
-    assert get_agents_md_section("", [], project_instructions=" \n ") is None
+    assert get_agents_md_section(None, [], project_instructions=" \n ") is None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="owned verifier fixture is POSIX-only")

@@ -5,7 +5,7 @@ from pathlib import Path
 import shlex
 import sys
 
-# Kept intentionally tiny: the `vibe` console script lands here and only execs
+# Kept intentionally tiny: the `vibeyan` console script lands here and only execs
 # the Rust TUI, so it must not import the rest of the Python package.
 
 if sys.platform == "win32":

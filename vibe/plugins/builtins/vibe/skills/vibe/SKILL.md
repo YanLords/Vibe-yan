@@ -14,7 +14,7 @@ the user understand, configure, and troubleshoot their Vibe installation.
 
 For facts not covered here, fetch the README:
 https://github.com/mistralai/mistral-vibe/blob/main/README.md
-It tracks the latest release, so check `vibe --version` before relying on it for
+It tracks the latest release, so check `vibeyan --version` before relying on it for
 anything version-specific. Point the user at
 https://docs.mistral.ai/vibe/code/overview for human-readable docs.
 
@@ -64,14 +64,17 @@ At startup Vibe also removes the former `tool_paths` setting from
 extensions. When a user asks for migration help, inspect the custom tool's
 behavior and replace it with an equivalent skill.
 
-### AGENTS.md Discovery
+### Instruction File Discovery
 
-`AGENTS.md` files provide directory-scoped instructions to the model. At startup,
-Vibe loads `~/.vibe/AGENTS.md` and every `AGENTS.md` from the project root up
-through the trust chain. `AGENTS.md` files in subdirectories are discovered
-lazily: when `read_file` reads a file below the project root, any `AGENTS.md`
-between the file's parent and the project root is injected into
-context.
+Directory-scoped instructions reach the model from the first of
+`AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD` present
+in a directory — the same set other coding agents read, so an existing
+`CLAUDE.md` works unchanged. An empty file counts as absent, so a blank override
+falls through to the file it would replace. At startup Vibe loads the user-level
+file from `~/.vibe/` and every instruction file from the project root up through
+the trust chain. Files in subdirectories are discovered lazily: when `read_file`
+reads a file below the project root, any instruction file between the file's
+parent and the project root is injected into context.
 
 ## Lifecycle: Exit, Update, Version, Resume
 
@@ -166,24 +169,24 @@ session instead, since a running Vibe locks its own files. With
 `UV_SYSTEM_CERTS=true` (uv 0.11+), and printed uv commands carry
 `--system-certs`, unless `UV_SYSTEM_CERTS` or `UV_NATIVE_TLS` is already set;
 the install script defaults to it. Disable via `enable_update_checks
-= false`. Run `vibe update` (equivalent to `vibe --check-upgrade`) to check
+= false`. Run `vibeyan update` (equivalent to `vibeyan --check-upgrade`) to check
 immediately, prompt to install a newer version if one exists, and exit. Initial
 install: `uv tool install --python 3.14 mistral-vibe` (`--python 3.14` keeps uv off
 Python versions the dependencies ship no wheels for yet, such as 3.15).
 
 ### Version
 
-`vibe --version` (or `-v`) prints it and exits. Not shown anywhere in-session.
+`vibeyan --version` (or `-v`) prints it and exits. Not shown anywhere in-session.
 
 ### Resume
 
-- `vibe -c` / `--continue`: the last session used in this terminal in the
+- `vibeyan -c` / `--continue`: the last session used in this terminal in the
   current folder (it moves on a new session's first message, or when a saved
   session is reopened); otherwise the folder's most recent session. Works with
   `-p` too. The terminal is the tty device on macOS/Linux, the console window
   or `WT_SESSION` on Windows; `VIBE_TERMINAL_KEY` overrides it, and an empty
   value means "no terminal" (folder rule only).
-- `vibe --resume [SESSION_ID]`: specific session; without an id, opens the
+- `vibeyan --resume [SESSION_ID]`: specific session; without an id, opens the
   Sessions page once the session is ready.
 - In-session: `←` on an empty prompt, `/sessions`, or `/resume` (alias
   `/continue`) open the Sessions page.
@@ -255,14 +258,14 @@ Vibe checks `~/.vibe/config.toml`, the trusted project `.vibe/config.toml` and
 the active agent profile for settings it does not use: a misspelt key (with the
 closest setting name), a retired setting such as `include_model_info`, or a
 setting with no effect such as `[tools.grep]`. Each one is a warning at startup,
-and `vibe -p` prints it on stderr.
+and `vibeyan -p` prints it on stderr.
 
 To refuse a config with such settings instead, set `strict_config = true` in
 `config.toml` or `VIBE_STRICT_CONFIG=1` in the environment; Vibe then stops with
 the list. `VIBE_STRICT_CONFIG` takes a boolean: `1`, `true`, `yes` or `on` to
 refuse, `0`, `false`, `no` or `off` to warn; any other value is refused too.
 
-`vibe config schema` prints a JSON schema of every setting, including each
+`vibeyan config schema` prints a JSON schema of every setting, including each
 built-in tool's settings, for an editor to validate `config.toml` against.
 
 ### Key Settings
@@ -404,7 +407,21 @@ otel_redaction = "default"
 name = "mistral"
 api_base = "https://api.mistral.ai/v1"
 api_key_env_var = "MISTRAL_API_KEY"
-backend = "mistral"
+backend = "mistral"              # "mistral" = native SDK; "generic" (default) = HTTP
+api_style = "openai"             # picks the path appended to api_base and the auth header:
+                                 #   "openai" (default)  /chat/completions  Authorization: Bearer
+                                 #   "reasoning"         /chat/completions  Authorization: Bearer
+                                 #   "openai-responses"  /responses          Authorization: Bearer
+                                 #   "anthropic"         /v1/messages        x-api-key
+                                 #   "vertex-anthropic"  /v1/messages        Google ADC token
+                                 # api_base is concatenated verbatim, so an "anthropic"
+                                 # provider omits the trailing /v1.
+Provider values are literal — `config.toml` does not expand environment
+variables, so secrets reach a request only through `api_key_env_var`.
+
+Vibe ships OpenCode Go presets (`opencode-go`, `opencode-go-responses`,
+`opencode-go-anthropic`), all keyed by `OPENCODE_API_KEY`. Each model's OpenCode
+Go id doubles as its alias.
 
 [[providers]]
 name = "llamacpp"
@@ -654,35 +671,35 @@ default_approval_policy = "ask"
 Remote MCP servers can be added non-interactively from the shell:
 
 ```bash
-vibe mcp add mistralai \
+vibeyan mcp add mistralai \
   --url https://api.mistral.ai/mcp \
   --transport streamable-http \
   --api-key-env MISTRAL_API_KEY
 
-vibe mcp add linear \
+vibeyan mcp add linear \
   --url https://mcp.linear.app/mcp
 
-vibe mcp remove mistralai
+vibeyan mcp remove mistralai
 ```
 
 Static auth is selected when `--api-key-env` or `--header` is provided.
 Otherwise the server uses OAuth and starts browser login by default. Pass
 `--no-login` to only persist the OAuth configuration. Run
-`vibe mcp add --help` for all supported authentication and timeout options.
-Use `vibe mcp remove <name>` to remove a server from the user configuration;
+`vibeyan mcp add --help` for all supported authentication and timeout options.
+Use `vibeyan mcp remove <name>` to remove a server from the user configuration;
 stored OAuth credentials are deleted when available.
 
-`vibe mcp add NAME --url URL` adds remote servers, including static
+`vibeyan mcp add NAME --url URL` adds remote servers, including static
 authentication with `--api-key-env`, `--api-key-header`, `--api-key-format`,
 and repeatable `--header NAME=VALUE`.
 Add local standard input/output (stdio) servers with
-`vibe mcp add NAME --transport stdio --command COMMAND`, repeatable
+`vibeyan mcp add NAME --transport stdio --command COMMAND`, repeatable
 `--arg VALUE` (use `--arg=-y` for flags), and `--env NAME=VALUE`.
 A string stdio `command` is split into words like a shell line; on native
 Windows a backslash is a path separator, not an escape, so quote a path that
 contains spaces: `command = '"C:\Program Files\tool\tool.exe" --stdio'`.
 Set `--startup-timeout-sec` and `--tool-timeout-sec` for either transport.
-The legacy `vibe mcp add URL --name NAME` form is also accepted.
+The legacy `vibeyan mcp add URL --name NAME` form is also accepted.
 Shell `add` and `remove NAME` update user config without a chat session;
 `remove` is not a slash command.
 
@@ -938,7 +955,7 @@ command = "~/.vibe/hooks/export.sh"
 | `session_start` | When a main session opens. `source`: `startup` (a new session; a session Vibe opened ahead of time counts once its first message is sent), `resume`, `clear` (after `/clear`), `fork` (including a rewind). It runs once the replaced session's `session_end` hooks are done. The user can type at once; the first message waits for the hooks before it reaches the model. Never for subagents. |
 | `session_end` | When a main session closes. `reason`: `exit` (Vibe quits, or Vibe Desktop archives the session or releases it while idle), `clear` (`/clear`), `other` (another session replaced it, or it was deleted). Runs in the background, output ignored, after the session's own `session_start` hooks are stopped if they still run. Not after a crash or a kill. |
 
-**Closing.** When Vibe quits (`/exit`, end of a `vibe -p` run, Vibe Desktop
+**Closing.** When Vibe quits (`/exit`, end of a `vibeyan -p` run, Vibe Desktop
 quitting), it stops the `session_start` hooks still running at once (their
 session is over), then waits for the `session_end` and `notification` hooks
 still running, 2 s at most in all, then stops them. Switching session (`/new`,
@@ -1118,7 +1135,7 @@ will produce ``hook 'guard': guard: refused...`` downstream.
 | `pre_agent` | Block the message: the turn ends, the model never sees it, and the hook's line shows `Blocked the message: <reason>` (or the hook's `system_message`). First deny short-circuits the remaining `pre_agent` hooks. |
 | `pre_tool` | Deny the tool call; `reason` is the tool error returned to the LLM. First deny short-circuits the remaining `pre_tool` hooks for this call. |
 | `post_tool` | Replace `tool_output_text` with `reason`. Pipeline continues; subsequent hooks see the replacement. |
-| `pre_llm` | Do not call the model: the turn ends, `reason` is its answer (what `vibe -p` prints), and the hook's line shows `Stopped the turn: <reason>` (or the hook's `system_message`). First deny short-circuits the remaining `pre_llm` hooks. |
+| `pre_llm` | Do not call the model: the turn ends, `reason` is its answer (what `vibeyan -p` prints), and the hook's line shows `Stopped the turn: <reason>` (or the hook's `system_message`). First deny short-circuits the remaining `pre_llm` hooks. |
 | `post_llm` | Throw the response away (its tools do not run) and ask the model to try again, with `reason` as feedback. First deny short-circuits the remaining `post_llm` hooks. |
 | `post_agent` | Inject `reason` as a retry user message. First deny short-circuits the remaining `post_agent` hooks. |
 
@@ -1202,33 +1219,33 @@ Tool, skill, and agent names support three matching modes:
 ## CLI Parameters
 
 ```
-vibe [PROMPT]                       # Start interactive session with optional prompt
-vibe -p TEXT / --prompt TEXT         # Programmatic mode using `default_agent` and `default_approval_policy`, one-shot, exit. Calls needing approval are denied, so an agent's `[tools.bash] allowlist` limits the shell to those commands
-vibe -p TEXT --auto-approve          # Programmatic mode with all tool calls approved
-vibe -p TEXT --agent lean --yolo      # Lean agent with all tool calls approved
-vibe --agent NAME                   # Select the agent (falls back to `default_agent` config). A policy name still selects that approval policy
-vibe --approval-policy NAME         # Select the approval policy: ask, accept-edits, smart-approve, auto-approve (falls back to `default_approval_policy`, whatever the agent)
-vibe --smart-approve                # Same as --approval-policy smart-approve
-vibe --auto-approve / --yolo         # Approve all tool calls: a new session starts in the auto-approve policy, whatever its agent; a resumed session keeps its policy, every call approved
-vibe --workdir DIR                  # Change working directory
-vibe --worktree NAME                # Create/reuse a git worktree under $VIBE_HOME/worktrees on branch NAME and run inside it. Auto-cleanup only for worktrees Vibe created this run and only after a session started; reused worktrees and attached (pre-existing) branches are kept unless confirmed. -p sessions keep worktrees. Ignored with --setup/--check-upgrade.
-vibe --worktree                     # Same, but Vibe picks an unused name from the prompt (a random slug when there is no prompt) on a vibe/<name> branch, and never reuses an existing worktree. The prompt must precede the flag or follow a `--`, since --worktree otherwise reads it as NAME.
-vibe --add-dir DIR                  # Extra working dir loaded for context (repeatable). Implicitly trusted.
-vibe --trust                        # Trust cwd for this invocation only (not persisted). Skips the trust prompt.
-vibe -c / --continue                # Continue this terminal's last session in cwd, else the latest in cwd
-vibe --resume [SESSION_ID]          # Resume a specific session
-vibe -v / --version                 # Show version
-vibe --setup                        # Run onboarding/setup
-vibe update / vibe --check-upgrade  # Check for a Vibe update now, prompt to install it, and exit
-vibe --max-turns N                  # Max assistant turns (programmatic mode)
-vibe --max-price DOLLARS            # Max cumulative run cost, root + subagents; models priced 0 are free (programmatic mode)
-vibe --max-tokens N                 # Max cumulative run tokens, root + subagents (programmatic mode)
-vibe --system-prompt-file PATH      # Replace Vibe's own system prompt instructions with PATH's text (programmatic mode)
-vibe --model ALIAS                  # Model alias for this new session, not saved
-vibe --thinking LEVEL               # Thinking level of the session's model, not saved
-vibe --enabled-tools TOOL           # Enable specific tools (repeatable)
-vibe --disabled-tools TOOL          # Disable specific tools (repeatable)
-vibe --output text|json|streaming   # Output format (programmatic mode)
+vibeyan [PROMPT]                       # Start interactive session with optional prompt
+vibeyan -p TEXT / --prompt TEXT         # Programmatic mode using `default_agent` and `default_approval_policy`, one-shot, exit. Calls needing approval are denied, so an agent's `[tools.bash] allowlist` limits the shell to those commands
+vibeyan -p TEXT --auto-approve          # Programmatic mode with all tool calls approved
+vibeyan -p TEXT --agent lean --yolo      # Lean agent with all tool calls approved
+vibeyan --agent NAME                   # Select the agent (falls back to `default_agent` config). A policy name still selects that approval policy
+vibeyan --approval-policy NAME         # Select the approval policy: ask, accept-edits, smart-approve, auto-approve (falls back to `default_approval_policy`, whatever the agent)
+vibeyan --smart-approve                # Same as --approval-policy smart-approve
+vibeyan --auto-approve / --yolo         # Approve all tool calls: a new session starts in the auto-approve policy, whatever its agent; a resumed session keeps its policy, every call approved
+vibeyan --workdir DIR                  # Change working directory
+vibeyan --worktree NAME                # Create/reuse a git worktree under $VIBE_HOME/worktrees on branch NAME and run inside it. Auto-cleanup only for worktrees Vibe created this run and only after a session started; reused worktrees and attached (pre-existing) branches are kept unless confirmed. -p sessions keep worktrees. Ignored with --setup/--check-upgrade.
+vibeyan --worktree                     # Same, but Vibe picks an unused name from the prompt (a random slug when there is no prompt) on a vibe/<name> branch, and never reuses an existing worktree. The prompt must precede the flag or follow a `--`, since --worktree otherwise reads it as NAME.
+vibeyan --add-dir DIR                  # Extra working dir loaded for context (repeatable). Implicitly trusted.
+vibeyan --trust                        # Trust cwd for this invocation only (not persisted). Skips the trust prompt.
+vibeyan -c / --continue                # Continue this terminal's last session in cwd, else the latest in cwd
+vibeyan --resume [SESSION_ID]          # Resume a specific session
+vibeyan -v / --version                 # Show version
+vibeyan --setup                        # Run onboarding/setup
+vibeyan update / vibeyan --check-upgrade  # Check for a Vibe update now, prompt to install it, and exit
+vibeyan --max-turns N                  # Max assistant turns (programmatic mode)
+vibeyan --max-price DOLLARS            # Max cumulative run cost, root + subagents; models priced 0 are free (programmatic mode)
+vibeyan --max-tokens N                 # Max cumulative run tokens, root + subagents (programmatic mode)
+vibeyan --system-prompt-file PATH      # Replace Vibe's own system prompt instructions with PATH's text (programmatic mode)
+vibeyan --model ALIAS                  # Model alias for this new session, not saved
+vibeyan --thinking LEVEL               # Thinking level of the session's model, not saved
+vibeyan --enabled-tools TOOL           # Enable specific tools (repeatable)
+vibeyan --disabled-tools TOOL          # Disable specific tools (repeatable)
+vibeyan --output text|json|streaming   # Output format (programmatic mode)
 ```
 
 Programmatic mode never prompts for approval: a tool call that needs it is
@@ -1388,9 +1405,9 @@ session's model.
   repeatable `--scope <scope>`, `--transport <http|streamable-http>`,
   `--no-login`, and `--allow-insecure-http` (permit a plaintext `http://` URL on
   a non-localhost host such as a LAN server). Starts OAuth login by default.
-  OAuth-only; use `vibe mcp add <name> --url <url> --api-key-env <var>` for
+  OAuth-only; use `vibeyan mcp add <name> --url <url> --api-key-env <var>` for
   API-key/static auth.
-- `vibe mcp remove <name>` - Remove an MCP server from the user configuration
+- `vibeyan mcp remove <name>` - Remove an MCP server from the user configuration
   and delete its stored OAuth credentials when available.
 - `/mcp status` - Display MCP auth state (`ok`, `needs_auth`, `static`, `stdio`)
 - `/mcp login <alias>` - Start OAuth login for an MCP server
@@ -1444,7 +1461,7 @@ session's model.
   accept, `q` quit.
 - `/branch` (alias `/fork`) - Fork the current conversation into a new resumable
   session, leaving this session unchanged. A panel in place of the input shows
-  the `vibe --resume <id>` command that resumes the copy; `Esc` or `Enter`
+  the `vibeyan --resume <id>` command that resumes the copy; `Esc` or `Enter`
   closes it. While the agent is working, the copy stops before the running
   turn, so during the first turn it is empty. After an automatic compaction
   during the turn, `/branch` is refused until the turn ends.
@@ -1494,7 +1511,7 @@ session's model.
 - `/goal [<objective>|edit|pause|resume|clear]` - Give the session a durable
   goal that Vibe keeps working on, turn after turn, until it is done, e.g.
   `/goal make every test in tests/api pass`. Unified Harness only; not
-  available in programmatic mode (`vibe -p`) or `vibe-acp`.
+  available in programmatic mode (`vibeyan -p`) or `vibe-acp`.
   - `/goal <objective>` sets the goal (4,000 characters at most; point to a
     file for a longer specification). Bare `/goal` opens a detail panel.
     `/goal edit` edits the objective and the token budget (e.g. `200k`, or

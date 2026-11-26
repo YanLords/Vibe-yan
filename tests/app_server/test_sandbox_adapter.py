@@ -20,6 +20,12 @@ import pytest
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
+
+def _looked_up(reads: list[str]) -> list[str]:
+    """The directories the reads looked in: sorted, each once."""
+    return sorted({str(Path(read).parent) for read in reads})
+
+
 from mistralai_vibe_local_harness.protocol import (
     RustHookToolCall,
     RustPostToolCallHookInput,
@@ -188,7 +194,7 @@ async def test_the_agents_md_hook_reads_subdirectory_docs_through_the_adapter(
     assert sandbox_first == host_first
     assert SUB_DOC in sandbox_first[-1]
     assert host_second == sandbox_second == ["first note"]
-    assert sandbox.reads == [str(project / "sub" / "AGENTS.md")]
+    assert _looked_up(sandbox.reads) == [str(project / "sub")]
 
 
 @pytest.mark.parametrize(
@@ -233,7 +239,8 @@ async def test_the_agents_md_hook_looks_in_each_sandbox_directory_once(
         cwd=project, roots=(project,), sandbox=sandbox
     )
     context = HookContext(config=config, messages=(), session_id="sandbox")
-    pkg_doc, mod_doc = str(project / "pkg" / "AGENTS.md"), str(deep / "AGENTS.md")
+    pkg_dir = str(project / "pkg")
+    mod_dir = str(deep)
 
     # Do
     for read in ("pkg/mod/a.py", "pkg/mod/b.py", "pkg/mod/a.py", "pkg/x.py"):
@@ -260,11 +267,11 @@ async def test_the_agents_md_hook_looks_in_each_sandbox_directory_once(
     lookups_after_command = sandbox.reads[seen:]
 
     # Assert
-    assert sorted(first_lookups) == [pkg_doc, mod_doc]
-    assert lookups_after_write == [mod_doc]
+    assert _looked_up(first_lookups) == sorted([pkg_dir, mod_dir])
+    assert _looked_up(lookups_after_write) == [mod_dir]
     assert len(after_write) == 1 and "# Module rules" in after_write[0]
     assert lookups_after_other_command == []
-    assert sorted(lookups_after_command) == [pkg_doc, mod_doc]
+    assert _looked_up(lookups_after_command) == sorted([pkg_dir, mod_dir])
     assert len(after_command) == 1 and "# Package rules" in after_command[0]
     assert "# Module rules" not in after_command[0]
 
@@ -339,7 +346,7 @@ async def test_a_doc_written_while_its_directory_is_read_is_looked_up_again(
     second_appended = _appended(await hook(_read_input("pkg/a.py"), context))
 
     # Assert
-    assert sandbox.reads == [str(doc), str(doc)]
+    assert _looked_up(sandbox.reads) == [str(doc.parent)]
     assert first_appended == []
     assert len(second_appended) == 1 and "# Package rules" in second_appended[0]
 

@@ -15,9 +15,9 @@ import tomllib
 import tomli_w
 
 from vibe.core.paths import (
-    AGENTS_MD_FILENAME,
     SCRATCH_DIR,
     TRUSTED_FOLDERS_FILE,
+    find_instruction_file,
     find_local_config_dirs,
 )
 from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
@@ -47,13 +47,9 @@ class WorkspaceTrustPrompt:
     repo_explicitly_untrusted: bool
 
 
-def has_agents_md_file(path: Path) -> bool:
-    agents_md = path / AGENTS_MD_FILENAME
-    try:
-        return agents_md.is_file()
-    except OSError as e:
-        logger.warning("Skipping unreadable path=%s: %s", agents_md, e)
-        return False
+def has_instruction_file(path: Path) -> bool:
+    """True when *path* holds an instruction file Vibe would load."""
+    return find_instruction_file(path) is not None
 
 
 def _is_git_repo_root(path: Path) -> bool:
@@ -85,8 +81,8 @@ def find_trustable_files(path: Path) -> list[str]:
     resolved = path.resolve()
     found: list[str] = []
 
-    if has_agents_md_file(path):
-        found.append(AGENTS_MD_FILENAME)
+    if instruction_file := find_instruction_file(path):
+        found.append(instruction_file.name)
 
     for config_dir in find_local_config_dirs(path).config_dirs:
         label = f"{config_dir.relative_to(resolved)}/"
@@ -101,7 +97,7 @@ def find_repo_trustable_files_for_cwd(cwd: Path, repo_root: Path | None) -> list
 
     Includes:
     - all trustable files at ``repo_root``
-    - all ``AGENTS.md`` files on ancestors between ``cwd`` and ``repo_root``
+    - all instruction files on ancestors between ``cwd`` and ``repo_root``
     """
     if repo_root is None:
         return []
@@ -115,10 +111,8 @@ def find_repo_trustable_files_for_cwd(cwd: Path, repo_root: Path | None) -> list
 
     current = resolved_cwd.parent
     while current != resolved_repo_root:
-        if has_agents_md_file(current):
-            relative_path = (current / AGENTS_MD_FILENAME).relative_to(
-                resolved_repo_root
-            )
+        if instruction_file := find_instruction_file(current):
+            relative_path = instruction_file.relative_to(resolved_repo_root)
             found.add(relative_path.as_posix())
         current = current.parent
 

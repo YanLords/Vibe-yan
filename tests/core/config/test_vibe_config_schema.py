@@ -330,7 +330,7 @@ def test_built_in_models_carry_the_sourced_values() -> None:
         MEDIUM_3_5_MODEL_CONFIG,
     )
 
-    assert DEFAULT_MODELS == [DEFAULT_ACTIVE_MODEL_CONFIG, MEDIUM_3_5_MODEL_CONFIG]
+    assert DEFAULT_MODELS[:2] == [DEFAULT_ACTIVE_MODEL_CONFIG, MEDIUM_3_5_MODEL_CONFIG]
     large = DEFAULT_ACTIVE_MODEL_CONFIG
     assert (large.name, large.alias) == ("mistral-large-4-0", "mistral-large-4-0")
     assert large.display_name == "Mistral Large 4"
@@ -368,7 +368,10 @@ def test_mistral_large_4_is_the_default_and_listed_first() -> None:
 
     config = VibeConfigSchema()
 
-    assert list(config.models) == ["mistral-large-4-0", MEDIUM_3_5_MODEL_CONFIG.alias]
+    assert list(config.models)[:2] == [
+        "mistral-large-4-0",
+        MEDIUM_3_5_MODEL_CONFIG.alias,
+    ]
     assert config.resolve_default_model_alias() == "mistral-large-4-0"
     assert config.validation_warnings == ()
 

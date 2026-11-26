@@ -9,7 +9,6 @@ import subprocess
 import threading
 from typing import TYPE_CHECKING
 
-from vibe.core.paths import VIBE_HOME
 from vibe.core.prompts import UtilityPrompt
 from vibe.core.utils import WindowsShellKind, is_windows, resolve_windows_shell
 from vibe.utils.paths import to_git_bash_path
@@ -276,16 +275,17 @@ def get_commit_signature_section() -> str:
 
 
 def get_agents_md_section(
-    user_doc: str,
+    user_doc: tuple[Path, str] | None,
     project_docs: list[tuple[Path, str]],
     *,
     project_instructions: str | None = None,
 ) -> str | None:
-    """Render user-level and project AGENTS.md docs as one prompt section.
+    """Render user-level and project instruction docs as one prompt section.
 
-    ``user_doc`` is the user-level doc from ``$VIBE_HOME/AGENTS.md``;
-    ``project_docs`` are ``(directory, content)`` pairs ordered outermost-first
-    from each open project root up to its trust root. ``project_instructions``,
+    ``user_doc`` is the user-level ``(instruction_file, content)`` pair from
+    ``$VIBE_HOME``; ``project_docs`` are ``(instruction_file, content)`` pairs
+    ordered outermost-first from each open project root up to its trust root.
+    ``project_instructions``,
     given by whoever started the session rather than read from a file, come
     first among the project instructions, so a project doc outranks them as a
     doc closer to the working directory outranks one further out. Returns
@@ -293,9 +293,10 @@ def get_agents_md_section(
     entirely.
     """
     doc_sections: list[str] = []
-    if user_doc.strip():
+    if user_doc is not None and user_doc[1].strip():
+        user_path, user_content = user_doc
         doc_sections.append(
-            f"## User instructions\n\nContents of {VIBE_HOME.path}/AGENTS.md (user-level instructions):\n\n{user_doc.strip()}"
+            f"## User instructions\n\nContents of {user_path} (user-level instructions):\n\n{user_content.strip()}"
         )
     given = (project_instructions or "").strip()
     if given:
@@ -304,10 +305,8 @@ def get_agents_md_section(
         )
     elif project_docs:
         doc_sections.append("## Project instructions (checked into the codebase)")
-    for doc_dir, doc_content in project_docs:
-        doc_sections.append(
-            f"Contents of {doc_dir}/AGENTS.md:\n\n{doc_content.strip()}"
-        )
+    for doc_path, doc_content in project_docs:
+        doc_sections.append(f"Contents of {doc_path}:\n\n{doc_content.strip()}")
     if not doc_sections:
         return None
     template = UtilityPrompt.AGENTS_DOC.read()

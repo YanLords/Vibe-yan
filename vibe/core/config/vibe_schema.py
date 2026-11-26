@@ -211,6 +211,103 @@ def load_dotenv_values(
             record_env_value_origin(key, value, EnvValueOrigin.VIBE_HOME_ENV_FILE)
 
 
+# OpenCode Go (https://opencode.ai/docs/go/) serves one subscription catalogue
+# over three API families under a single key. ``ProviderConfig`` carries a single
+# ``api_style``, so each family needs its own provider entry.
+OPENCODE_GO_API_KEY_ENV_VAR = "OPENCODE_API_KEY"
+OPENCODE_GO_BASE_URL = "https://opencode.ai/zen/go/v1"
+# The Anthropic adapter appends ``/v1/messages`` itself, so its base drops /v1.
+OPENCODE_GO_ANTHROPIC_BASE_URL = "https://opencode.ai/zen/go"
+
+# (alias, display_name, input_price, output_price, cached_input_price), in USD
+# per million tokens. Aliases double as the API model ids.
+type _OpencodeGoModelRow = tuple[str, str, float, float, float]
+
+_OPENCODE_GO_CHAT_MODELS: tuple[_OpencodeGoModelRow, ...] = (
+    ("glm-5.3-flash", "GLM-5.3-Flash", 0.15, 0.50, 0.03),
+    ("glm-5.3", "GLM-5.3", 1.40, 4.40, 0.26),
+    ("glm-5.2", "GLM-5.2", 1.40, 4.40, 0.26),
+    ("kimi-k3", "Kimi K3", 3.00, 15.00, 0.30),
+    ("kimi-k2.7-code", "Kimi K2.7 Code", 0.95, 4.00, 0.19),
+    ("kimi-k2.6", "Kimi K2.6", 0.95, 4.00, 0.16),
+    ("longcat-2.0", "LongCat-2.0", 0.30, 1.20, 0.006),
+    ("longcat-2.5-preview-free", "LongCat 2.5 Preview Free", 0.0, 0.0, 0.0),
+    ("deepseek-v4.1-flash", "DeepSeek V4.1 Flash", 0.15, 0.60, 0.003),
+    ("deepseek-v4-pro", "DeepSeek V4 Pro", 0.66, 1.98, 0.022),
+    ("deepseek-v4-flash", "DeepSeek V4 Flash", 0.15, 0.60, 0.003),
+    ("deepseek-v4-flash-vision-exp", "DeepSeek V4 Flash Vision Exp", 0.15, 0.60, 0.003),
+    ("mimo-v2.6-flash", "MiMo-V2.6-Flash", 0.14, 0.28, 0.0028),
+    ("mimo-v2.6-pro", "MiMo-V2.6-Pro", 0.435, 0.87, 0.003625),
+    ("mimo-v2.5", "MiMo-V2.5", 0.14, 0.28, 0.0028),
+    ("mimo-v2.5-pro", "MiMo-V2.5-Pro", 0.435, 0.87, 0.003625),
+    ("hy4-preview", "Hy4 preview", 0.834, 2.501, 0.042),
+    ("hy3", "Hy3", 0.14, 0.58, 0.035),
+    ("space-bunny-free", "Space Bunny Free", 0.0, 0.0, 0.0),
+)
+
+_OPENCODE_GO_RESPONSES_MODELS: tuple[_OpencodeGoModelRow, ...] = (
+    ("grok-4.7", "Grok 4.7", 2.00, 6.00, 0.50),
+    ("grok-4.6", "Grok 4.6", 2.00, 6.00, 0.50),
+    ("gpt-6-luna", "GPT 6 Luna", 0.10, 0.50, 0.01),
+    ("gpt-5.6-luna", "GPT 5.6 Luna", 0.20, 1.20, 0.02),
+    ("muse-spark-1.3-contributor", "Muse Spark 1.3 Contributor", 0.10, 0.20, 0.002),
+    ("muse-spark-1.2-contributor", "Muse Spark 1.2 Contributor", 0.10, 0.20, 0.002),
+)
+
+_OPENCODE_GO_ANTHROPIC_MODELS: tuple[_OpencodeGoModelRow, ...] = (
+    ("minimax-m3", "MiniMax M3", 0.30, 1.20, 0.06),
+    ("minimax-m2.7", "MiniMax M2.7", 0.30, 1.20, 0.06),
+    ("qwen3.8-max", "Qwen3.8 Max", 2.00, 6.00, 0.25),
+    ("qwen3.8-flash", "Qwen3.8 Flash", 0.15, 0.47, 0.016),
+    ("qwen3.7-plus", "Qwen3.7 Plus", 0.40, 1.60, 0.04),
+)
+
+# Only the model the catalogue marks as vision-capable claims image support.
+_OPENCODE_GO_VISION_ALIASES = frozenset({"deepseek-v4-flash-vision-exp"})
+
+_OPENCODE_GO_FAMILIES: tuple[
+    tuple[str, str, str, tuple[_OpencodeGoModelRow, ...]], ...
+] = (
+    ("opencode-go", OPENCODE_GO_BASE_URL, "openai", _OPENCODE_GO_CHAT_MODELS),
+    (
+        "opencode-go-responses",
+        OPENCODE_GO_BASE_URL,
+        "openai-responses",
+        _OPENCODE_GO_RESPONSES_MODELS,
+    ),
+    (
+        "opencode-go-anthropic",
+        OPENCODE_GO_ANTHROPIC_BASE_URL,
+        "anthropic",
+        _OPENCODE_GO_ANTHROPIC_MODELS,
+    ),
+)
+
+OPENCODE_GO_PROVIDERS = [
+    ProviderConfig(
+        name=name,
+        api_base=api_base,
+        api_key_env_var=OPENCODE_GO_API_KEY_ENV_VAR,
+        api_style=api_style,
+    )
+    for name, api_base, api_style, _ in _OPENCODE_GO_FAMILIES
+]
+
+OPENCODE_GO_MODELS = [
+    ModelConfig(
+        name=alias,
+        provider=provider,
+        alias=alias,
+        display_name=display_name,
+        input_price=input_price,
+        output_price=output_price,
+        cached_input_price=cached_input_price,
+        supports_images=alias in _OPENCODE_GO_VISION_ALIASES,
+    )
+    for provider, _, _, family in _OPENCODE_GO_FAMILIES
+    for (alias, display_name, input_price, output_price, cached_input_price) in family
+]
+
 DEFAULT_PROVIDERS = [
     ProviderConfig(
         name="mistral",
@@ -225,6 +322,7 @@ DEFAULT_PROVIDERS = [
         api_base="http://127.0.0.1:8080/v1",
         api_key_env_var="",  # NOTE: if you wish to use --api-key in llama-server, change this value
     ),
+    *OPENCODE_GO_PROVIDERS,
 ]
 
 DEFAULT_ACTIVE_MODEL_CONFIG = ModelConfig(
@@ -258,7 +356,11 @@ MEDIUM_3_5_MODEL_CONFIG = ModelConfig(
     max_context_length=262144,  # 256k window per the model card
 )
 
-DEFAULT_MODELS = [DEFAULT_ACTIVE_MODEL_CONFIG, MEDIUM_3_5_MODEL_CONFIG]
+DEFAULT_MODELS = [
+    DEFAULT_ACTIVE_MODEL_CONFIG,
+    MEDIUM_3_5_MODEL_CONFIG,
+    *OPENCODE_GO_MODELS,
+]
 
 # Sentinel ``active_model`` value meaning "not pinned": the config resolves it to
 # the default model (see ``get_active_model``). Kept distinct from pinning the

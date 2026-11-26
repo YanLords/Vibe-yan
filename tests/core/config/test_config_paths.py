@@ -319,7 +319,7 @@ class TestLoadProjectDocs:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.load_project_docs()
         assert len(docs) == 1
-        assert docs[0] == (tmp_path.resolve(), "# Root doc")
+        assert docs[0] == (tmp_path.resolve() / "AGENTS.md", "# Root doc")
 
     def test_walks_up_to_trust_root(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -336,8 +336,8 @@ class TestLoadProjectDocs:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.load_project_docs()
         # outermost first
-        assert docs[0] == (tmp_path.resolve(), "# Root")
-        assert docs[-1] == (child.resolve(), "# Child")
+        assert docs[0] == (tmp_path.resolve() / "AGENTS.md", "# Root")
+        assert docs[-1] == (child.resolve() / "AGENTS.md", "# Child")
 
     def test_skips_dirs_without_agents_md(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -354,7 +354,7 @@ class TestLoadProjectDocs:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.load_project_docs()
         assert len(docs) == 1
-        assert docs[0] == (tmp_path.resolve(), "# Root")
+        assert docs[0] == (tmp_path.resolve() / "AGENTS.md", "# Root")
 
     def test_stops_at_trust_root_boundary(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -373,7 +373,7 @@ class TestLoadProjectDocs:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.load_project_docs()
         assert len(docs) == 1
-        assert docs[0][0] == trust_root.resolve()
+        assert docs[0][0] == trust_root.resolve() / "AGENTS.md"
 
     def test_returns_empty_when_trust_root_not_ancestor(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -403,6 +403,35 @@ class TestLoadProjectDocs:
         (tmp_path / "AGENTS.md").write_text("   \n  ", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user", "project"))
         assert mgr.load_project_docs() == []
+
+    def test_loads_claude_md_when_no_agents_md(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(
+            trusted_folders_manager, "find_trust_root", lambda _: tmp_path.resolve()
+        )
+        (tmp_path / "CLAUDE.md").write_text("# Claude doc", encoding="utf-8")
+        mgr = HarnessFilesManager(sources=("user", "project"))
+        docs = mgr.load_project_docs()
+        assert len(docs) == 1
+        assert docs[0] == (tmp_path.resolve() / "CLAUDE.md", "# Claude doc")
+
+    def test_agents_override_wins_in_the_same_directory(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: True)
+        monkeypatch.setattr(
+            trusted_folders_manager, "find_trust_root", lambda _: tmp_path.resolve()
+        )
+        (tmp_path / "AGENTS.md").write_text("# Base", encoding="utf-8")
+        (tmp_path / "AGENTS.override.md").write_text("# Override", encoding="utf-8")
+        mgr = HarnessFilesManager(sources=("user", "project"))
+        docs = mgr.load_project_docs()
+        assert len(docs) == 1
+        assert docs[0] == (tmp_path.resolve() / "AGENTS.override.md", "# Override")
 
 
 class TestFindSubdirectoryAgentsMd:
@@ -469,7 +498,7 @@ class TestFindSubdirectoryAgentsMd:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.find_subdirectory_agents_md(target)
         assert len(docs) == 1
-        assert docs[0] == (sub.resolve(), "# Sub instructions")
+        assert docs[0] == (sub.resolve() / "AGENTS.md", "# Sub instructions")
 
     def test_returns_multiple_agents_md_outermost_first(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -486,8 +515,8 @@ class TestFindSubdirectoryAgentsMd:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.find_subdirectory_agents_md(target)
         assert len(docs) == 2
-        assert docs[0] == (outer.resolve(), "# Outer")
-        assert docs[1] == (inner.resolve(), "# Inner")
+        assert docs[0] == (outer.resolve() / "AGENTS.md", "# Outer")
+        assert docs[1] == (inner.resolve() / "AGENTS.md", "# Inner")
 
     def test_skips_dirs_without_agents_md(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -504,7 +533,7 @@ class TestFindSubdirectoryAgentsMd:
         mgr = HarnessFilesManager(sources=("user", "project"))
         docs = mgr.find_subdirectory_agents_md(target)
         assert len(docs) == 1
-        assert docs[0] == (inner.resolve(), "# Inner")
+        assert docs[0] == (inner.resolve() / "AGENTS.md", "# Inner")
 
     def test_ignores_empty_agents_md(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -604,23 +633,32 @@ class TestProjectSkillsDirs:
 
 
 class TestLoadUserDoc:
-    def test_returns_empty_when_user_not_in_sources(self) -> None:
+    def test_returns_none_when_user_not_in_sources(self) -> None:
         mgr = HarnessFilesManager(sources=("project",))
-        assert mgr.load_user_doc() == ""
+        assert mgr.load_user_doc() is None
 
-    def test_returns_empty_when_file_does_not_exist(self) -> None:
+    def test_returns_none_when_file_does_not_exist(self) -> None:
         mgr = HarnessFilesManager(sources=("user",))
-        assert mgr.load_user_doc() == ""
+        assert mgr.load_user_doc() is None
 
-    def test_returns_file_content_when_file_exists(self, config_dir: Path) -> None:
+    def test_returns_file_and_content_when_file_exists(self, config_dir: Path) -> None:
         (config_dir / "AGENTS.md").write_text("# User instructions", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user",))
-        assert mgr.load_user_doc() == "# User instructions"
+        assert mgr.load_user_doc() == (config_dir / "AGENTS.md", "# User instructions")
 
-    def test_returns_empty_string_for_whitespace_only_file(
-        self, config_dir: Path
-    ) -> None:
-        # load_user_doc strips — consistent with _collect_agents_md
+    def test_returns_none_for_whitespace_only_file(self, config_dir: Path) -> None:
+        # An empty file counts as absent — consistent with _collect_agents_md
         (config_dir / "AGENTS.md").write_text("   \n  ", encoding="utf-8")
         mgr = HarnessFilesManager(sources=("user",))
-        assert mgr.load_user_doc() == ""
+        assert mgr.load_user_doc() is None
+
+    def test_prefers_claude_md_when_no_agents_md(self, config_dir: Path) -> None:
+        (config_dir / "CLAUDE.md").write_text("# Claude", encoding="utf-8")
+        mgr = HarnessFilesManager(sources=("user",))
+        assert mgr.load_user_doc() == (config_dir / "CLAUDE.md", "# Claude")
+
+    def test_empty_override_falls_through_to_agents_md(self, config_dir: Path) -> None:
+        (config_dir / "AGENTS.md").write_text("# Base", encoding="utf-8")
+        (config_dir / "AGENTS.override.md").write_text("", encoding="utf-8")
+        mgr = HarnessFilesManager(sources=("user",))
+        assert mgr.load_user_doc() == (config_dir / "AGENTS.md", "# Base")

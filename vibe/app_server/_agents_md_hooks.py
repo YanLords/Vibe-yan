@@ -60,7 +60,7 @@ from mistralai_vibe_local_harness.vibe import (
 )
 from vibe.app_server._worktree_session import session_harness_files
 from vibe.core.config.harness_files import HarnessFilesManager
-from vibe.core.paths.conventions import AGENTS_MD_FILENAME
+from vibe.core.paths.conventions import INSTRUCTION_FILENAMES
 from vibe.utils import VIBE_WARNING_TAG
 
 if TYPE_CHECKING:
@@ -75,10 +75,17 @@ _WRITE_TOOL_PATH_ARGUMENTS = {
     "file_system.edit": "file_path",
 }
 
-_AGENTS_MD_SECTION = "Contents of {directory}/AGENTS.md (project instructions for this directory):\n\n{content}"
+_AGENTS_MD_SECTION = (
+    "Contents of {path} (project instructions for this directory):\n\n{content}"
+)
 
 # Each session workspace's access roots, by its cwd and roots: subagents share the workspace.
 _ACCESS_ROOTS: dict[tuple[Path, tuple[Path, ...]], tuple[Path, ...]] = {}
+
+
+_INSTRUCTION_NAMES_CASEFOLDED = frozenset(
+    name.casefold() for name in INSTRUCTION_FILENAMES
+)
 
 
 def register_access_roots(
@@ -156,13 +163,15 @@ def _forget_changed_lookups(
         if not isinstance(raw_path, str) or not raw_path.strip():
             return
         path = sandbox_path(raw_path.strip(), cwd=context.config.workspace.cwd)
-        if path.name.casefold() == AGENTS_MD_FILENAME.casefold():
+        if path.name.casefold() in _INSTRUCTION_NAMES_CASEFOLDED:
             checked.discard(path.parent)
         return
     if call.name != _BASH_TOOL_NAME:
         return
     command = call.arguments.get("command")
-    if isinstance(command, str) and AGENTS_MD_FILENAME.casefold() in command.casefold():
+    if isinstance(command, str) and any(
+        name.casefold() in command.casefold() for name in INSTRUCTION_FILENAMES
+    ):
         checked.clear()
 
 
@@ -219,16 +228,16 @@ def agents_md_hook(harness_files: HarnessFilesManager) -> PostToolCallHookHandle
             return _passthrough(tool_result)
         session_injected = injected.setdefault(session_key, set())
         new_docs = [
-            (directory, content)
-            for key, directory, content in keyed
+            (path, content)
+            for key, path, content in keyed
             if key not in session_injected
         ]
         if not new_docs:
             return _passthrough(tool_result)
         session_injected.update(key for key, _, _ in keyed)
         sections = "\n\n".join(
-            _AGENTS_MD_SECTION.format(directory=directory, content=content.strip())
-            for directory, content in new_docs
+            _AGENTS_MD_SECTION.format(path=path, content=content.strip())
+            for path, content in new_docs
         )
         text = f"<{VIBE_WARNING_TAG}>\n{sections}\n</{VIBE_WARNING_TAG}>"
         return RustPostToolCallHookResult(

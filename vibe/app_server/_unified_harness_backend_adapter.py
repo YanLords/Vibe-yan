@@ -935,7 +935,7 @@ from vibe.core.telemetry.types import AttachmentKind, LaunchContext
 from vibe.core.tools.builtins.skill import already_loaded_message, skill_content_marker
 from vibe.core.trusted_folders import (
     TrustedFoldersManager,
-    has_agents_md_file,
+    has_instruction_file,
     is_in_scratch_dir,
 )
 from vibe.core.types import (
@@ -16031,7 +16031,7 @@ class UnifiedHarnessBackendAdapter(  # noqa: PLR0904 - implements app-server ses
         """
         config = self._context.config_orchestrator.config
         self._telemetry.send_new_session(
-            has_agents_md=has_agents_md_file(self._cwd_path()),
+            has_agents_md=has_instruction_file(self._cwd_path()),
             nb_skills=len(self._runtime.skills),
             nb_mcp_servers=len(config.mcp_servers),
             nb_models=len(config.models),

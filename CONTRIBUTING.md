@@ -125,7 +125,7 @@ Logs are written to `~/.vibe/logs/vibe.log` by default. Control logging via envi
 Example:
 
 ```bash
-LOG_LEVEL=DEBUG uv run vibe
+LOG_LEVEL=DEBUG uv run vibeyan
 ```
 
 #### Runtime log level

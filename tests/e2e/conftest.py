@@ -85,7 +85,7 @@ def spawned_vibe_process(request: pytest.FixtureRequest) -> SpawnedVibeFactory:
         arguments = ["--workdir", str(workdir), *(extra_args or [])]
         child = pexpect.spawn(
             "uv",
-            ["run", "--no-sync", "vibe", *arguments],
+            ["run", "--no-sync", "vibeyan", *arguments],
             cwd=str(TESTS_ROOT.parent),
             env=cast("os._Environ[str]", env),
             encoding="utf-8",

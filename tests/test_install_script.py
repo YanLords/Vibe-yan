@@ -50,11 +50,11 @@ case "$*" in
     ;;
   "tool install --python cpython-3.14+gil --force mistral-vibe"|"tool upgrade --python cpython-3.14+gil mistral-vibe")
     mkdir -p "$tool_bin_dir"
-    cat >"$tool_bin_dir/vibe" <<'VIBE'
+    cat >"$tool_bin_dir/vibeyan" <<'VIBE'
 #!/usr/bin/env bash
 exit 0
 VIBE
-    chmod +x "$tool_bin_dir/vibe"
+    chmod +x "$tool_bin_dir/vibeyan"
     cat >"$tool_bin_dir/vibe-acp" <<'VIBE_ACP'
 #!/usr/bin/env bash
 exit 0
@@ -178,7 +178,8 @@ def test_install_reports_missing_path_for_uv_tool_bin(tmp_path: Path) -> None:
 
     assert result.returncode == 1
     assert (
-        "Your PATH does not include the folder that contains 'vibe'." in result.stderr
+        "Your PATH does not include the folder that contains 'vibeyan'."
+        in result.stderr
     )
     assert f'export PATH="{uv_bin_dir}:$PATH"' in result.stderr
     assert (
@@ -204,18 +205,18 @@ def test_install_succeeds_when_uv_bin_dir_is_already_on_path(tmp_path: Path) -> 
 
     assert result.returncode == 0
     assert "Installation completed successfully!" in result.stdout
-    assert (fake_bin / "vibe").exists()
+    assert (fake_bin / "vibeyan").exists()
     assert (fake_bin / "vibe-acp").exists()
 
 
-def test_install_fails_when_vibe_not_in_uv_tool_dir(tmp_path: Path) -> None:
-    """Covers the fallback error when uv tool dir doesn't contain a vibe binary."""
+def test_install_fails_when_vibeyan_not_in_uv_tool_dir(tmp_path: Path) -> None:
+    """Covers the fallback error when uv tool dir doesn't contain a vibeyan binary."""
     home = tmp_path / "home"
     fake_bin = tmp_path / "fake-bin"
     home.mkdir()
     fake_bin.mkdir()
 
-    # Create a fake uv that does NOT produce a vibe binary on install
+    # Create a fake uv that does NOT produce a vibeyan binary on install
     _write_executable(
         fake_bin / "uv",
         """\
@@ -239,24 +240,24 @@ def test_install_fails_when_vibe_not_in_uv_tool_dir(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 1
-    assert "uv did not expose a 'vibe' executable" in result.stderr
+    assert "uv did not expose a 'vibeyan' executable" in result.stderr
     assert "Your PATH does not include" not in result.stderr
 
 
-def test_update_succeeds_when_vibe_is_already_on_path(tmp_path: Path) -> None:
+def test_update_succeeds_when_vibeyan_is_already_on_path(tmp_path: Path) -> None:
     home = tmp_path / "home"
     fake_bin = tmp_path / "fake-bin"
     home.mkdir()
     fake_bin.mkdir()
     _write_fake_uv(fake_bin / "uv")
-    _write_fake_vibe(fake_bin / "vibe")
+    _write_fake_vibe(fake_bin / "vibeyan")
 
     result = _run_install_script(
         home,
         [fake_bin],
         {
             "UV_TOOL_BIN_DIR": str(fake_bin),
-            "UV_FAKE_TOOL_LIST": "mistral-vibe v0.test\n- vibe\n- vibe-acp",
+            "UV_FAKE_TOOL_LIST": "mistral-vibe v0.test\n- vibeyan\n- vibe-acp",
         },
     )
 
@@ -299,7 +300,7 @@ def test_install_with_uv_when_vibe_on_path_is_not_a_uv_tool(tmp_path: Path) -> N
         directory.mkdir()
     log = tmp_path / "uv-invocations.log"
     _write_recording_uv(fake_bin / "uv", fail_install_until_seeded=False)
-    _write_fake_vibe(pip_bin / "vibe")
+    _write_fake_vibe(pip_bin / "vibeyan")
 
     result = _run_install_script(
         home,
@@ -311,8 +312,8 @@ def test_install_with_uv_when_vibe_on_path_is_not_a_uv_tool(tmp_path: Path) -> N
     invocations = log.read_text().splitlines()
     assert "tool install --python cpython-3.14+gil --force mistral-vibe" in invocations
     assert not any(line.startswith("tool upgrade") for line in invocations)
-    assert f"Another 'vibe' at {pip_bin / 'vibe'} runs instead" in result.stdout
-    assert "You can now run vibe" not in result.stdout
+    assert f"Another 'vibeyan' at {pip_bin / 'vibeyan'} runs instead" in result.stdout
+    assert "You can now run vibeyan" not in result.stdout
 
 
 def test_update_prefers_the_uv_tool_over_homebrew(tmp_path: Path) -> None:
@@ -325,7 +326,7 @@ def test_update_prefers_the_uv_tool_over_homebrew(tmp_path: Path) -> None:
     brew_log = tmp_path / "brew.log"
     _write_fake_uv(fake_bin / "uv")
     _write_fake_brew(brew_bin / "brew", brew_log)
-    _write_fake_vibe(brew_bin / "vibe")
+    _write_fake_vibe(brew_bin / "vibeyan")
 
     result = _run_install_script(
         home,
@@ -339,7 +340,7 @@ def test_update_prefers_the_uv_tool_over_homebrew(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
     assert "Updating mistral-vibe from GitHub repository using uv..." in result.stdout
     assert not brew_log.exists()
-    assert f"Another 'vibe' at {brew_bin / 'vibe'} runs instead" in result.stdout
+    assert f"Another 'vibeyan' at {brew_bin / 'vibeyan'} runs instead" in result.stdout
 
 
 def test_homebrew_install_upgrades_with_brew(tmp_path: Path) -> None:
@@ -421,7 +422,7 @@ def test_install_warns_when_replacing_a_vibe_from_another_installer(
     fake_bin.mkdir()
     log = tmp_path / "uv-invocations.log"
     _write_recording_uv(fake_bin / "uv", fail_install_until_seeded=False)
-    _write_fake_vibe(fake_bin / "vibe")
+    _write_fake_vibe(fake_bin / "vibeyan")
 
     result = _run_install_script(
         home,
@@ -430,7 +431,7 @@ def test_install_warns_when_replacing_a_vibe_from_another_installer(
     )
 
     assert result.returncode == 0, result.stderr
-    assert f"Replaced an existing 'vibe' in {fake_bin}" in result.stdout
+    assert f"Replaced an existing 'vibeyan' in {fake_bin}" in result.stdout
 
 
 def test_homebrew_upgrade_failure_is_reported(tmp_path: Path) -> None:
@@ -501,11 +502,11 @@ def _write_recording_uv(path: Path, *, fail_install_until_seeded: bool) -> None:
               exit 1
             fi
             mkdir -p "$tool_bin_dir"
-            cat >"$tool_bin_dir/vibe" <<'VIBE'
+            cat >"$tool_bin_dir/vibeyan" <<'VIBE'
 #!/usr/bin/env bash
 exit 0
 VIBE
-            chmod +x "$tool_bin_dir/vibe"
+            chmod +x "$tool_bin_dir/vibeyan"
             cat >"$tool_bin_dir/vibe-acp" <<'VIBE_ACP'
 #!/usr/bin/env bash
 exit 0

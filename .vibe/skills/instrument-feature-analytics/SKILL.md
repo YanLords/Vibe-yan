@@ -67,7 +67,7 @@ If any property carries personally identifiable data (raw user content, email, f
 
 ### 7. Verify locally
 
-Run the app with `DEBUG_LEVEL=1 uv run vibe` — every telemetry event is logged right before the API call. If the log line appears, the event will reach the pipeline. Use this to confirm the event fires with the expected properties before deploying.
+Run the app with `DEBUG_LEVEL=1 uv run vibeyan` — every telemetry event is logged right before the API call. If the log line appears, the event will reach the pipeline. Use this to confirm the event fires with the expected properties before deploying.
 
 ### 8. Verify in staging
 

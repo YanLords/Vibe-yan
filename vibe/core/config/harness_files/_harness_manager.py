@@ -14,7 +14,7 @@ from vibe.core.config.harness_files._paths import (
     GLOBAL_TOOLS_DIR,
 )
 from vibe.core.paths import (
-    AGENTS_MD_FILENAME,
+    INSTRUCTION_FILENAMES,
     VIBE_HOME,
     LocalConfigDirs,
     dedup_paths,
@@ -235,22 +235,34 @@ class HarnessFilesManager:
         d = GLOBAL_PROMPTS_DIR.path
         return [d] if d.is_dir() else []
 
-    def load_user_doc(self) -> str:
+    def _read_instruction_doc(self, directory: Path) -> tuple[Path, str] | None:
+        """Highest-precedence non-empty instruction file in *directory*.
+
+        An empty file counts as absent, so a blank override does not suppress
+        the document it would otherwise replace.
+        """
+        for filename in INSTRUCTION_FILENAMES:
+            path = directory / filename
+            try:
+                stripped = read_safe(path).text.strip()
+            except (FileNotFoundError, OSError):
+                continue
+            if stripped:
+                return path, stripped
+        return None
+
+    def load_user_doc(self) -> tuple[Path, str] | None:
+        """User-level instruction file and its content, if any."""
         if "user" not in self.sources:
-            return ""
-        path = VIBE_HOME.path / AGENTS_MD_FILENAME
-        try:
-            stripped = read_safe(path).text.strip()
-            return stripped if stripped else ""
-        except (FileNotFoundError, OSError):
-            return ""
+            return None
+        return self._read_instruction_doc(VIBE_HOME.path)
 
     def _collect_agents_md(
         self, start: Path, stop: Path, *, stop_inclusive: bool
     ) -> list[tuple[Path, str]]:
-        """Walk up from start toward stop, collecting non-empty AGENTS.md files.
+        """Walk up from start toward stop, collecting non-empty instruction files.
 
-        Returns ``(directory, content)`` pairs ordered outermost-first.
+        Returns ``(instruction_file, content)`` pairs ordered outermost-first.
         When ``stop_inclusive`` is True the stop directory is included in the
         walk; when False the walk stops before reaching it.
         """
@@ -262,13 +274,8 @@ class HarnessFilesManager:
         while True:
             if current == stop and not stop_inclusive:
                 break
-            path = current / AGENTS_MD_FILENAME
-            try:
-                stripped = read_safe(path).text.strip()
-                if stripped:
-                    docs.append((current, stripped))
-            except (FileNotFoundError, OSError):
-                pass
+            if doc := self._read_instruction_doc(current):
+                docs.append(doc)
             if current == stop:
                 break
             parent = current.parent
@@ -279,7 +286,7 @@ class HarnessFilesManager:
         return docs
 
     def find_subdirectory_agents_md(self, file_path: Path) -> list[tuple[Path, str]]:
-        """Find AGENTS.md files between file_path's parent and its containing
+        """Find instruction files between file_path's parent and its containing
         open dir (exclusive of the open dir itself).
 
         For lazy injection when reading files below any open project root.
@@ -297,23 +304,25 @@ class HarnessFilesManager:
         return []
 
     def load_project_docs(self) -> list[tuple[Path, str]]:
-        """Collect AGENTS.md files from each open project root up to its trust
+        """Collect instruction files from each open project root up to its trust
         root.
 
         For the trusted cwd entry the trust root is found via
         ``trusted_folders_manager`` (and may sit above cwd). ``--add-dir``
         entries that aren't registered there fall back to the root itself.
 
-        Returns ``(directory, content)`` pairs ordered outermost-first; later
-        entries take priority. The same resolved directory is only emitted
+        Returns ``(instruction_file, content)`` pairs ordered outermost-first;
+        later entries take priority. The same resolved file is only emitted
         once across all roots.
         """
-        by_dir: dict[Path, tuple[Path, str]] = {}
+        by_file: dict[Path, tuple[Path, str]] = {}
         for root in self.project_roots:
             stop = self.trust_store.find_trust_root(root) or root
-            for d, content in self._collect_agents_md(root, stop, stop_inclusive=True):
-                by_dir.setdefault(d.resolve(), (d, content))
-        return list(by_dir.values())
+            for path, content in self._collect_agents_md(
+                root, stop, stop_inclusive=True
+            ):
+                by_file.setdefault(path.resolve(), (path, content))
+        return list(by_file.values())
 
 
 _manager: HarnessFilesManager | None = None

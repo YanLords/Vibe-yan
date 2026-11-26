@@ -21,7 +21,7 @@ from vibe.core.trusted_folders import (
     find_repo_trustable_files_for_cwd,
     find_trustable_files,
     find_untrusted_config_dirs,
-    has_agents_md_file,
+    has_instruction_file,
 )
 from vibe.core.utils.file_lock import acquire_file_lock, release_file_lock
 
@@ -740,18 +740,22 @@ class TestIsExplicitlyUntrusted:
         assert manager.is_explicitly_untrusted(tmp_path) is False
 
 
-class TestHasAgentsMdFile:
+class TestHasInstructionFile:
     def test_returns_false_for_empty_directory(self, tmp_path: Path) -> None:
-        assert has_agents_md_file(tmp_path) is False
+        assert has_instruction_file(tmp_path) is False
 
     def test_returns_true_when_agents_md_exists(self, tmp_path: Path) -> None:
         (tmp_path / "AGENTS.md").write_text("# Agents", encoding="utf-8")
-        assert has_agents_md_file(tmp_path) is True
+        assert has_instruction_file(tmp_path) is True
+
+    def test_returns_true_when_only_claude_md_exists(self, tmp_path: Path) -> None:
+        (tmp_path / "CLAUDE.md").write_text("# Claude", encoding="utf-8")
+        assert has_instruction_file(tmp_path) is True
 
     def test_returns_false_when_only_other_files_exist(self, tmp_path: Path) -> None:
         (tmp_path / "README.md").write_text("", encoding="utf-8")
         (tmp_path / ".vibe").mkdir()
-        assert has_agents_md_file(tmp_path) is False
+        assert has_instruction_file(tmp_path) is False
 
     def test_agents_md_filename_constant(self) -> None:
         assert AGENTS_MD_FILENAME == "AGENTS.md"
@@ -767,7 +771,7 @@ class TestHasAgentsMdFile:
             return False
 
         monkeypatch.setattr(Path, "is_file", fake_is_file)
-        assert has_agents_md_file(tmp_path) is False
+        assert has_instruction_file(tmp_path) is False
 
 
 class TestFindTrustableFiles:

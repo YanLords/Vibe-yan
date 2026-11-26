@@ -31,7 +31,11 @@ from vibe.core.paths._vibe_home import (
     bootstrap_vibe_home,
     restrict_vibe_home_permissions,
 )
-from vibe.core.paths.conventions import AGENTS_MD_FILENAME
+from vibe.core.paths.conventions import (
+    AGENTS_MD_FILENAME,
+    INSTRUCTION_FILENAMES,
+    find_instruction_file,
+)
 
 __all__ = [
     "AGENTS_HOME",
@@ -43,6 +47,7 @@ __all__ = [
     "EXPERIMENT_HELD_EVAL_CACHE_FILE",
     "GLOBAL_ENV_FILE",
     "HISTORY_FILE",
+    "INSTRUCTION_FILENAMES",
     "LOCAL_PROJECTS_FILE",
     "LOG_DIR",
     "LOG_FILE",
@@ -60,6 +65,7 @@ __all__ = [
     "LocalConfigDirs",
     "bootstrap_vibe_home",
     "dedup_paths",
+    "find_instruction_file",
     "find_local_config_dirs",
     "restrict_vibe_home_permissions",
 ]

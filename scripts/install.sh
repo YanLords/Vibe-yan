@@ -168,31 +168,33 @@ function upgrade_vibe_with_brew() {
 function uv_vibe_path() {
     local uv_bin_dir
     uv_bin_dir=$(uv --color never tool dir --bin 2>/dev/null || true)
-    if [[ -z "$uv_bin_dir" || ! -x "$uv_bin_dir/vibe" ]]; then
-        error "Installation completed but 'vibe' command not found"
-        error "uv did not expose a 'vibe' executable in the expected tools directory."
+    if [[ -z "$uv_bin_dir" || ! -x "$uv_bin_dir/vibeyan" ]]; then
+        error "Installation completed but 'vibeyan' command not found"
+        error "uv did not expose a 'vibeyan' executable in the expected tools directory."
         error "Please check your installation and PATH settings"
         return 1
     fi
-    echo "$uv_bin_dir/vibe"
+    echo "$uv_bin_dir/vibeyan"
 }
 
 function report_vibe() {
-    local new_vibe="$1" path_vibe
-    path_vibe=$(find_command_in_path vibe "$ORIGINAL_PATH")
+    local new_vibe="$1" path_vibe cmd_name
+    # The uv install is `vibeyan`; the Homebrew formula still installs `vibe`.
+    cmd_name=$(basename "$new_vibe")
+    path_vibe=$(find_command_in_path "$cmd_name" "$ORIGINAL_PATH")
     if [[ -z "$path_vibe" ]]; then
-        print_missing_path_instructions "vibe" "$new_vibe"
+        print_missing_path_instructions "$cmd_name" "$new_vibe"
         exit 1
     fi
     if [[ ! "$path_vibe" -ef "$new_vibe" ]]; then
-        warning "Another 'vibe' at $path_vibe runs instead of the new one at $new_vibe"
+        warning "Another '$cmd_name' at $path_vibe runs instead of the new one at $new_vibe"
         warning "Uninstall it, or put $(dirname "$new_vibe") first on your PATH"
         return
     fi
     success "Installation completed successfully!"
     echo
-    echo "You can now run vibe with:"
-    echo "  vibe"
+    echo "You can now run $cmd_name with:"
+    echo "  $cmd_name"
     echo
     echo "Or for ACP mode:"
     echo "  vibe-acp"
@@ -214,16 +216,16 @@ function install_vibe() {
 
     local uv_bin_dir replaced=false
     uv_bin_dir=$(uv --color never tool dir --bin 2>/dev/null || true)
-    if [[ -n "$uv_bin_dir" ]] && [[ -e "$uv_bin_dir/vibe" || -L "$uv_bin_dir/vibe" ]]; then
+    if [[ -n "$uv_bin_dir" ]] && [[ -e "$uv_bin_dir/vibeyan" || -L "$uv_bin_dir/vibeyan" ]]; then
         replaced=true
     fi
 
     # --force replaces vibe commands another installer (pipx, pip --user) left in uv's bin dir.
     uv_tool_gil install --force mistral-vibe
 
-    success "Mistral Vibe installed successfully! (commands: vibe, vibe-acp)"
+    success "Mistral Vibe installed successfully! (commands: vibeyan, vibe-acp)"
     if [[ "$replaced" == "true" ]]; then
-        warning "Replaced an existing 'vibe' in $uv_bin_dir"
+        warning "Replaced an existing 'vibeyan' in $uv_bin_dir"
         warning "If pip or pipx installed it and you uninstall that package later, run this script again"
     fi
 }

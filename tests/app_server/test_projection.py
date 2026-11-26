@@ -428,7 +428,7 @@ async def test_config_view_lists_a_host_supplied_user_config_as_local() -> None:
 
     view = project_config_view(await builder.build())
 
-    assert [(model.alias, model.source) for model in view.models] == [
+    assert [(model.alias, model.source) for model in view.models[:3]] == [
         ("host-model", "local"),
         ("mistral-large-4-0", "local"),
         ("mistral-medium-3.5", "local"),

@@ -101,10 +101,10 @@ jobs:
           wheel=$(find dist -name '*.whl')
           if [ "$RUNNER_OS" = "Windows" ]; then
             python=".release-smoke/Scripts/python.exe"
-            vibe=".release-smoke/Scripts/vibe"
+            vibe=".release-smoke/Scripts/vibeyan"
           else
             python=".release-smoke/bin/python"
-            vibe=".release-smoke/bin/vibe"
+            vibe=".release-smoke/bin/vibeyan"
           fi
           uv pip install --python "$python" "$wheel"
           "$python" scripts/ci/validate-combined-wheel.py
