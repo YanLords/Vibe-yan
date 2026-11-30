@@ -454,11 +454,14 @@ fn expand_live_foldable(app: &mut App, entry: &EntryHead) {
     }
 }
 
-/// A settled todo effect replaces the pinned list.
+/// A settled todo effect replaces the pinned list and docks it open.
 fn record_todos(app: &mut App, raw: Option<&Value>) {
     let Some(todos) = raw.and_then(todo_tracker::todos_from_entry) else {
         return;
     };
+    if !todos.is_empty() {
+        app.todo_sidebar.open = true;
+    }
     app.todo_tracker.record(todos);
 }
 

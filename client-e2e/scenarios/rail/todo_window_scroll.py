@@ -15,6 +15,7 @@ timeline: Timeline = [
     todo([
         todo_item(str(index), f"Step number {index}", "pending") for index in range(14)
     ]),
+    "\x1b[92;9u",
     CTRL_X,
     "t",
     *["j"] * 20,

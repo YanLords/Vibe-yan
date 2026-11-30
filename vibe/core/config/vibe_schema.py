@@ -1565,7 +1565,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description="Retired: accepted for older configs, with no effect.",
     )
     title_prompt_id: Annotated[str, WithReplaceMerge()] = UtilityPrompt.SESSION_TITLE
-    include_commit_signature: Annotated[bool, WithReplaceMerge()] = True
+    include_commit_signature: Annotated[bool, WithReplaceMerge()] = False
     include_model_info: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         deprecated="No longer used; remove this setting from your config.",

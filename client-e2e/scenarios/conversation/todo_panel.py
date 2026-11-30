@@ -1,4 +1,4 @@
-"""A settled todo write shows the rail's todo item; cmd+\\ docks the plan right."""
+"""A settled todo write docks the plan right on its own; cmd+\\ closes it."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ timeline: Timeline = [
     todo(_TODOS),
     assistant_msg("Done."),
     turn_completed(),
-    _TOGGLE,
+    take_snapshot(),
     _TOGGLE,
     take_snapshot(),
 ]

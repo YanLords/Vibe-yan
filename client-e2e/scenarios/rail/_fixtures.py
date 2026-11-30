@@ -73,6 +73,8 @@ SETUP: Timeline = [
         todo_item("3", "File the follow-ups", "pending"),
     ]),
     child_session_updated(context_tokens=2_500),
+    # The settled todo write docks the plan panel; close it so the rail stays on screen.
+    "\x1b[92;9u",
 ]
 
 

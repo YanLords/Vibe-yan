@@ -29,6 +29,7 @@ timeline: Timeline = [
     turn_started(),
     user_msg("hello"),
     todo([todo_item("1", "Ship it", "pending")]),
+    "\x1b[92;9u",
     assistant_msg("Hi there."),
     stats_updated(),
     turn_completed(),

@@ -153,7 +153,7 @@ Other keys in the main view:
 | `Ctrl+O` | Expand or collapse every tool group and result |
 | `Ctrl+X` | Focus the status rail (see the rail under Built-in Slash Commands) |
 | `Ctrl+T` | Start or stop voice recording (with voice mode on) |
-| `Cmd+\`, `Alt+\` | Dock the todo list on the right |
+| `Cmd+\`, `Alt+\` | Dock or close the todo list on the right (it docks on its own after each todo write) |
 | `Ctrl+\` | Toggle the debug console |
 
 ### Update
@@ -366,7 +366,7 @@ compaction_max_output_tokens = 0  # Output cap sent as max_tokens on every compa
 # max_goal_token_budget = 2000000 # Optional, > 0: highest token budget a /goal may set, and the budget of a goal set without one; unset allows any budget and a goal without one
 
 # Git commit behavior
-include_commit_signature = true   # Add "Co-Authored-By" to commits
+include_commit_signature = false  # Add "Co-Authored-By" to commits (off by default)
 
 # System prompt composition
 include_project_context = true    # Include project context (git info, cwd) in system prompt
