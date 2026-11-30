@@ -31,7 +31,12 @@ from vibe.core.telemetry.types import (
     AttachmentKind,
     ExperimentAssignment,
     LaunchContext,
+    ProjectPickerTelemetryPayload,
+    RemoteProjectOutcome,
     TelemetryCallType,
+    TeleportContextSummaryStatus,
+    TeleportFailureDetails,
+    TeleportFailureStage,
 )
 from vibe.observability.logging import logger
 from vibe.utils.api_keys import resolve_api_key
@@ -579,6 +584,59 @@ class TelemetryClient:
             "message_id": message_id,
         }
         self.send_telemetry_event("vibe.turn.failed", payload)
+
+    def send_teleport_completed(
+        self,
+        *,
+        push_required: bool,
+        nb_session_messages: int,
+        context_summary: TeleportContextSummaryStatus = "skipped",
+        context_summary_chars: int | None = None,
+        project_picker: ProjectPickerTelemetryPayload | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "push_required": push_required,
+            "nb_session_messages": nb_session_messages,
+            "context_summary": context_summary,
+            "context_summary_chars": context_summary_chars,
+        }
+        if project_picker is not None:
+            payload.update(project_picker)
+        self.send_telemetry_event("vibe.teleport_completed", dict(payload))
+
+    def send_teleport_failed(
+        self,
+        *,
+        stage: TeleportFailureStage,
+        error_class: str,
+        push_required: bool,
+        nb_session_messages: int,
+        context_summary: TeleportContextSummaryStatus = "skipped",
+        context_summary_chars: int | None = None,
+        error_details: TeleportFailureDetails | None = None,
+        project_picker: ProjectPickerTelemetryPayload | None = None,
+    ) -> None:
+        payload: dict[str, object] = {
+            "stage": stage,
+            "error_class": error_class,
+            "push_required": push_required,
+            "nb_session_messages": nb_session_messages,
+            "context_summary": context_summary,
+            "context_summary_chars": context_summary_chars,
+            **(error_details or {}),
+        }
+        if project_picker is not None:
+            payload.update(project_picker)
+        self.send_telemetry_event("vibe.teleport_failed", dict(payload))
+
+    def send_remote_project_configured(
+        self,
+        *,
+        outcome: RemoteProjectOutcome,
+        project_picker: ProjectPickerTelemetryPayload,
+    ) -> None:
+        payload: dict[str, object] = {"outcome": outcome, **project_picker}
+        self.send_telemetry_event("vibe.remote_project_configured", dict(payload))
 
     def send_remote_plugins_sync_done(
         self,
