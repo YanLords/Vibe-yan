@@ -58,6 +58,44 @@ class _LocalProjectEntry(BaseModel):
         )
 
 
+# ── Compatibilité upstream v3.2.x ────────────────────────────────────────────
+# Upstream a remplacé VibeProjectsStore par LegacyProjectLinks (lecture seule du
+# fichier projects). Les deux coexistent : le picker du fork utilise
+# VibeProjectsStore, les contrôleurs app_server upstream utilisent LegacyProjectLinks.
+
+
+class LegacyProjectLinksUnparsable(Exception):
+    """The file is there but is not TOML: it may be fixed by hand, so it is read again."""
+
+
+class LegacyProjectLinks:
+    def __init__(self, path: Path | str | None = None) -> None:
+        self._path = Path(path) if path is not None else PROJECTS_FILE.path
+
+    def read(self) -> list[ProjectLink]:
+        """The links it can parse; raises ``OSError`` or ``LegacyProjectLinksUnparsable`` when it can't be read now."""
+        try:
+            with self._path.open("rb") as file:
+                data = tomllib.load(file)
+        except FileNotFoundError:
+            return []
+        except IsADirectoryError:
+            logger.warning("Ignoring the project links file %s: a folder", self._path)
+            return []
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+            raise LegacyProjectLinksUnparsable(
+                f"Cannot parse the project links file {self._path}: {exc}"
+            ) from exc
+        entries = data.get("projects")
+        if not isinstance(entries, list):
+            return []
+        return [
+            link
+            for entry in entries
+            if isinstance(entry, dict) and (link := _parse_project_link(entry))
+        ]
+
+
 class VibeProjectsStore:
     def __init__(self, path: Path | str | None = None) -> None:
         self._path = Path(path) if path is not None else PROJECTS_FILE.path

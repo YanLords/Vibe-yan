@@ -170,6 +170,74 @@ deprecated_setting = true
     assert layer.fingerprint != fingerprint
 
 
+_HAND_ADDED_MODEL = """\
+[[models]]
+name = "mistral-small-2603"
+provider = "mistral"
+alias = "mistral-small-4"
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("position", ["end", "top"])
+async def test_a_model_added_by_hand_beside_saved_thinking_levels_is_its_own_entry(
+    tmp_working_directory: Path, position: str
+) -> None:
+    path = tmp_working_directory / random_config_file_name()
+    path.write_text('active_model = "glm-5-3"\n')
+    layer = UserConfigLayer(path=path)
+    for alias, thinking in [("glm-5-3", "high"), ("mistral-medium-3.5", "off")]:
+        await layer.load(force=True)
+        assert layer.fingerprint is not None
+        await layer.apply(
+            ConfigPatch(
+                AddOperationPatch(path=f"/models/{alias}/thinking", value=thinking),
+                fingerprint=layer.fingerprint,
+            )
+        )
+    written = path.read_text()
+    if position == "end":
+        path.write_text(f"{written}\n{_HAND_ADDED_MODEL}")
+    else:
+        first_line, rest = written.split("\n", 1)
+        path.write_text(f"{first_line}\n\n{_HAND_ADDED_MODEL}{rest}")
+
+    data = await layer.load(force=True)
+
+    assert data.model_extra is not None
+    assert data.model_extra["models"] == {
+        "glm-5-3": {"alias": "glm-5-3", "thinking": "high"},
+        "mistral-medium-3.5": {"alias": "mistral-medium-3.5", "thinking": "off"},
+        "mistral-small-4": {
+            "alias": "mistral-small-4",
+            "name": "mistral-small-2603",
+            "provider": "mistral",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_model_added_by_hand_after_the_last_saved_one_is_removed_loads(
+    tmp_working_directory: Path,
+) -> None:
+    path = tmp_working_directory / random_config_file_name()
+    path.write_text('[[models]]\nthinking = "high"\nalias = "glm-5-3"\n')
+    layer = UserConfigLayer(path=path)
+    await layer.load()
+    assert layer.fingerprint is not None
+    await layer.apply(
+        ConfigPatch(
+            RemoveOperationPatch(path="/models/glm-5-3"), fingerprint=layer.fingerprint
+        )
+    )
+    path.write_text(f"{path.read_text()}\n{_HAND_ADDED_MODEL}")
+
+    data = await layer.load(force=True)
+
+    assert data.model_extra is not None
+    assert list(data.model_extra["models"]) == ["mistral-small-4"]
+
+
 @pytest.mark.asyncio
 async def test_apply_raises_config_storage_error_when_write_fails(
     tmp_working_directory: Path, monkeypatch: pytest.MonkeyPatch
@@ -526,22 +594,22 @@ async def test_mutate_field_adopts_a_value_another_session_already_saved(
     previewed: list[list[str]] = []
 
     async def preflight(candidate: VibeConfigSchema) -> None:
-        previewed.append(candidate.installed_agents)
+        previewed.append(candidate.disabled_skills)
 
-    await first.mutate_field("/installed_agents", lambda c: [*c, "lean"], default=[])
+    await first.mutate_field("/disabled_skills", lambda c: [*c, "review"], default=[])
     inode = path.stat().st_ino
     mutation = await second.mutate_field(
-        "/installed_agents",
-        lambda c: c if "lean" in c else [*c, "lean"],
+        "/disabled_skills",
+        lambda c: c if "review" in c else [*c, "review"],
         default=[],
         preflight=preflight,
     )
 
     assert mutation.failures == []
     assert path.stat().st_ino == inode
-    assert previewed == [["lean"]]
-    assert second.config.installed_agents == ["lean"]
-    assert [event.changed_keys for event in events] == [frozenset({"installed_agents"})]
+    assert previewed == [["review"]]
+    assert second.config.disabled_skills == ["review"]
+    assert [event.changed_keys for event in events] == [frozenset({"disabled_skills"})]
 
 
 @pytest.mark.asyncio
@@ -1185,7 +1253,7 @@ async def test_migrate_config_layers_keeps_the_default_agent(
     tmp_working_directory: Path,
 ) -> None:
     # "default" names the built-in agent since agents and policies split.
-    text = 'default_agent = "default"\ninstalled_agents = ["lean"]\n'
+    text = 'default_agent = "default"\ndisabled_skills = ["review"]\n'
     path = tmp_working_directory / random_config_file_name()
     path.write_text(text)
     layer = UserConfigLayer(path=path)

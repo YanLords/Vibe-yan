@@ -8,15 +8,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, get_args
 
 from mistralai_vibe_local_harness.vibe._projection import effect_output_text
-from vibe.app_server._approval_permissions import available_path_scopes
+from vibe.app_server._approval_permissions import with_grant_scope
 from vibe.app_server._effect_output_cap import capped_effect_entry
 from vibe.app_server._loop_prompt import project_loop_message
+from vibe.app_server._plugin_mention import plugin_hint_indices
 from vibe.app_server._session_message import project_session_message
 from vibe.app_server._skill_invocation import (
     invoked_skill_payloads,
+    selected_skill_display_names,
     skill_invocation_display_names,
     without_skill_invocation_display,
 )
@@ -28,6 +30,7 @@ from vibe.app_server._unified_tool_projection import (
     unified_tool_category,
 )
 from vibe.app_server.models import (
+    AgentResultOutcome,
     ApprovalCallbackDetail,
     CompletedEffectState,
     GenericEffectDetail,
@@ -43,11 +46,27 @@ from vibe.app_server.models import (
 )
 from vibe.utils.tool_presentation import EffectCallDisplay, EffectResultDisplay
 
+_AGENT_RESULT_OUTCOMES = frozenset(get_args(AgentResultOutcome.__value__))
+
 
 def project_raw_history_entry(
     raw_entry: Mapping[str, Any], display_roots: Sequence[Path]
 ) -> list[PublicHistoryEntry]:
     normalized = dict(raw_entry)
+    if normalized.get("type") == "message" and normalized.get("role") == "context":
+        # Context sent alone that starts a turn, as both runtimes record it
+        # (ADR 0042): clients see the one a host gave display content, such as
+        # an auto-fix event, as a message the user did not type.
+        if normalized.get("userDisplayContent") is None:
+            return []
+        normalized.pop("kind", None)
+        normalized.update(role="user", source="harness")
+    if (
+        normalized.get("type") == "agent_result"
+        and normalized.get("outcome") not in _AGENT_RESULT_OUTCOMES
+    ):
+        # A subagent outcome added after this build has nothing to show.
+        return []
     details = normalized.get("details")
     if (
         normalized.get("type") == "notice"
@@ -156,14 +175,10 @@ def with_available_path_scopes[HistoryEntryT: PublicHistoryEntry](
         entry.detail, ApprovalCallbackDetail
     ):
         return entry
-    choices = available_path_scopes(entry.detail.required_permissions)
-    if entry.detail.path_scope_choices == choices:
+    detail = with_grant_scope(entry.detail, home=Path.home())
+    if detail is entry.detail:
         return entry
-    return entry.model_copy(
-        update={
-            "detail": entry.detail.model_copy(update={"path_scope_choices": choices})
-        }
-    )
+    return entry.model_copy(update={"detail": detail})
 
 
 def project_history_entries(
@@ -182,7 +197,7 @@ def project_history_entries(
         return [entry]
     public_display = without_skill_invocation_display(entry.user_display_content)
     payloads = _invoked_skill_message_payloads(entry)
-    indices = {index for index, _name in payloads}
+    indices = {index for index, _name in payloads} | _plugin_hint_message_indices(entry)
     message = entry.model_copy(
         update={
             "content": [
@@ -215,6 +230,19 @@ def _invoked_skill_message_payloads(entry: PublicMessageEntry) -> list[tuple[int
             for block in entry.content
         ],
         skill_invocation_display_names(entry.user_display_content),
+        selected_skill_display_names(entry.user_display_content),
+    )
+
+
+def _plugin_hint_message_indices(entry: PublicMessageEntry) -> set[int]:
+    if entry.role != "user":
+        return set()
+    return plugin_hint_indices(
+        [
+            block.text if isinstance(block, TextContentBlock) else None
+            for block in entry.content
+        ],
+        entry.user_display_content,
     )
 
 

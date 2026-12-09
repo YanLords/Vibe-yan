@@ -14,6 +14,10 @@ moves with the base branch, which the fingerprint does not see) — get a full
 read, a few PRs per query. GitLab MRs get a full read each. A merged PR is
 not read again; a closed one is read when a session asks for it (turn end).
 
+Subscriptions: a PR a session subscribes to is also checked for comments and
+reviews, and its full read adds its review threads (``activity``). Activity is
+not status: it never marks a read ``changed``.
+
 Owners: an attached session, or a client's subscription to the sessions it
 shows, watches PRs and is told of their reads; a subscription leaves the
 sessions attached in this process to their own announcements. A PR no owner
@@ -48,9 +52,11 @@ import watchfiles
 from vibe.core.git.forge_sync import (
     GITHUB_CHECK_BATCH,
     GITHUB_FULL_READ_BATCH,
+    GITHUB_SUBSCRIBED_FULL_READ_BATCH,
     ForgeSyncError,
     GitHubPullRequestRef,
     GitHubQuota,
+    PullRequestFingerprint,
     PullRequestSnapshot,
     RateLimitedSyncError,
     fetch_gitlab_merge_request,
@@ -103,6 +109,11 @@ class CachedPullRequest(BaseModel):
     # On GitHub, the check fingerprint at the snapshot's read
     # (``read_github_checks``): a full read is due when it changes.
     fingerprint: str | None = None
+    # The same for the comments and reviews of a subscribed PR.
+    activity_fingerprint: str | None = None
+    # Whether the snapshot's ``source_repository`` was read: ``None`` then
+    # means GitHub has none (the fork was deleted).
+    head_repository_read: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,6 +208,10 @@ class PullRequestCache:
         self._owners: dict[object, _Owner] = {}
         self._hosts: dict[str, _Host] = {}
         self._due: dict[str, _Due] = {}
+        self._subscribed: frozenset[str] = frozenset()
+        # Each PR's head repository as last read: an older process rewrites
+        # entries without it.
+        self._head_repositories: dict[str, str | None] = {}
         self._wake = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
         self._watch_task: asyncio.Task[None] | None = None
@@ -211,7 +226,7 @@ class PullRequestCache:
         """
         if external_key in self._details:
             return self._entries.get(external_key)
-        return _read_entry(self._directory, external_key)
+        return self._with_head_repository(_read_entry(self._directory, external_key))
 
     def own(self, owner: object, listener: Listener, *, attached: bool) -> None:
         """Register an owner of watches, told of each read of its PRs."""
@@ -244,7 +259,8 @@ class PullRequestCache:
                 self._wake.set()
         registered.sessions[session_id] = keys
         self._forget_unwatched()
-        self._ensure_running()
+        if self._details:
+            self._ensure_running()
 
     def unwatch(self, owner: object, session_id: str) -> None:
         registered = self._owners.get(owner)
@@ -265,6 +281,20 @@ class PullRequestCache:
             if external_key not in watched:
                 del self._details[external_key]
                 self._entries.pop(external_key, None)
+        if not self._details:
+            self._stop_tasks()
+
+    def set_subscribed(self, external_keys: Iterable[str]) -> None:
+        """The PRs sessions subscribe to: their reads include their activity.
+
+        A new one is read in full at once: its last status read, however
+        fresh, carries no activity to derive events from.
+        """
+        subscribed = frozenset(external_keys)
+        added = subscribed - self._subscribed
+        self._subscribed = subscribed
+        if added:
+            self.refresh(added, full=True)
 
     def refresh(self, external_keys: Iterable[str], *, full: bool) -> None:
         """Read these PRs/MRs at once: the cheap check first, or in full."""
@@ -320,16 +350,44 @@ class PullRequestCache:
                 self._watch_files(), name="vibe-pr-cache-watch"
             )
 
+    def _stop_tasks(self) -> None:
+        for task in (self._task, self._watch_task):
+            if task is not None and not task.done():
+                task.cancel()
+        self._task = None
+        self._watch_task = None
+
     def _load(self, external_key: str) -> None:
         if external_key in self._entries:
             return
-        entry = _read_entry(self._directory, external_key)
+        entry = self._with_head_repository(_read_entry(self._directory, external_key))
         if entry is not None:
             self._entries[external_key] = entry
+
+    def _with_head_repository[E: CachedPullRequest | None](self, entry: E) -> E:
+        if entry is None:
+            return entry
+        if entry.head_repository_read:
+            self._head_repositories[entry.external_key] = (
+                entry.snapshot.source_repository
+            )
+            return entry
+        if entry.external_key not in self._head_repositories:
+            return entry
+        return entry.model_copy(
+            update={
+                "snapshot": replace(
+                    entry.snapshot,
+                    source_repository=self._head_repositories[entry.external_key],
+                ),
+                "head_repository_read": True,
+            }
+        )
 
     def _store(self, entry: CachedPullRequest | ReadFailure, *, local: bool) -> None:
         changed = False
         if isinstance(entry, CachedPullRequest):
+            entry = self._with_head_repository(entry)
             previous = self._entries.get(entry.external_key)
             if previous is not None and previous.read_at >= entry.read_at:
                 return
@@ -447,7 +505,9 @@ class PullRequestCache:
             now = time.time()
             stale: dict[str, PullRequestDetails] = {}
             for external_key, details in due.items():
-                on_disk = _read_entry(self._directory, external_key)
+                on_disk = self._with_head_repository(
+                    _read_entry(self._directory, external_key)
+                )
                 if on_disk is not None and (
                     external_key not in known
                     or on_disk.read_at > known[external_key].read_at
@@ -457,6 +517,12 @@ class PullRequestCache:
                 fresh = (
                     entry is not None
                     and now - _iso_seconds(entry.read_at) < REFRESH_SECONDS
+                    # Another process may keep rewriting it without the head
+                    # repository: auto-fix waits for one read of its own.
+                    and (
+                        entry.head_repository_read
+                        or not isinstance(details, GitHubPullRequestDetails)
+                    )
                 )
                 if how[external_key] == "background" and fresh:
                     continue
@@ -531,7 +597,8 @@ class PullRequestCache:
 
         A PR whose check fingerprint did not change keeps its snapshot with a
         new read time, unless its full read is older than
-        ``FULL_READ_SECONDS`` or a full read was asked for.
+        ``FULL_READ_SECONDS`` or a full read was asked for. A subscribed PR is
+        also read in full when its activity changed or was never read.
         """
         gh_path = find_cli_binary("gh")
         if gh_path is None:
@@ -544,11 +611,16 @@ class PullRequestCache:
             if ref is not None:
                 refs[ref] = external_key
                 repo_host = details.repo_host
+        subscribed = frozenset(
+            ref for ref, key in refs.items() if key in self._subscribed
+        )
         read: list[CachedPullRequest | ReadFailure] = []
-        fingerprints: dict[GitHubPullRequestRef, str | None] = {}
+        fingerprints: dict[GitHubPullRequestRef, PullRequestFingerprint | None] = {}
         try:
             for batch in _batches(list(refs), GITHUB_CHECK_BATCH):
-                checked, host.quota = read_github_checks(gh_path, repo_host, batch)
+                checked, host.quota = read_github_checks(
+                    gh_path, repo_host, batch, subscribed=subscribed
+                )
                 fingerprints.update(checked)
         except RateLimitedSyncError:
             raise
@@ -575,7 +647,8 @@ class PullRequestCache:
         now = time.time()
         for ref, external_key in refs.items():
             entry = known.get(external_key)
-            if fingerprints.get(ref) is None and how[external_key] != "full":
+            fingerprint = fingerprints.get(ref)
+            if fingerprint is None and how[external_key] != "full":
                 # GitHub did not return it (deleted, or access lost): a full
                 # read would fail the same way at every pass.
                 read.append(ReadFailure(external_key, "NotFound"))
@@ -583,16 +656,31 @@ class PullRequestCache:
             if (
                 how[external_key] == "full"
                 or entry is None
-                or entry.fingerprint != fingerprints.get(ref)
-                or now - _iso_seconds(entry.full_read_at) >= FULL_READ_SECONDS
+                or fingerprint is None
+                or _changed(entry, fingerprint, subscribed=ref in subscribed)
+                or _full_read_due(entry, now)
             ):
                 to_read.append(ref)
                 continue
             read.append(entry.model_copy(update={"read_at": _now_iso()}))
-        for batch in _batches(to_read, GITHUB_FULL_READ_BATCH):
+        batches = [
+            *_batches(
+                [ref for ref in to_read if ref not in subscribed],
+                GITHUB_FULL_READ_BATCH,
+            ),
+            *_batches(
+                [ref for ref in to_read if ref in subscribed],
+                GITHUB_SUBSCRIBED_FULL_READ_BATCH,
+            ),
+        ]
+        for batch in batches:
             read_at = _now_iso()
             results, host.quota = read_github_pull_requests(
-                gh_path, repo_host, batch, read_at
+                gh_path,
+                repo_host,
+                batch,
+                read_at,
+                subscribed=subscribed & frozenset(batch),
             )
             for ref, result in results.items():
                 if isinstance(result, ForgeSyncError):
@@ -602,13 +690,18 @@ class PullRequestCache:
                     )
                     read.append(ReadFailure(refs[ref], type(result).__name__))
                     continue
+                fingerprint = fingerprints.get(ref)
                 read.append(
                     CachedPullRequest(
                         external_key=refs[ref],
                         snapshot=result,
                         read_at=read_at,
                         full_read_at=read_at,
-                        fingerprint=fingerprints.get(ref),
+                        fingerprint=None if fingerprint is None else fingerprint.status,
+                        activity_fingerprint=None
+                        if fingerprint is None
+                        else fingerprint.activity,
+                        head_repository_read=True,
                     )
                 )
         return read
@@ -684,17 +777,42 @@ def _failures(
     return [ReadFailure(key, type(error).__name__) for key in prs]
 
 
+def _changed(
+    entry: CachedPullRequest, fingerprint: PullRequestFingerprint, *, subscribed: bool
+) -> bool:
+    if entry.fingerprint != fingerprint.status:
+        return True
+    if not subscribed:
+        return False
+    # An older process rewrites the entry without activity: the PR is read in
+    # full again. Only version skew costs that extra read.
+    return (
+        entry.snapshot.activity is None
+        or entry.activity_fingerprint != fingerprint.activity
+    )
+
+
 def _status(entry: CachedPullRequest) -> PullRequestSnapshot:
-    """The entry's snapshot without its read time."""
+    """The entry's snapshot without its read time and activity."""
     checks = entry.snapshot.checks
-    if checks is None:
-        return entry.snapshot
-    return replace(entry.snapshot, checks=checks.model_copy(update={"checked_at": ""}))
+    return replace(
+        entry.snapshot,
+        checks=None if checks is None else checks.model_copy(update={"checked_at": ""}),
+        activity=None,
+    )
 
 
 def _batches[T](items: list[T], size: int) -> Iterator[list[T]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+def _full_read_due(entry: CachedPullRequest, now: float) -> bool:
+    return (
+        now - _iso_seconds(entry.full_read_at) >= FULL_READ_SECONDS
+        # Written without the head repository: auto-fix needs it.
+        or not entry.head_repository_read
+    )
 
 
 def _read_entry(directory: Path, external_key: str) -> CachedPullRequest | None:

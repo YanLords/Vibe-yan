@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 
 from git import Repo
 import pytest
@@ -150,6 +151,33 @@ def test_reports_no_commits_on_an_unborn_branch(
         assert not checkout.has_commits()
 
 
+@pytest.mark.parametrize("git_cli_repo", ["files", "reftable"], indirect=True)
+@pytest.mark.parametrize("born", [True, False])
+def test_reads_commits_from_disk_as_git_does(
+    tmp_path: Path, git_cli_repo: Repo, born: bool
+) -> None:
+    if born:
+        git_cli_repo.git.commit("--allow-empty", "-m", "initial")
+        git_cli_repo.git.pack_refs("--all")
+
+    with GitRepo.open(tmp_path) as checkout:
+        assert checkout.has_commits_on_disk() is born
+
+
+def test_reads_commits_from_disk_without_starting_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _init_repo(tmp_path)
+
+    with GitRepo.open(tmp_path) as checkout:
+
+        def no_git(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("git started")
+
+        monkeypatch.setattr(subprocess, "Popen", no_git)
+        assert checkout.has_commits_on_disk()
+
+
 def test_reports_commits_without_reading_the_head_commit(tmp_path: Path) -> None:
     repo = _init_repo(tmp_path)
     head = repo.head.commit.hexsha
@@ -278,3 +306,22 @@ def test_a_branch_that_is_gone_measures_as_nothing_to_compare(tmp_path: Path) ->
     assert checkout is not None
     with checkout:
         assert checkout.changes_on("no-such-branch") is None
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param(None, False, id="clean"),
+        pytest.param("file.txt", True, id="modified"),
+        pytest.param("new.txt", True, id="untracked"),
+    ],
+)
+def test_has_uncommitted_changes(
+    tmp_path: Path, change: str | None, expected: bool
+) -> None:
+    _init_repo(tmp_path)
+    if change is not None:
+        (tmp_path / change).write_text("changed\n")
+
+    with GitRepo.open(tmp_path) as repo:
+        assert repo.has_uncommitted_changes() is expected

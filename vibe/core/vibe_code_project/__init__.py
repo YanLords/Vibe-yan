@@ -18,6 +18,8 @@ from vibe.core.vibe_code_project.picker_service import (
 )
 from vibe.core.vibe_code_project.project_store import (
     REMOTE_PROJECT_KIND,
+    LegacyProjectLinks,
+    LegacyProjectLinksUnparsable,
     VibeProjectsStore,
 )
 from vibe.core.vibe_code_project.selection import (
@@ -40,6 +42,8 @@ from vibe.core.vibe_code_project.telemetry import (
 __all__ = [
     "REMOTE_PROJECT_KIND",
     "VIBE_CODE_PROJECT_PICKER_PAGE_LIMIT",
+    "LegacyProjectLinks",
+    "LegacyProjectLinksUnparsable",
     "LocalProjectLink",
     "ProjectLink",
     "ProjectPickerContext",

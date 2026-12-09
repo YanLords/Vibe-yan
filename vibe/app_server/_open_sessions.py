@@ -1,40 +1,56 @@
 """The sessions every channel of this process has open.
 
 A multiplexed app server opens each session on its own channel, with its own
-session Host. Archiving the sessions a session started reaches sessions other
-channels hold: archived from the store, the channel holding one would save its
-own metadata over the archive. So each Host registers here, and the archive
-goes through the Host that holds the session. A setting written without a
-session reaches the open ones the same way: each re-reads its config files.
-A session whose channel closed mid-turn is parked here, still running, until
-a channel resumes it or its turn work ends.
+session Host. Requests targeting a session another channel holds — whether
+client RPCs or peer-tool calls — go through ``answer_held`` to the channel
+holding it, parked ones included. A setting written without a session reaches
+the open ones through ``reload_config_files``.
+A session whose channel closed mid-turn, or that the server reopened for its
+scheduled loops, is parked here, still running, until a channel resumes it or
+nothing keeps it running.
+
+Titles are per process too: one title lock per session, and the open session
+that generates its titles, so a rename from any channel stops that session's
+titler and writes under the same lock.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 import contextlib
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 import logging
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
-from vibe.app_server.protocol import SessionArchiveParams, SessionArchiveResponse
+from vibe.app_server._stored_session_changes import StoredSessionChanges
+
+if TYPE_CHECKING:
+    from vibe.app_server._session_backend_port import SessionBackend
+    from vibe.app_server._unified_permissions import SavedGrant
 
 
 class OpenSessionHost(Protocol):
-    async def archive_open(
-        self, params: SessionArchiveParams
-    ) -> SessionArchiveResponse | None:
-        """None when this Host does not hold the session open."""
-        ...
-
     async def reload_config_files(self) -> None:
         """Have every open session re-read the config files."""
+        ...
+
+    async def config_rules_revoked(self, rules: Sequence[SavedGrant]) -> None:
+        """Have every open session re-read the config files, and forget the
+        calls its answers that saved one of ``rules`` remembered.
+        """
         ...
 
     def open_selection(self, session_id: str) -> tuple[str, str] | None:
         """The agent and policy the session runs now; None when this Host does
         not hold it open.
+        """
+        ...
+
+    def open_session_ids(self) -> dict[str, str]:
+        """By each id a session this Host holds open has had, its id now: a
+        ``/clear`` gives it a new one.
         """
         ...
 
@@ -46,20 +62,88 @@ _PARK_POLL_S = 0.5
 _STOPPING_GRACE_S = 30.0
 
 
+@runtime_checkable
+class HoldingChannel(Protocol):
+    async def answer_held(
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        owner: tuple[str, str, str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """``method`` answered as this channel's client asking it would be;
+        None when the channel does not hold the session.
+        """
+        ...
+
+
+class OwnedChannel(Protocol):
+    def holding_owner(self) -> tuple[str, str, str, str] | None:
+        """The owner of the client that holds this channel; None for a
+        channel no client holds, or one with no account.
+        """
+        ...
+
+    def held_root(self) -> SessionBackend | None: ...
+
+
 class ParkedSession(Protocol):
-    def has_turn_work(self) -> bool: ...
+    def keeps_running(self) -> bool:
+        """Whether a turn or scheduled loops still need the session open."""
+        ...
+
+    def runs_turn(self) -> bool: ...
 
     async def stop(self) -> None: ...
 
+    def owner(self) -> tuple[str, str, str, str] | None:
+        """The owner of the client that left it running; None without one."""
+        ...
 
-class OpenSessions:
+    def root(self) -> SessionBackend | None: ...
+
+
+class TitleOwner(Protocol):
+    """The open session that generates a session's titles."""
+
+    def stop_titler(self) -> None:
+        """Generate no more titles for the session; a call still running
+        drops its result.
+        """
+        ...
+
+    async def record_title_source(self, source: Literal["auto", "manual"]) -> None:
+        """Record in the session's metadata who chose its current title.
+
+        Called until the session's last metadata write at close, which keeps it.
+        """
+        ...
+
+
+@dataclass(slots=True)
+class _TitleLock:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # Holders and waiters: the lock is dropped once none is left.
+    users: int = 0
+
+
+class OpenSessions:  # noqa: PLR0904 - the process's one registry of open and parked sessions
     def __init__(self) -> None:
         self._hosts: list[OpenSessionHost] = []
+        self._title_locks: dict[str, _TitleLock] = {}
+        self._title_owners: dict[str, TitleOwner] = {}
         self._parked: dict[str, ParkedSession] = {}
         self._watchers: set[asyncio.Task[None]] = set()
         self._stopping: set[asyncio.Task[None]] = set()
         self._settling: dict[str, asyncio.Future[None]] = {}
+        self._closing: dict[str, asyncio.Future[None]] = {}
         self._resumes: dict[str, asyncio.Future[None]] = {}
+        self._answering: dict[str, int] = {}
+        self._channels: list[OwnedChannel] = []
+        # Whether a channel ever registered: only a multiplexed process's do.
+        self.tracks_channels = False
+        self.stored_changes = StoredSessionChanges()
 
     def register(self, host: OpenSessionHost) -> None:
         if host not in self._hosts:
@@ -69,16 +153,108 @@ class OpenSessions:
         if host in self._hosts:
             self._hosts.remove(host)
 
-    async def archive(
-        self, params: SessionArchiveParams
-    ) -> SessionArchiveResponse | None:
-        """Archived through the Host that holds the session open; None when
-        none does.
+    def add_channel(self, channel: OwnedChannel) -> None:
+        """A channel's server, so the owner's turns in flight are found on
+        every channel of the process (``_turns_in_flight``).
         """
-        for host in tuple(self._hosts):
-            response = await host.archive_open(params)
-            if response is not None:
-                return response
+        self.tracks_channels = True
+        if channel not in self._channels:
+            self._channels.append(channel)
+
+    def remove_channel(self, channel: OwnedChannel) -> None:
+        if channel in self._channels:
+            self._channels.remove(channel)
+
+    def channels(self) -> tuple[OwnedChannel, ...]:
+        return tuple(self._channels)
+
+    def parked_sessions(self) -> dict[str, ParkedSession]:
+        return dict(self._parked)
+
+    async def answer_held(
+        self,
+        session_id: str,
+        method: str,
+        params: dict[str, Any],
+        *,
+        claimed: asyncio.Future[None] | None = None,
+        owner: tuple[str, str, str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Answered by the channel that holds the session, a parked one too,
+        once an attach, a stop or the process's own open under way has
+        settled, except the open whose ``claimed`` asks; None when no channel
+        of the process holds it.
+        """
+        while True:
+            while True:
+                settling_as = next(
+                    (
+                        key
+                        for key in (session_id, self._parked_key(session_id))
+                        if key is not None and self.settling(key)
+                    ),
+                    None,
+                )
+                closing = self._closing.get(session_id)
+                claim = self._resumes.get(session_id)
+                if claim is not None and claim is not claimed:
+                    await asyncio.shield(claim)
+                elif settling_as is not None:
+                    await self.wait_stopped(settling_as)
+                elif closing is not None:
+                    await asyncio.shield(closing)
+                else:
+                    break
+            parked_as = self._parked_key(session_id)
+            holders: list[object] = [
+                None if parked_as is None else self._parked.get(parked_as),
+                *self._channels,
+            ]
+            # A parked session is not stopped under a request it answers, such as
+            # a message whose turn has not started yet.
+            answering = parked_as or session_id
+            self._answering[answering] = self._answering.get(answering, 0) + 1
+            try:
+                for holder in holders:
+                    if not isinstance(holder, HoldingChannel):
+                        continue
+                    answered = await holder.answer_held(
+                        session_id, method, params, owner=owner
+                    )
+                    if answered is not None:
+                        return answered
+            finally:
+                left = self._answering[answering] - 1
+                if left:
+                    self._answering[answering] = left
+                else:
+                    del self._answering[answering]
+            if not self._in_transition(session_id, claimed=claimed):
+                return None
+
+    def _in_transition(
+        self, session_id: str, *, claimed: asyncio.Future[None] | None = None
+    ) -> bool:
+        claim = self._resumes.get(session_id)
+        if claim is not None and claim is not claimed:
+            return True
+        if session_id in self._closing:
+            return True
+        return any(
+            key is not None and self.settling(key)
+            for key in (session_id, self._parked_key(session_id))
+        )
+
+    def _parked_key(self, session_id: str) -> str | None:
+        """The id the session was parked under: a compaction since may have
+        given its root another.
+        """
+        if session_id in self._parked:
+            return session_id
+        for key, parked in self._parked.items():
+            root = parked.root()
+            if root is not None and root.session_id == session_id:
+                return key
         return None
 
     async def reload_config_files(self) -> None:
@@ -87,6 +263,53 @@ class OpenSessions:
         """
         for host in tuple(self._hosts):
             await host.reload_config_files()
+
+    async def config_rules_revoked(self, rules: Sequence[SavedGrant]) -> None:
+        """Every open session stops allowing ``rules``, revoked from the config
+        files: it re-reads them, and forgets the calls its own answers that
+        saved one remembered.
+        """
+        for host in tuple(self._hosts):
+            await host.config_rules_revoked(rules)
+
+    @asynccontextmanager
+    async def title_lock(self, session_id: str) -> AsyncIterator[None]:
+        """Hold the session's title lock across both steps of a title write:
+        the runtime's, then the session's metadata.
+
+        A lock lives while it is held or awaited, or while an open session
+        owns the session's titles, so a long-running process keeps none for
+        the sessions it is done with.
+        """
+        entry = self._title_locks.setdefault(session_id, _TitleLock())
+        entry.users += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.users -= 1
+            self._drop_idle_title_lock(session_id)
+
+    def own_titles(self, session_id: str, owner: TitleOwner) -> Callable[[], None]:
+        """Register ``owner`` as the session's titler; returns its release."""
+        self._title_owners[session_id] = owner
+
+        def release() -> None:
+            if self._title_owners.get(session_id) is owner:
+                del self._title_owners[session_id]
+            self._drop_idle_title_lock(session_id)
+
+        return release
+
+    def _drop_idle_title_lock(self, session_id: str) -> None:
+        entry = self._title_locks.get(session_id)
+        if entry is None or entry.users or session_id in self._title_owners:
+            return
+        del self._title_locks[session_id]
+
+    def title_owner(self, session_id: str) -> TitleOwner | None:
+        """The open session generating the session's titles, whichever channel."""
+        return self._title_owners.get(session_id)
 
     def selection(self, session_id: str) -> tuple[str, str] | None:
         """The agent and policy an open session runs now, whichever channel
@@ -100,7 +323,7 @@ class OpenSessions:
 
     def park(self, session_id: str, parked: ParkedSession) -> None:
         """Keep the session running with no channel, until a channel takes it
-        or its turn work ends.
+        or nothing keeps it running.
         """
         self.attached(session_id)
         self._parked[session_id] = parked
@@ -109,6 +332,23 @@ class OpenSessions:
         )
         self._watchers.add(watcher)
         watcher.add_done_callback(self._watchers.discard)
+
+    async def stop_parked(
+        self, session_id: str, *, unless: Callable[[ParkedSession], bool]
+    ) -> None:
+        """Stop a parked session now, as once nothing keeps it running, unless
+        ``unless`` holds for it once a stop or attach under way has settled.
+        """
+        await self.wait_stopped(session_id)
+        parked = self._parked.get(session_id)
+        if parked is None or unless(parked):
+            return
+        self._take_for_stop(session_id)
+        # The exit lets the stop finish rather than cancel it midway.
+        task = asyncio.create_task(self._stop_taken(session_id, parked))
+        self._stopping.add(task)
+        task.add_done_callback(self._stopping.discard)
+        await asyncio.shield(task)
 
     def take_parked(self, session_id: str) -> ParkedSession | None:
         """Take the session for an attach: a resume meanwhile waits until
@@ -126,6 +366,12 @@ class OpenSessions:
 
     def parked(self, session_id: str) -> ParkedSession | None:
         return self._parked.get(session_id)
+
+    def open_session_ids(self) -> dict[str, str]:
+        ids: dict[str, str] = {}
+        for host in tuple(self._hosts):
+            ids |= host.open_session_ids()
+        return ids
 
     def held_open(self, session_id: str) -> bool:
         return self.selection(session_id) is not None
@@ -168,6 +414,22 @@ class OpenSessions:
             if not mine.done():
                 mine.set_result(None)
 
+    @contextlib.contextmanager
+    def closing(self, session_id: str) -> Iterator[None]:
+        """Hold ``answer_held`` while a channel closes ``session_id`` and releases its lease."""
+        mine: asyncio.Future[None] | None = None
+        if session_id not in self._closing:
+            mine = asyncio.get_running_loop().create_future()
+            self._closing[session_id] = mine
+        try:
+            yield
+        finally:
+            if mine is not None:
+                if self._closing.get(session_id) is mine:
+                    del self._closing[session_id]
+                if not mine.done():
+                    mine.set_result(None)
+
     def resuming(self, session_id: str) -> bool:
         return session_id in self._resumes
 
@@ -190,25 +452,31 @@ class OpenSessions:
             self._settling[session_id] = asyncio.get_running_loop().create_future()
 
     async def _stop_when_idle(self, session_id: str, parked: ParkedSession) -> None:
-        while parked.has_turn_work():
+        while parked.keeps_running() or session_id in self._answering:
             await asyncio.sleep(_PARK_POLL_S)
             if self._parked.get(session_id) is not parked:
                 return
         if self._parked.get(session_id) is not parked:
             return
-        del self._parked[session_id]
-        self._busy(session_id)
         # The exit lets a stop under way finish rather than cancel it midway.
         task = asyncio.current_task()
         if task is not None:
             self._watchers.discard(task)
             self._stopping.add(task)
             task.add_done_callback(self._stopping.discard)
-        if await _stop(session_id, parked):
-            self.attached(session_id)
-        else:
-            # Kept, so the process exit tries the stop again.
-            self._parked[session_id] = parked
+        self._take_for_stop(session_id)
+        await self._stop_taken(session_id, parked)
+
+    def _take_for_stop(self, session_id: str) -> None:
+        del self._parked[session_id]
+        self._busy(session_id)
+
+    async def _stop_taken(self, session_id: str, parked: ParkedSession) -> None:
+        try:
+            if not await _stop(session_id, parked):
+                # Kept, so the process exit tries the stop again.
+                self._parked[session_id] = parked
+        finally:
             self.attached(session_id)
 
     async def close(self) -> None:
@@ -240,4 +508,11 @@ async def _stop(session_id: str, parked: ParkedSession) -> bool:
     return True
 
 
-__all__ = ["OpenSessionHost", "OpenSessions", "ParkedSession"]
+__all__ = [
+    "HoldingChannel",
+    "OpenSessionHost",
+    "OpenSessions",
+    "OwnedChannel",
+    "ParkedSession",
+    "TitleOwner",
+]

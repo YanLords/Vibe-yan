@@ -6,15 +6,39 @@ pub mod dotenv;
 pub mod keyring;
 pub mod oidc;
 
+/// Credential carried by client-owned first-party requests (audio/TTS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RequestCredential {
+    ApiKey(String),
+    Oidc,
+}
+
+/// Resolve the request credential for `env_key` on an initialized connection:
+/// when `env_key == "MISTRAL_API_KEY"`, follows the server-bound auth
+/// mechanism on `client` (falling back to the rollout flag only for older
+/// servers that omit `cliAuthMechanism`), then reads process env and keyring.
+pub fn resolve_request_credential(
+    env_key: &str,
+    client: Option<&crate::server::Client>,
+) -> Option<RequestCredential> {
+    if env_key == "MISTRAL_API_KEY" && oidc::uses_oidc_for_client(client) {
+        // Optimistic: the server's handshake decides whether a session is stored.
+        return Some(RequestCredential::Oidc);
+    }
+    resolve_local_api_key(env_key).map(RequestCredential::ApiKey)
+}
+
 /// A non-empty process env value first (empty reads as absent), then the OS
 /// keyring — the single
 /// `ai.mistral.vibe` service only; the legacy `vibe` migration stays on the
 /// server path.
 pub fn resolve_api_key(env_key: &str) -> Option<String> {
-    if env_key == "MISTRAL_API_KEY" && oidc::enabled() {
-        // Optimistic: the server's handshake decides whether a session is stored.
-        return Some(oidc::API_KEY_MARKER.into());
-    }
+    resolve_local_api_key(env_key)
+}
+
+/// Resolve an API key directly from process env and the OS keyring, without
+/// consulting OIDC mode.
+pub fn resolve_local_api_key(env_key: &str) -> Option<String> {
     if env_key.is_empty() {
         return None;
     }
@@ -33,7 +57,7 @@ pub fn resolve_api_key(env_key: &str) -> Option<String> {
 /// handshake's typed missing-key verdict — the universal backstop that
 /// session start, resume, continue, and fork all raise server-side.
 pub fn default_key_present() -> bool {
-    if resolve_api_key("MISTRAL_API_KEY").is_some() {
+    if resolve_request_credential("MISTRAL_API_KEY", None).is_some() {
         return true;
     }
     // When VIBE_ACTIVE_MODEL is set, the active provider may not need a key

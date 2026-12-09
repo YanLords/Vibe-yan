@@ -9,14 +9,14 @@ use crate::core::tools::context::ToolContext;
 use crate::core::tools::execution::batch::{ToolBatchTransition, start_tool_batch};
 use crate::core::wire::completion::{
     AgentCompletionAcceptance, CompletionCandidate, CompletionFinishReason, CompletionResult,
-    CompletionResultPart, CompletionResultSemanticPart, validate_token_usage,
+    CompletionResultPart, CompletionResultSemanticPart, TokenUsage, validate_token_usage,
 };
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::content::content_blocks_to_text;
 use crate::core::wire::content::validate_non_empty_content;
 use crate::core::wire::message::{
     AssistantPart, AssistantRole, AssistantSemanticPart, CandidateMessage, Message, StoredMessage,
-    ToolArguments,
+    ToolArguments, validate_assistant_parts,
 };
 use crate::core::wire::tool::ProtocolError;
 
@@ -156,6 +156,8 @@ pub(in crate::core::turn) struct AcceptedCompletion {
     /// Provider-reported input size of the request, when reported. Measures
     /// the session's estimate correction.
     pub(in crate::core::turn) input_tokens: Option<u64>,
+    /// Provider-reported usage, counted once the reply is committed.
+    pub(in crate::core::turn) usage: Option<Box<TokenUsage>>,
     pub(in crate::core::turn) message: StoredMessage,
     pub(in crate::core::turn) candidate: CompletionCandidate,
     pub(in crate::core::turn) continuation: AcceptedCompletionContinuation,
@@ -415,6 +417,7 @@ fn resolve_accepted(
         next_iteration,
         context_tokens,
         input_tokens,
+        usage: candidate.usage.clone().map(Box::new),
         message: StoredMessage::visible(message),
         candidate,
         continuation,
@@ -428,6 +431,9 @@ fn apply_acceptance(
     if let AgentCompletionAcceptance::ReplaceAssistantContent { content } = acceptance {
         validate_non_empty_content(&content, "replacement assistant content")?;
         candidate.message.replace_content(content);
+        // The next Hook or the commit receives the replaced candidate, so it
+        // must already be a valid assistant message.
+        validate_assistant_parts(&candidate.message.content)?;
     }
     Ok(())
 }
@@ -506,7 +512,7 @@ pub(in crate::core::turn) fn parse_completion_result(
         role: AssistantRole::Assistant,
         content: parts,
     };
-    Message::assistant(message.content.clone()).validate()?;
+    validate_assistant_parts(&message.content)?;
     let has_tool_call = !message.tool_calls().is_empty();
     match result.finish_reason {
         CompletionFinishReason::ToolCall if !has_tool_call => {

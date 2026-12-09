@@ -5,7 +5,7 @@ from enum import StrEnum, auto
 from functools import cache
 from typing import Annotated, Literal, Self
 
-from pydantic import Field, JsonValue, TypeAdapter, model_validator
+from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter, model_validator
 
 from vibe.agents import AgentSafety, AgentType
 from vibe.app_server._effect_models import (
@@ -67,6 +67,7 @@ from vibe.app_server._effect_models import (
     effect_input_json as effect_input_json,
 )
 from vibe.app_server._model import ProtocolModel
+from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
 from vibe.config_values import ThinkingLevel
 from vibe.permissions import PathGrantScope, RequiredPermission
 from vibe.questions import (
@@ -232,9 +233,7 @@ ContentBlock = Annotated[
 
 class MessageAnnotations(ProtocolModel):
     vibe_user_display_content: UserDisplayContent | None = Field(
-        default=None,
-        alias="vibe.userDisplayContent",
-        exclude_if=lambda value: value is None,
+        default=None, alias=USER_DISPLAY_CONTENT, exclude_if=lambda value: value is None
     )
 
 
@@ -333,6 +332,46 @@ class ApprovalDecision(ProtocolModel):
     path_scope: PathGrantScope | None = None
 
 
+class ApprovalGate(StrEnum):
+    """What asked: smart approve's classifier, its guard (a call the classifier
+    or the user's rules cannot clear), the permission gate, or a hook; or a gate
+    a later Runtime added, which is treated like the guard.
+    """
+
+    CLASSIFY = auto()
+    GUARD = auto()
+    ASK = auto()
+    HOOK = auto()
+    UNKNOWN = auto()
+
+
+def _known_gate(value: object) -> object:
+    if value is None or isinstance(value, ApprovalGate):
+        return value
+    if isinstance(value, str) and value in ApprovalGate._value2member_map_:
+        return value
+    return ApprovalGate.UNKNOWN
+
+
+class GrantScopeKind(StrEnum):
+    READS_UNDER = auto()
+    PATHS_UNDER = auto()
+    PATH = auto()
+    COMMAND_PREFIX = auto()
+    EXACT_COMMAND = auto()
+    EXACT_CALL = auto()
+    WORKSPACE_EDITS = auto()
+    TOOL = auto()
+    PERMISSION = auto()
+
+
+class GrantScope(ProtocolModel):
+    """One class of call a remembered approval covers; clients word it."""
+
+    kind: GrantScopeKind
+    subject: str | None = None
+
+
 class ApprovalCallbackDetail(ProtocolModel):
     kind: Literal["approval"] = "approval"
     effect: EffectDetail
@@ -345,6 +384,12 @@ class ApprovalCallbackDetail(ProtocolModel):
     # Why approval is being requested (e.g. smart approve's risk reason); shown in the
     # approval dialog. None for the static per-tool permission gate.
     reason: str | None = None
+    # None from a Runtime that predates it; UNKNOWN for a gate a later one added.
+    gate: Annotated[ApprovalGate | None, BeforeValidator(_known_gate)] = None
+    # What each remembering answer offered would cover.
+    grant_scopes: dict[ApprovalDecisionType, list[GrantScope]] = Field(
+        default_factory=dict
+    )
 
 
 class UserInputCallbackDetail(ProtocolModel):
@@ -668,6 +713,8 @@ class PluginCatalogEntry(ProtocolModel):
     # Everything below comes off the descriptor, which a pinned entry this
     # resolve dropped does not have.
     description: str = ""
+    # Presentation only: `name` stays the identity a mention or toggle uses.
+    display_name: str | None = None
     author: str | None = None
     scope: PluginScope | None = None
     content_sha256: str | None = None
@@ -675,6 +722,10 @@ class PluginCatalogEntry(ProtocolModel):
     installed_root: str | None = None
     components: list[PluginCatalogComponent] = Field(default_factory=list)
     drifted: int = 0
+    # Whether a `vibe.plugin_mention` of this plugin reaches the agent: the
+    # rule `_plugin_mention.mentioned_plugins` applies, so clients never
+    # re-derive it from the other fields.
+    mentionable: bool = False
 
 
 class PluginCatalogDropped(ProtocolModel):
@@ -1081,13 +1132,32 @@ class PublicNoticeEntry(_PublicHistoryEntryBase):
     detail: NoticeDetail
 
 
+type AgentResultOutcome = Literal["completed", "failed", "cancelled"]
+
+
+class PublicAgentResultEntry(_PublicHistoryEntryBase):
+    """How one Turn of a subagent ended, as its parent's model receives it."""
+
+    type: Literal["agent_result"] = "agent_result"
+    # The subagent's path in its session tree, such as `/root/researcher`.
+    agent_path: str
+    # None when the runtime does not name the subagent's session.
+    child_session_id: str | None = None
+    outcome: AgentResultOutcome
+    # The error of a failed Turn, or the reason a cancelled one stopped.
+    message: str | None = None
+    # The subagent's last answer: its result, or what it wrote before it stopped.
+    output: str | None = None
+
+
 PublicHistoryEntry = Annotated[
     PublicMessageEntry
     | PublicReasoningEntry
     | PublicEffectEntry
     | PublicCallbackEntry
     | PublicCheckpointEntry
-    | PublicNoticeEntry,
+    | PublicNoticeEntry
+    | PublicAgentResultEntry,
     Field(discriminator="type"),
 ]
 
@@ -1173,6 +1243,11 @@ class PublicSessionProject(ProtocolModel):
     id: str | None = None
 
 
+# Why this app server shows a session it will not run: a newer build keeps it
+# in a store layout this one only reads.
+type ReadOnlyReason = Literal["store_requires_newer_writer"]
+
+
 class PublicSession(ProtocolModel):
     id: str
     root_session_id: str | None = None
@@ -1180,9 +1255,19 @@ class PublicSession(ProtocolModel):
     started_by_session_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # The session that started this one, attached (as `started_by_session_id`)
+    # or detached.
+    spawned_by_session_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     # A turn another session started ended or was cut short, and the reply
     # to it is still unsent: a client resumes the session to send it.
     owes_reply: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Turns turn/retry re-ran: their error is answered by the retry.
+    retried_turn_ids: list[str] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    awaiting_answer: bool = Field(default=False, exclude_if=lambda value: not value)
     title: str | None = None
     preview: str = ""
     status: PublicSessionStatus
@@ -1230,6 +1315,11 @@ class PublicSession(ProtocolModel):
     # None while unstamped. A listing stamps an unstamped session whose folder is
     # a local project's.
     project: PublicSessionProject | None = None
+    # Set when the session can be read and forked here but takes no turn;
+    # omitted otherwise so old clients and old servers keep working (ADR 0014).
+    read_only_reason: ReadOnlyReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def _default_bumped_at(self) -> Self:
@@ -1392,12 +1482,31 @@ class ImportHarnessDiscovery(ProtocolModel):
     session_count: int = Field(ge=0, strict=True)
 
 
+class ImportSkipReason(StrEnum):
+    FOLDER_MISSING = auto()
+    UNREADABLE = auto()
+
+
+class ImportSkippedSession(ProtocolModel):
+    source_session_id: str
+    source_cwd: str
+    reason: ImportSkipReason
+
+
+class ImportHarnessResult(ProtocolModel):
+    harness: ImportHarness
+    imported_session_count: int = Field(ge=0, strict=True)
+    skipped_sessions: list[ImportSkippedSession]
+
+
 class ImportJob(ProtocolModel):
     id: str
     status: ImportJobStatus
     message: str | None = None
     created_at: int
     updated_at: int
+    # Set once the job completes.
+    results: list[ImportHarnessResult] | None = None
 
 
 class PublicSessionState(ProtocolModel):

@@ -18,11 +18,17 @@ from vibe.core.config import (
 from vibe.core.config.default_orchestrator import build_default_orchestrator
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.paths import GLOBAL_ENV_FILE
+from vibe.core.platform_auth import ApiKeyPlatformCredentialProvider
 from vibe.core.telemetry.send import TelemetryClient
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
 from vibe.core.utils.concurrency import run_sync
 from vibe.observability.logging import logger
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    write_persisted_auth_mechanism,
+)
+from vibe.setup.auth.onboarding_context import without_console_sign_in_urls
 from vibe.utils.keyring import delete_api_key_from_keyring, set_api_key_in_keyring
 from vibe.utils.platform import is_windows
 
@@ -81,6 +87,13 @@ async def apply_provider_to_config(
     *,
     reason: str = "onboarding",
 ) -> bool:
+    # Sign-in URLs that only come from console_base_url are left out, so they
+    # keep following it.
+    config = orchestrator.config
+    configured = next((p for p in config.providers if p.name == provider.name), None)
+    provider = without_console_sign_in_urls(
+        provider, configured, config.console_base_url
+    )
     # exclude_defaults avoids pinning today's field defaults (api_style,
     # reasoning_field_name, empty project_id/region, extra_headers) into config.toml.
     payload = provider.model_dump(mode="json", exclude_none=True, exclude_defaults=True)
@@ -222,13 +235,10 @@ def persist_api_key(
     custom_domain: bool = False,
     orchestrator: ConfigOrchestrator[VibeConfigSchema] | None = None,
 ) -> str:
+    loaded = load_api_key(provider, api_key)
+    if loaded != "completed":
+        return loaded
     env_key = provider.api_key_env_var
-    if not env_key:
-        return "env_var_error:<empty>"
-    try:
-        os.environ[env_key] = api_key
-    except ValueError:
-        return f"env_var_error:{env_key}"
     try:
         set_api_key_in_keyring(env_key, api_key)
     except KeyringError:
@@ -250,15 +260,55 @@ def persist_api_key(
                 "Failed to remove stale plaintext API key from env file", exc_info=err
             )
     if provider.backend == Backend.MISTRAL:
+        is_first_party_mistral_key = (
+            not provider.api_key_env_var
+            or provider.api_key_env_var == "MISTRAL_API_KEY"
+        )
+        if is_first_party_mistral_key:
+            # Persist the user's explicit choice of API-key authentication for
+            # first-party Mistral so restarts and rollout-flag flips keep it.
+            # Custom-env-var gateways and third-party providers remain independent.
+            try:
+                write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+            except OSError as err:
+                logger.warning(
+                    "Could not persist API-key authentication mechanism: %s", err
+                )
         try:
             config_orchestrator = orchestrator or run_sync(build_default_orchestrator())
             telemetry = TelemetryClient(
                 config_getter=lambda: config_orchestrator.config,
                 launch_context=launch_context,
+                credentials=(
+                    (
+                        lambda env_var: ApiKeyPlatformCredentialProvider(
+                            env_var, bypass_oidc=True, mechanism_source="explicit"
+                        )
+                    )
+                    if is_first_party_mistral_key
+                    else None
+                ),
             )
             telemetry.send_onboarding_api_key_added(custom_domain=custom_domain)
         except Exception:
             pass
+    return "completed"
+
+
+def load_api_key(provider: ProviderConfig, api_key: str) -> str:
+    """Make a key another process already stored usable in this one.
+
+    Nothing is written: writing the keyring again from several processes at
+    once can fail and fall back to a plaintext copy in the ``.env`` file.
+    Returns the same outcomes as ``persist_api_key``.
+    """
+    env_key = provider.api_key_env_var
+    if not env_key:
+        return "env_var_error:<empty>"
+    try:
+        os.environ[env_key] = api_key
+    except ValueError:
+        return f"env_var_error:{env_key}"
     return "completed"
 
 

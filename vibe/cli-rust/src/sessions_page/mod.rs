@@ -33,7 +33,7 @@ pub use leases::{held, lease_locked};
 pub use model::Sort;
 pub use preview::{read_due as read_preview, Preview};
 pub use row::{Project, Session};
-pub use trigger::left_opens;
+pub use trigger::{left_opens, left_opens_now};
 
 /// Sessions the page loads at most; past it the oldest are left out.
 pub const MAX_SESSIONS: usize = 5000;
@@ -87,6 +87,14 @@ pub struct SessionsPage {
     pub folders_shown: bool,
     /// Where the folders column was painted, for the mouse.
     pub folders_area: ratatui::layout::Rect,
+    /// The title and filters rows a drag selects, painted last frame.
+    pub title_selection: crate::selection::Region,
+    /// The search row cells between them, which a drag never selects.
+    pub title_chrome: Vec<crate::selection::RowSpan>,
+    /// The preview's title, state and facts a drag selects, painted last frame.
+    pub header_selection: crate::selection::Region,
+    /// The header's wrapped rows, which a copy rejoins into their line.
+    pub header_folds: crate::selection::Folds,
     /// The list request generation; a late page from an older open is dropped.
     pub generation: u64,
     /// Sessions whose lease another process holds.
@@ -98,6 +106,8 @@ pub struct SessionsPage {
     pub awaiting_server: bool,
     /// A session switch the page handed to the conversation view, still loading.
     pub switching: Option<Switching>,
+    /// The startup page ignores input until then; `None` for a page opened from the composer.
+    pub accepts_at: Option<crate::clock::UiInstant>,
 }
 
 pub use switch::{switching, Switching};
@@ -140,8 +150,10 @@ pub fn open(app: &mut App, client: &Arc<Client>, trigger: Trigger) {
     page.rename = None;
     page.busy = None;
     page.ticket += 1;
+    app.sessions_page.accepts_at = None;
     if trigger == Trigger::Startup {
         app.session.resume_picker_shown = true;
+        app.sessions_page.accepts_at = Some(crate::startup_input::accepts_at());
     }
     if starting(app) {
         app.sessions_page.awaiting_server = true;
@@ -183,14 +195,21 @@ fn starting(app: &App) -> bool {
     matches!(app.session.status, crate::app::Status::Starting)
 }
 
-/// Drop a selection over the list or the preview: their text is about to move or go.
+/// Drop a selection over the page's text: it is about to move or go.
 pub fn clear_selections(app: &mut App) {
-    crate::selection::clear_region(app, crate::selection::RegionId::BottomApp);
-    crate::selection::clear_region(app, crate::selection::RegionId::Preview);
+    use crate::selection::RegionId;
+    for owner in [
+        RegionId::BottomApp,
+        RegionId::Preview,
+        RegionId::SessionsTitle,
+        RegionId::PreviewHeader,
+    ] {
+        crate::selection::clear_region(app, owner);
+    }
 }
 
-/// Close the page, back on the session it was opened from.
-pub fn close(app: &mut App) {
+/// Close the page, back on the session it was opened from; prompts held for the startup page go to it.
+pub fn close(app: &mut App, client: &Arc<Client>) {
     // Its selection was over its own text, which the conversation now covers.
     clear_selections(app);
     app.sessions_page.open = false;
@@ -203,6 +222,9 @@ pub fn close(app: &mut App) {
     if app.sessions_page.trigger == Trigger::Startup {
         app.session.initial_prompt = None;
         app.sessions_page.trigger = Trigger::Left;
+    }
+    if std::mem::take(&mut app.session.held_for_picker) {
+        crate::message_queue::flush_pending(app, client);
     }
 }
 

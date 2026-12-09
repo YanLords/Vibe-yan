@@ -19,27 +19,22 @@ fn no_flags_resolve_to_defaults() {
 }
 
 #[test]
-fn agent_flag_selects_agent() {
-    assert_eq!(
-        control(&["--agent", "lean"]),
-        ExecutionControl {
-            agent: Some("lean".into()),
-            approval_policy: None,
+fn agent_and_approval_policy_flags_select_them() {
+    for (case, args, approval_policy) in [
+        ("agent", &["--agent", "reviewer"][..], None),
+        (
+            "policy alongside the agent",
+            &["--agent", "reviewer", "--approval-policy", "ask"],
+            Some("ask"),
+        ),
+    ] {
+        let want = ExecutionControl {
+            agent: Some("reviewer".into()),
+            approval_policy: approval_policy.map(Into::into),
             auto_approve: false,
-        }
-    );
-}
-
-#[test]
-fn approval_policy_flag_selects_the_policy_alongside_the_agent() {
-    assert_eq!(
-        control(&["--agent", "lean", "--approval-policy", "ask"]),
-        ExecutionControl {
-            agent: Some("lean".into()),
-            approval_policy: Some("ask".into()),
-            auto_approve: false,
-        }
-    );
+        };
+        assert_eq!(control(args), want, "{case}");
+    }
 }
 
 #[test]
@@ -65,24 +60,24 @@ fn auto_approve_and_yolo_resolve_identically() {
 
 #[test]
 fn smart_approve_selects_the_policy_and_keeps_the_agent() {
-    let control = control(&["--smart-approve", "--agent", "lean"]);
-    assert_eq!(control.agent, Some("lean".into()));
+    let control = control(&["--smart-approve", "--agent", "reviewer"]);
+    assert_eq!(control.agent, Some("reviewer".into()));
     assert_eq!(control.approval_policy, Some("smart-approve".into()));
 }
 
 #[test]
 fn exec_control_flags_coexist_with_resume_flags() {
-    let cli = Cli::try_parse_from(["vibe", "--agent", "lean", "--continue"])
+    let cli = Cli::try_parse_from(["vibe", "--agent", "reviewer", "--continue"])
         .expect("flags parse together");
     assert!(cli.continue_session);
-    assert_eq!(cli.execution_control().agent, Some("lean".into()));
+    assert_eq!(cli.execution_control().agent, Some("reviewer".into()));
 }
 
 #[test]
 fn agent_config_serializes_exec_control_camel_case() {
     let value: Value = serde_json::to_value(AgentConfig {
         cwd: Some("/x".into()),
-        agent: Some("lean".into()),
+        agent: Some("reviewer".into()),
         approval_policy: Some("smart-approve".into()),
         auto_approve: true,
         ..Default::default()
@@ -90,7 +85,7 @@ fn agent_config_serializes_exec_control_camel_case() {
     .unwrap();
     assert_eq!(
         value,
-        json!({"cwd": "/x", "agent": "lean", "approvalPolicy": "smart-approve", "autoApprove": true})
+        json!({"cwd": "/x", "agent": "reviewer", "approvalPolicy": "smart-approve", "autoApprove": true})
     );
 }
 

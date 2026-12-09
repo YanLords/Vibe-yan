@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum, auto
 from http import HTTPStatus
 from pathlib import Path
 import shutil
+import time
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
@@ -16,6 +17,9 @@ from vibe.core.config.harness_files._paths import GLOBAL_SKILLS_DIR
 from vibe.core.platform_auth import (
     PlatformCredentialFactory,
     PlatformCredentialProvider,
+    PrincipalInvalidationTracker,
+    ScopeKey,
+    credential_scope,
 )
 from vibe.core.platform_auth._mistral import mistral_credentials
 from vibe.core.skills.models import REGISTRY_LATEST_ALIAS, ManifestEntry, SkillScope
@@ -30,6 +34,7 @@ from vibe.core.skills.registry import (
 from vibe.core.skills.registry._client import RegistrySkillsClient, RegistrySkillsError
 from vibe.core.skills.registry._manifest import ManifestReadError, SkillManifest
 from vibe.core.skills.registry.models import RegistrySkillItem, SkillVersionInfo
+from vibe.core.utils.keyed_cache import KeyedCache
 from vibe.observability.logging import logger
 from vibe.utils.paths import resolves_within
 
@@ -397,6 +402,56 @@ async def list_catalog(
     endpoint = await asyncio.to_thread(_resolve_endpoint, config, credentials)
     if endpoint is None:
         return []
+    return await _list_endpoint_catalog(endpoint)
+
+
+# Long enough for every session a burst of clients opens to read one listing.
+_SHARED_CATALOG_REUSE_SECONDS = 30.0
+
+
+class SharedSkillCatalog:
+    """``list_catalog`` per endpoint and credential, shared for half a minute; failures are not reused."""
+
+    def __init__(
+        self,
+        *,
+        reuse_seconds: float = _SHARED_CATALOG_REUSE_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._listings: KeyedCache[ScopeKey, list[CatalogItem]] = KeyedCache(
+            reuse_seconds, clock=clock
+        )
+        self._invalidations = PrincipalInvalidationTracker()
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        self._invalidations.record(principal)
+        if principal is None:
+            self._listings.invalidate(lambda _key: True)
+            return
+        self._listings.invalidate(lambda key: key.matches_principal(principal))
+
+    async def list(
+        self,
+        config: VibeConfigSchema,
+        *,
+        credentials: PlatformCredentialFactory | None = None,
+    ) -> list[CatalogItem]:
+        started_seq = self._invalidations.seq
+        endpoint = await asyncio.to_thread(_resolve_endpoint, config, credentials)
+        if endpoint is None:
+            return []
+        scope = await credential_scope(endpoint.credentials, endpoint.api_base)
+        if scope is None:
+            return await _list_endpoint_catalog(endpoint)
+        pinned = _Endpoint(endpoint.api_base, scope.credentials)
+        if self._invalidations.scope_was_invalidated(scope.key, started_seq):
+            return await _list_endpoint_catalog(pinned)
+        return list(
+            await self._listings.get(scope.key, lambda: _list_endpoint_catalog(pinned))
+        )
+
+
+async def _list_endpoint_catalog(endpoint: _Endpoint) -> list[CatalogItem]:
     async with RegistrySkillsClient(endpoint.api_base, endpoint.credentials) as client:
         items = await client.list_catalog(page_size=_PAGE_SIZE)
     catalog: list[CatalogItem] = []

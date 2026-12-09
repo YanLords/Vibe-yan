@@ -5,6 +5,10 @@ subagents a turn left running, interrupts them, and reads what each did:
 its status, store, usage, cost and steps. Cached input tokens reach the
 session's stats and each subagent's usage, and are priced the same way.
 Client tools a subagent calls name it as their caller.
+
+Each test through the server runs on both runtime paths: the Session API
+path, which waits for and stops the subagents with Session API procedures,
+and the direct path, which asks the local runtime.
 """
 
 from __future__ import annotations
@@ -25,9 +29,13 @@ pytest.importorskip("mistralai_vibe_local_harness.vibe")
 from mistralai_vibe_local_harness.protocol import RustTokenUsage
 from mistralai_vibe_local_harness.vibe import (
     RequestSentTelemetry,
+    UnifiedHarnessSessionBackend,
     UnifiedHarnessSessionBackendHost,
 )
 from mistralai_vibe_local_harness.vibe._completion import report_request_sent
+from mistralai_vibe_local_harness.vibe._session_api_transport import (
+    LocalSessionApiTransport,
+)
 from mistralai_vibe_local_harness.vibe._subagents._controller import SubagentController
 from tests.stubs.local_sandbox import (
     EXECUTE_COMPLETION,
@@ -73,6 +81,8 @@ pytestmark = [
     ),
 ]
 
+_SESSION_API_SWITCH = "VIBE_EXPERIMENTAL_LOCAL_RUNTIME_SESSION_API"
+
 _SUBAGENT_METHODS = {
     "session/subagents/interrupt",
     "session/subagents/read",
@@ -96,6 +106,7 @@ class _Client:
         self._next_id = 0
         self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
         self._notifications: list[dict[str, Any]] = []
+        self._callbacks: list[dict[str, Any]] = []
         self._notified = asyncio.Condition()
         self._reader = asyncio.create_task(self._read())
 
@@ -108,6 +119,10 @@ class _Client:
             elif "id" not in message:
                 async with self._notified:
                     self._notifications.append(message)
+                    self._notified.notify_all()
+            elif message["method"] == "callback/call":
+                async with self._notified:
+                    self._callbacks.append(message["params"])
                     self._notified.notify_all()
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -174,8 +189,22 @@ class _Session:
         return await self.client.request(method, {"sessionId": self.id, **params})
 
 
+@pytest.fixture(params=["session_api", "direct"])
+def runtime_path(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Literal["session_api", "direct"]:
+    """The path the server's sessions take to the runtime."""
+    path = cast(Literal["session_api", "direct"], request.param)
+    monkeypatch.setenv(
+        _SESSION_API_SWITCH, "true" if path == "session_api" else "false"
+    )
+    return path
+
+
 @pytest_asyncio.fixture
-async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Client]:
+async def client(
+    monkeypatch: pytest.MonkeyPatch, runtime_path: Literal["session_api", "direct"]
+) -> AsyncIterator[_Client]:
     peer, transport = memory_transport_pair()
     monkeypatch.setattr(
         StdioJsonRpcTransport, "from_standard_streams", lambda: transport
@@ -318,6 +347,110 @@ async def test_wait_returns_once_the_subagent_a_turn_left_running_settles(
 
 
 @pytest.mark.asyncio
+async def test_stopping_the_root_right_after_wait_preserves_the_subagent_outcome(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
+) -> None:
+    """*Prepare*: A parent that spawns a subagent and answers without waiting
+        for it; on the Session API path, recording the subagent's outcome on
+        the controller is held briefly after the child's Turn terminates.
+    *Do*: Release the subagent, wait for it, and immediately send
+        ``session/stop`` before releasing the controller's outcome save; then
+        open a second server, resume the root, and read both its subagents and
+        its history.
+    *Assert*: The controller waited for the in-flight outcome save instead of
+        cancelling its watcher, so on resume the subagent's record is idle
+        (not interrupted by host restart) and its outcome notification was
+        delivered to the root.
+    """
+    # Prepare
+    if runtime_path == "direct":
+        pytest.skip("only the Session API wait can return before the controller saves")
+    model = _held(spawn_only("reader", _CHILD_TASK))
+    monkeypatch.setattr(EXECUTE_COMPLETION, model)
+    record_outcome = SubagentController._record_outcome
+    record_entered = asyncio.Event()
+    allow_record = asyncio.Event()
+
+    async def delayed_record(
+        self: SubagentController, agent_name: str, outcome: Any
+    ) -> None:
+        record_entered.set()
+        await allow_record.wait()
+        await record_outcome(self, agent_name, outcome)
+
+    monkeypatch.setattr(SubagentController, "_record_outcome", delayed_record)
+
+    @contextlib.asynccontextmanager
+    async def _serve_client() -> AsyncIterator[_Client]:
+        peer, transport = memory_transport_pair()
+        monkeypatch.setattr(
+            StdioJsonRpcTransport, "from_standard_streams", lambda: transport
+        )
+        serving = asyncio.create_task(serve_stdio())
+        rpc = _Client(peer)
+        try:
+            await rpc.request(
+                "initialize", {"clientInfo": {"name": "subagents-test", "version": "1"}}
+            )
+            await rpc.notify("initialized", {})
+            yield rpc
+        finally:
+            await rpc.close()
+            await serving
+
+    # Do
+    async with _serve_client() as first:
+        session = await _start(first, project)
+        await session.run_turn(_SPAWNING_TASK)
+        await asyncio.wait_for(model.child_started.wait(), timeout=10)
+        before_stop = await session.call("session/subagents/read")
+        storage_root = Path(before_stop["subagents"][0]["sessionDir"]).parent.parent
+        model.release.set()
+        settled = await session.call("session/subagents/wait", timeoutMs=10_000)
+        await asyncio.wait_for(record_entered.wait(), timeout=5)
+        stop_task = asyncio.create_task(session.call("session/stop"))
+        # Release the delayed outcome save while ``close()`` is in its grace
+        # window — before ``session/stop`` returns.
+        await asyncio.sleep(0.05)
+        allow_record.set()
+        await asyncio.wait_for(stop_task, timeout=5)
+
+    # Check the persisted store *before* resuming: if ``close()`` cancelled the
+    # watcher instead of letting it finish saving, the record is still
+    # ``running`` and the notification was never queued or delivered.
+    from mistralai_vibe_local_harness.vibe._storage import UnifiedSessionStore
+    from mistralai_vibe_local_harness.vibe._subagents._models import (
+        CompletedChildTurnOutcome,
+        IdleChild,
+    )
+
+    root_stored = UnifiedSessionStore(storage_root, session.id).load()
+
+    # Assert
+    assert settled == {"settled": True, "running": []}
+    subagents_state = root_stored.runtime_state.subagents
+    assert subagents_state is not None
+    child_record = subagents_state.children["reader"]
+    assert isinstance(child_record.state, IdleChild)
+    assert isinstance(child_record.state.last_outcome, CompletedChildTurnOutcome)
+    assert child_record.last_notified_generation == 1
+    assert subagents_state.notifications.pending == []
+
+    # Resuming also sees the saved idle record and delivers no restart-interrupted
+    # outcome.
+    async with _serve_client() as second:
+        resumed = await second.request("session/resume", {"sessionId": session.id})
+        read = await second.request("session/subagents/read", {"sessionId": session.id})
+
+    assert resumed["state"]["session"]["id"] == session.id
+    [subagent] = read["subagents"]
+    assert subagent["name"] == "reader"
+    assert subagent["status"] == "idle"
+
+
+@pytest.mark.asyncio
 async def test_interrupt_interrupts_a_running_subagent_with_the_reason(
     client: _Client, project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -411,7 +544,10 @@ async def test_a_subagent_closed_to_make_room_is_still_read_as_closed(
 
 @pytest.mark.asyncio
 async def test_a_failed_interrupt_is_reported_for_its_subagent_only(
-    client: _Client, project: Path, monkeypatch: pytest.MonkeyPatch
+    client: _Client,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
 ) -> None:
     """*Prepare*: A parent that spawns two subagents and answers without
     waiting; neither answers, and interrupting the first fails.
@@ -422,22 +558,22 @@ async def test_a_failed_interrupt_is_reported_for_its_subagent_only(
     # Prepare
     model = _held(spawn_two("analyst", "reader", _CHILD_TASK))
     monkeypatch.setattr(EXECUTE_COMPLETION, model)
-    interrupt_child = SubagentController._interrupt_child
-
-    async def failing_for_the_analyst(
-        self: SubagentController, agent_name: str, *args: Any, **kwargs: Any
-    ) -> Any:
-        if agent_name == "analyst":
-            raise RuntimeError("the analyst's interrupt failed")
-        return await interrupt_child(self, agent_name, *args, **kwargs)
-
-    monkeypatch.setattr(SubagentController, "_interrupt_child", failing_for_the_analyst)
+    if runtime_path == "direct":
+        _fail_the_analysts_host_interrupt(monkeypatch)
     session = await _start(client, project)
 
     # Do
     try:
         await session.run_turn(_SPAWNING_TASK)
         await asyncio.wait_for(model.child_started.wait(), timeout=10)
+        if runtime_path == "session_api":
+            listed = await session.call("session/subagents/read")
+            [analyst_id] = [
+                subagent["sessionId"]
+                for subagent in listed["subagents"]
+                if subagent["name"] == "analyst"
+            ]
+            _fail_the_api_interrupt_of(monkeypatch, analyst_id)
         interrupted = await session.call(
             "session/subagents/interrupt", reason="time limit reached"
         )
@@ -452,6 +588,220 @@ async def test_a_failed_interrupt_is_reported_for_its_subagent_only(
     assert reader["name"] == "reader"
     assert reader["outcome"] == "interrupted"
     assert reader["error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime_path", ["session_api", "direct"], indirect=True)
+async def test_turn_interrupt_on_subagent_session_id_stops_only_that_subagent(
+    client: _Client,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
+) -> None:
+    """*Prepare*: A parent that spawns two subagents and answers without
+    waiting; neither answers.
+    *Do*: Read the first subagent's active turn ID, send ``turn/interrupt``
+    with a wrong ``expectedTurnId``, then with the real turn ID, then again
+    once stopped, and finally for an unknown session ID.
+    *Assert*: A wrong ``expectedTurnId`` fails with ``stale_turn`` naming the
+    child's active turn ID; the real ``turn/interrupt`` stops only the first
+    subagent while leaving the second running; interrupting once stopped
+    answers ``conflict``; an unknown ID answers ``not_found``.
+    """
+    del runtime_path
+    # Prepare
+    model = _held(spawn_two("analyst", "reader", _CHILD_TASK))
+    monkeypatch.setattr(EXECUTE_COMPLETION, model)
+    session = await _start(client, project)
+
+    # Do
+    try:
+        await session.run_turn(_SPAWNING_TASK)
+        await asyncio.wait_for(model.child_started.wait(), timeout=10)
+        listed = await session.call("session/subagents/read")
+        analyst_id = next(
+            s["sessionId"] for s in listed["subagents"] if s["name"] == "analyst"
+        )
+        analyst_state = await client.request("session/read", {"sessionId": analyst_id})
+        analyst_turn_id = analyst_state["state"]["session"]["status"]["activeTurnId"]
+
+        with pytest.raises(_RpcError) as stale_while_running:
+            await client.request(
+                "turn/interrupt",
+                {"sessionId": analyst_id, "expectedTurnId": "wrong-turn-id"},
+            )
+
+        interrupted = await client.request(
+            "turn/interrupt",
+            {"sessionId": analyst_id, "expectedTurnId": analyst_turn_id},
+        )
+        statuses: dict[str, str] = {}
+        for _ in range(100):
+            after_one = await session.call("session/subagents/read")
+            statuses = {s["name"]: s["status"] for s in after_one["subagents"]}
+            if statuses["analyst"] == "interrupted":
+                break
+            await asyncio.sleep(0.05)
+
+        analyst_history: list[dict[str, Any]] = []
+        for _ in range(100):
+            root_state = await client.request("session/read", {"sessionId": session.id})
+            analyst_history = [
+                entry
+                for entry in root_state["state"]["history"]
+                if entry.get("type") == "agent_result"
+                and entry.get("agentPath", "").endswith("/analyst")
+            ]
+            if analyst_history:
+                break
+            await asyncio.sleep(0.05)
+
+        with pytest.raises(_RpcError) as stale_after_stop:
+            await client.request(
+                "turn/interrupt",
+                {"sessionId": analyst_id, "expectedTurnId": analyst_turn_id},
+            )
+        with pytest.raises(_RpcError) as unknown_error:
+            await client.request(
+                "turn/interrupt",
+                {"sessionId": "unknown-subagent-id", "expectedTurnId": analyst_turn_id},
+            )
+        statuses_after_errors = {
+            s["name"]: s["status"]
+            for s in (await session.call("session/subagents/read"))["subagents"]
+        }
+    finally:
+        model.release.set()
+
+    # Assert
+    assert stale_while_running.value.error["code"] == "stale_turn"
+    assert stale_while_running.value.error["data"]["activeTurnId"] == analyst_turn_id
+    assert interrupted["accepted"] is True
+    assert statuses["analyst"] == "interrupted"
+    assert statuses["reader"] == "running"
+    assert any(
+        entry.get("message") == "Stopped by user" for entry in analyst_history
+    ), analyst_history
+    assert stale_after_stop.value.error["code"] == "conflict"
+    assert unknown_error.value.error["code"] == "not_found"
+    assert statuses_after_errors["reader"] == "running"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime_path", ["session_api", "direct"], indirect=True)
+async def test_turn_interrupt_on_subagent_session_id_stops_a_callback_waiting_subagent(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
+) -> None:
+    """*Prepare*: A session with interactive approval callbacks whose parent
+    spawns a subagent that blocks waiting for approval on ``bash``.
+    *Do*: Wait for the subagent's approval callback, then send
+    ``turn/interrupt`` on that subagent's own ``sessionId`` and wait for
+    subagents to settle.
+    *Assert*: The interrupt is accepted, the wait settles, and the subagent's
+    status becomes interrupted.
+    """
+    del runtime_path
+    # Prepare
+    peer, transport = memory_transport_pair()
+    monkeypatch.setattr(
+        StdioJsonRpcTransport, "from_standard_streams", lambda: transport
+    )
+    monkeypatch.setattr(
+        EXECUTE_COMPLETION,
+        ScriptedModel({
+            _SPAWNING_TASK: [
+                ("run_typescript", {"code": spawn_only("writer", _CHILD_TASK)})
+            ],
+            _CHILD_TASK: [("bash", {"command": "touch blocked.txt"})],
+        }),
+    )
+    serving = asyncio.create_task(serve_stdio())
+    rpc = _Client(peer)
+    try:
+        await rpc.request(
+            "initialize",
+            {
+                "clientInfo": {"name": "subagents-test", "version": "1"},
+                "capabilities": {"callbackKinds": ["approval"]},
+            },
+        )
+        await rpc.notify("initialized", {})
+        started = await rpc.request(
+            "session/start",
+            {
+                "agentConfig": {
+                    "cwd": str(project),
+                    "approvalPolicy": ApprovalPolicyName.ASK.value,
+                    "trustWorkspace": True,
+                    "headless": False,
+                }
+            },
+        )
+        session = _Session(rpc, started["state"]["session"]["id"])
+
+        # Do
+        await session.run_turn(_SPAWNING_TASK)
+        async with rpc._notified:
+            await asyncio.wait_for(
+                rpc._notified.wait_for(
+                    lambda: any(
+                        cb.get("callback", {}).get("sessionId") != session.id
+                        for cb in rpc._callbacks
+                    )
+                ),
+                timeout=10,
+            )
+        [writer_cb] = [
+            cb
+            for cb in rpc._callbacks
+            if cb.get("callback", {}).get("sessionId") != session.id
+        ]
+        writer_id = writer_cb["callback"]["sessionId"]
+        writer_turn_id = writer_cb["callback"]["turnId"]
+
+        interrupted = await rpc.request(
+            "turn/interrupt", {"sessionId": writer_id, "expectedTurnId": writer_turn_id}
+        )
+        settled = await session.call("session/subagents/wait", timeoutMs=10_000)
+        read = await session.call("session/subagents/read")
+    finally:
+        await rpc.close()
+        await serving
+
+    # Assert
+    [writer] = read["subagents"]
+    assert interrupted["accepted"] is True
+    assert settled["settled"] is True
+    assert writer["status"] == "interrupted"
+
+
+def _fail_the_analysts_host_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    interrupt_child = SubagentController._interrupt_child
+
+    async def failing_for_the_analyst(
+        self: SubagentController, agent_name: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        if agent_name == "analyst":
+            raise RuntimeError("the analyst's interrupt failed")
+        return await interrupt_child(self, agent_name, *args, **kwargs)
+
+    monkeypatch.setattr(SubagentController, "_interrupt_child", failing_for_the_analyst)
+
+
+def _fail_the_api_interrupt_of(
+    monkeypatch: pytest.MonkeyPatch, session_id: str
+) -> None:
+    """Make interrupting the Turn of Session ``session_id`` raise."""
+    interrupt_turn = UnifiedHarnessSessionBackend.interrupt_turn
+
+    async def failing_for_it(self: UnifiedHarnessSessionBackend, params: Any) -> Any:
+        if params.session_id == session_id:
+            raise RuntimeError("the analyst's interrupt failed")
+        return await interrupt_turn(self, params)
+
+    monkeypatch.setattr(UnifiedHarnessSessionBackend, "interrupt_turn", failing_for_it)
 
 
 @pytest.mark.asyncio
@@ -567,6 +917,52 @@ async def test_a_subagent_whose_store_is_slow_is_read_without_its_usage(
     assert subagent["spawnCallId"] is not None
     assert subagent["usage"] is None
     assert subagent["costUsd"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_read_whose_session_api_listing_fails_reports_the_records(
+    client: _Client,
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_path: Literal["session_api", "direct"],
+) -> None:
+    """*Prepare*: A parent that spawns a subagent and waits for it; listing
+        subagents through the Session API then fails.
+    *Do*: Read the subagents.
+    *Assert*: The read still lists the subagent, idle, with its usage.
+    """
+    # Prepare
+    if runtime_path == "direct":
+        pytest.skip("the direct path lists no subagent through the Session API")
+    monkeypatch.setattr(
+        EXECUTE_COMPLETION,
+        ScriptedModel({
+            _SPAWNING_TASK: [
+                ("run_typescript", {"code": spawn_and_wait("reader", _CHILD_TASK)})
+            ]
+        }),
+    )
+    session = await _start(client, project)
+    await session.run_turn(_SPAWNING_TASK)
+    request = LocalSessionApiTransport.request
+
+    async def listing_fails(
+        self: LocalSessionApiTransport, method: str, *args: Any
+    ) -> Any:
+        if method == "app_server/subagents/list":
+            raise RuntimeError("subagents/list failed")
+        return await request(self, method, *args)
+
+    monkeypatch.setattr(LocalSessionApiTransport, "request", listing_fails)
+
+    # Do
+    read = await session.call("session/subagents/read")
+
+    # Assert
+    [subagent] = read["subagents"]
+    assert subagent["name"] == "reader"
+    assert subagent["status"] == "idle"
+    assert subagent["usage"] is not None
 
 
 @pytest.mark.asyncio
@@ -703,7 +1099,7 @@ def test_steps_count_each_subagents_agent_calls_only() -> None:
 
     # Prepare
     def payload(
-        purpose: Literal["agent", "compaction", "title"], turn_id: str | None
+        purpose: Literal["agent", "compaction", "classify"], turn_id: str | None
     ) -> RequestSentTelemetry:
         return _request_sent("m", purpose=purpose, turn_id=turn_id)
 
@@ -717,7 +1113,7 @@ def test_steps_count_each_subagents_agent_calls_only() -> None:
         payload("agent", "child-1:turn:1"),
         payload("agent", "child-1:turn:2"),
         payload("compaction", "child-1:turn:2"),
-        payload("title", None),
+        payload("classify", None),
     ):
         record(sent)
 
@@ -731,7 +1127,7 @@ def test_steps_count_each_subagents_agent_calls_only() -> None:
 def _request_sent(
     model: str,
     *,
-    purpose: Literal["agent", "compaction", "title"] = "agent",
+    purpose: Literal["agent", "compaction", "classify"] = "agent",
     turn_id: str | None,
 ) -> RequestSentTelemetry:
     return RequestSentTelemetry(

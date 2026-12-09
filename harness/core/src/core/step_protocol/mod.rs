@@ -24,8 +24,15 @@ use crate::core::config::{HarnessConfigUpdate, HarnessSettings};
 use crate::core::features::compaction::CompactionTrigger;
 use crate::core::features::notifications::Notification;
 use crate::core::features::permissions::{ApprovalFailureReason, ApprovalOutcome};
-use crate::core::hooks::{HookPoint, HookResult};
-use crate::core::wire::completion::CompletionResult;
+use crate::core::features::usage::CommittedTokenUsage;
+use crate::core::helpers::AgentMessageContext;
+use crate::core::hooks::{
+    CompletionHookOutput, HookPoint, HookResult, PreAgentTurnOutput, PreLlmCallOutput,
+    PreToolCallOutput,
+};
+use crate::core::wire::completion::{
+    AgentCompletionAcceptance, CompletionResult, CompletionResultPart,
+};
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::tool::{ProtocolError, ToolResult};
 use crate::core::wire::user_message::{OutputType, UserMessageMode};
@@ -141,6 +148,26 @@ pub(crate) struct Inspection {
     pub(super) context_revision: u64,
     pub(super) tool_catalog_revision: u64,
     pub(super) last_input_id: u64,
+    /// Tokens of the committed replies and successful compactions; absent
+    /// until one reports usage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) token_usage: Option<CommittedTokenUsage>,
+    /// Input plus output tokens of the latest committed reply: the size the
+    /// compaction check compares with its threshold. Absent when there is no
+    /// measurement: before the first reply, after a reply without usage or
+    /// reporting no input, after a compaction, or after a change of model
+    /// facts, of the compaction model's window or of image delivery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) context_tokens: Option<u64>,
+    /// Tokens of the current or latest Turn's committed replies and of the
+    /// automatic compactions inside it; absent until that Turn reports usage.
+    /// A compaction between Turns counts only in `token_usage`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) turn_token_usage: Option<CommittedTokenUsage>,
+    /// The keys of the live instructions a Runtime set, sorted; absent when
+    /// none is live.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) instruction_keys: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -159,6 +186,8 @@ pub(crate) enum HarnessCommand {
     ApprovalCompleted {
         action_id: String,
         outcome: ApprovalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     ApprovalFailed {
         action_id: String,
@@ -177,6 +206,12 @@ pub(crate) enum HarnessCommand {
         output_type: Option<OutputType>,
     },
     ContextMessage {
+        content: Vec<ContentBlock>,
+    },
+    ContextInput {
+        turn_id: String,
+        mode: UserMessageMode,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         content: Vec<ContentBlock>,
     },
     InstructionsUpsert {
@@ -252,6 +287,7 @@ impl HarnessCommand {
             Self::UserMessage { .. } => "user_message",
             Self::AgentMessage { .. } => "agent_message",
             Self::ContextMessage { .. } => "context_message",
+            Self::ContextInput { .. } => "context_input",
             Self::InstructionsUpsert { .. } => "instructions_upsert",
             Self::InstructionsDelete { .. } => "instructions_delete",
             Self::Notification { .. } => "notification",
@@ -273,6 +309,46 @@ impl HarnessCommand {
         }
     }
 
+    /// Every content block the command gives Core, in order.
+    pub(crate) fn content_blocks(&self) -> Vec<&ContentBlock> {
+        match self {
+            Self::UserMessage { content, .. }
+            | Self::ContextMessage { content }
+            | Self::ContextInput { content, .. } => content.iter().collect(),
+            Self::AgentMessage { message, .. } => match message {
+                AgentMessageContext::Task { content, .. }
+                | AgentMessageContext::Message { content, .. } => content.iter().collect(),
+                AgentMessageContext::Result { .. } => Vec::new(),
+            },
+            Self::Notification { notification } => notification.content.iter().collect(),
+            Self::CompletionSucceeded { result, .. } => result
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    CompletionResultPart::Content(block) => Some(block),
+                    CompletionResultPart::Semantic(_) => None,
+                })
+                .collect(),
+            Self::HookCompleted { result, .. } => hook_result_content(result),
+            Self::ToolSucceeded { result, .. } | Self::ToolFailed { result, .. } => {
+                result.content().iter().collect()
+            }
+            Self::ApprovalCompleted { .. }
+            | Self::ApprovalFailed { .. }
+            | Self::InstructionsUpsert { .. }
+            | Self::InstructionsDelete { .. }
+            | Self::Compact { .. }
+            | Self::Reconfigure { .. }
+            | Self::CompletionModelInputResyncRequested { .. }
+            | Self::CompletionFailed { .. }
+            | Self::HookFailed { .. }
+            | Self::FilesystemSucceeded { .. }
+            | Self::FilesystemFailed { .. }
+            | Self::FailTurn { .. }
+            | Self::Interrupt { .. } => Vec::new(),
+        }
+    }
+
     pub(crate) fn correlated_action_id(&self) -> Option<&str> {
         match self {
             Self::ApprovalCompleted { action_id, .. }
@@ -290,6 +366,7 @@ impl HarnessCommand {
             Self::UserMessage { .. }
             | Self::AgentMessage { .. }
             | Self::ContextMessage { .. }
+            | Self::ContextInput { .. }
             | Self::InstructionsUpsert { .. }
             | Self::InstructionsDelete { .. }
             | Self::Notification { .. }
@@ -298,6 +375,43 @@ impl HarnessCommand {
             | Self::Interrupt { .. } => None,
         }
     }
+}
+
+fn hook_result_content(result: &HookResult) -> Vec<&ContentBlock> {
+    let content = match result {
+        HookResult::PreAgentTurn(
+            PreAgentTurnOutput::Continue {
+                user_content: content,
+            }
+            | PreAgentTurnOutput::Skip { reason: content },
+        )
+        | HookResult::PreLlmCall(PreLlmCallOutput::Skip { reason: content })
+        | HookResult::PostLlmCall(
+            CompletionHookOutput::Retry { feedback: content }
+            | CompletionHookOutput::Reject { reason: content }
+            | CompletionHookOutput::Accept {
+                acceptance: AgentCompletionAcceptance::ReplaceAssistantContent { content },
+            },
+        )
+        | HookResult::PostAgentTurn(
+            CompletionHookOutput::Retry { feedback: content }
+            | CompletionHookOutput::Reject { reason: content }
+            | CompletionHookOutput::Accept {
+                acceptance: AgentCompletionAcceptance::ReplaceAssistantContent { content },
+            },
+        )
+        | HookResult::PreToolCall(PreToolCallOutput::Skip { reason: content }) => content,
+        HookResult::PostToolCall { tool_result } => tool_result.content(),
+        HookResult::PreLlmCall(PreLlmCallOutput::Continue)
+        | HookResult::PostLlmCall(CompletionHookOutput::Accept {
+            acceptance: AgentCompletionAcceptance::Candidate,
+        })
+        | HookResult::PostAgentTurn(CompletionHookOutput::Accept {
+            acceptance: AgentCompletionAcceptance::Candidate,
+        })
+        | HookResult::PreToolCall(PreToolCallOutput::Continue { .. }) => return Vec::new(),
+    };
+    content.iter().collect()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

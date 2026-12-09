@@ -19,6 +19,7 @@ mod filesystem;
 mod history_and_rejections;
 mod lifecycle_hooks;
 mod programmatic_tools;
+mod repeated_program_failures;
 mod skills;
 mod subagents;
 mod tools_and_hooks;
@@ -203,6 +204,8 @@ fn inspection_serializes_the_idle_running_and_completed_lifecycle() {
             "tool_catalog_revision": 0,
             "has_pending_model_input": false,
             "last_input_id": 2,
+            "token_usage": {"input_tokens": 0, "output_tokens": 20, "cached_input_tokens": 0},
+            "turn_token_usage": {"input_tokens": 0, "output_tokens": 20, "cached_input_tokens": 0},
         })
     );
 }

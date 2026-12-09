@@ -12,18 +12,18 @@ use crate::ui::{styled_text, theme};
 pub(super) fn render_block(b: &Block, width: u16, frame: Frame, out: &mut Out) {
     match b {
         Block::Heading(1, inline) => {
-            let inner = (width as usize).saturating_sub(2 * frame.pad);
+            let inner = frame.body(width);
             push_wrapped(out, inline, inner, |_, row| match frame.center_h1 {
                 true => vec![pad(frame.pad + inner.saturating_sub(cell_width(row)) / 2)],
                 false => vec![pad(frame.pad)],
             });
         }
         Block::Heading(_, inline) | Block::Paragraph(inline) => {
-            let body = (width as usize).saturating_sub(2 * frame.pad);
+            let body = frame.body(width);
             push_wrapped(out, inline, body, |_, _| vec![pad(frame.pad)]);
         }
         Block::Rule => {
-            let inner = (width as usize).saturating_sub(2 * frame.pad);
+            let inner = frame.body(width);
             let rule = |out: &mut Out| {
                 out.lines.push(Line::from(vec![
                     pad(frame.pad),
@@ -39,11 +39,11 @@ pub(super) fn render_block(b: &Block, width: u16, frame: Frame, out: &mut Out) {
         Block::Code(lang, lines) => render_code(lang, lines, width, frame, out),
         Block::List { start, items } => render_list(*start, items, (0, 0), width, frame, out),
         Block::Table { headers, rows } => {
-            super::table::render_table(headers, rows, width, frame.pad, out);
+            super::table::render_table(headers, rows, frame.body(width), frame.pad, out);
             out.table += 1;
         }
         Block::Quote(inline) => {
-            let inner = (width as usize).saturating_sub(2 * frame.pad + 2);
+            let inner = frame.body(width).saturating_sub(2);
             let bar = match frame.profile {
                 Profile::Assistant => theme::md_keyline(),
                 Profile::Widget => Style::default().fg(theme::md_widget_quote_bar()),
@@ -55,7 +55,7 @@ pub(super) fn render_block(b: &Block, width: u16, frame: Frame, out: &mut Out) {
     }
 }
 
-/// Push the rows `inline` wraps into after their `lead`, folding continuation rows.
+/// Push the rows `inline` wraps into after their `lead`, folding continuation rows; a row a hard break opens keeps a blank lead (an indent, not a quote bar) out of selections too.
 fn push_wrapped(
     out: &mut Out,
     inline: &[Sc],
@@ -65,8 +65,10 @@ fn push_wrapped(
     for (index, (row, gap)) in wrap_chars_folded(inline, width).into_iter().enumerate() {
         let lead = lead(index, &row);
         let hang = lead.iter().map(Span::width).sum::<usize>() as u16;
+        let blank = lead.iter().all(|span| span.content.trim().is_empty());
         out.lines.push_row(lead, &row);
-        out.lines.fold_last(Fold::hung(gap, hang));
+        let broken = (index > 0 && blank).then(|| Fold::indented(hang));
+        out.lines.fold_last(Fold::hung(gap, hang).or(broken));
     }
 }
 
@@ -76,7 +78,7 @@ fn push_wrapped(
 /// A chat fence sits inside a keyline box, like a table: one rule row above
 /// and below, one rail column either side.
 fn render_code(lang: &str, lines: &[Vec<Span<'static>>], width: u16, frame: Frame, out: &mut Out) {
-    let content = (width as usize).saturating_sub(2 * frame.pad);
+    let content = frame.body(width);
     // Below five content columns the box cannot fit its rails and text: bare fence.
     if frame.profile == Profile::Assistant && content >= 5 {
         boxed_code(lang, lines, content, frame, out);
@@ -213,7 +215,7 @@ fn render_list(
     let fg = Style::default().fg(marker_color);
     for (marker, item) in markers(start, items.len(), depth).iter().zip(items) {
         let marker_len = marker.width();
-        let avail = (width as usize).saturating_sub(2 * frame.pad + indent + marker_len);
+        let avail = frame.body(width).saturating_sub(indent + marker_len);
         push_wrapped(out, &item.inline, avail, |i, _| {
             let marker = match i {
                 0 => Span::styled(marker.clone(), fg),

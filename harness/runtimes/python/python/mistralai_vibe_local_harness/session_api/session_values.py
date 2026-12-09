@@ -3,6 +3,7 @@
 import builtins
 import re
 from dataclasses import dataclass
+from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Final, Literal, Self, get_args
 
 from pydantic import (
@@ -34,6 +35,34 @@ INSTRUCTIONS_KEY_MAX_LENGTH = 128
 INSTRUCTIONS_KEY_PATTERN = r"^[A-Za-z0-9._:-]+$"
 """The characters an instructions key may use, matching Core: letters, digits, `.`, `_`, `:`
 and `-`."""
+
+CORE_INSTRUCTIONS_KEY_PREFIXES = ("core.", "core:")
+"""Instructions keys starting with these, in any letter case, belong to Core, which holds the
+Session's catalogs under them."""
+
+
+def reject_core_instructions_key(key: str) -> str:
+    """Return `key` unchanged. Raise `ValueError` when it starts with `core.` or `core:`, in any
+    letter case."""
+
+    if key.lower().startswith(CORE_INSTRUCTIONS_KEY_PREFIXES):
+        raise ValueError(
+            "instructions keys starting with 'core.' or 'core:', in any letter case, "
+            "are reserved for the harness"
+        )
+    return key
+
+
+def require_absolute_skill_path(path: str) -> str:
+    """Return `path` unchanged. Raise `ValueError` unless it is an absolute POSIX or Windows path.
+
+    The path names a file in the sandbox or on the client's machine, not on the host running
+    this code, so both path styles are checked whatever the host's operating system."""
+
+    if not (PurePosixPath(path).is_absolute() or PureWindowsPath(path).is_absolute()):
+        raise ValueError("skill path must be absolute")
+    return path
+
 
 INSTRUCTIONS_CONTENT_PATTERN = r"\S"
 """Instructions content must hold a character that is not whitespace, as Core requires."""
@@ -119,7 +148,11 @@ class SessionModel(ForwardCompatibleModel):
 EXPERIMENTAL: Final[dict[str, JsonValue]] = {"x-experimental": True}
 """Marks a model or field as experimental, as its ``json_schema_extra``.
 
-A minor release can change or remove a model or field that carries the mark, without a
+One value of a closed set is marked as its own type alias,
+``Annotated[Literal["value"], Field(json_schema_extra=EXPERIMENTAL)]``, joined to the set's
+other values with ``|`` (see ``RepeatedToolFailureStopReason``).
+
+A minor release can change or remove a model, field or value that carries the mark, without a
 compatibility path. The Session API schema shows the mark as ``x-experimental``, and the public
 contract snapshot (``scripts/public_contract.py``) does not record what carries it.
 """
@@ -174,9 +207,15 @@ class ProtocolError(SessionModel):
     details: JsonValue = None
 
 
-type CompletedStopReason = Literal[
-    "iteration_limit", "skipped", "rejected", "output_limit", "repeated_tool_failure"
+type RepeatedToolFailureStopReason = Annotated[
+    Literal["repeated_tool_failure"], Field(json_schema_extra=EXPERIMENTAL)
 ]
+"""Experimental: a minor release may change or remove it, with the identical-failure limit
+(`maxIdenticalToolFailures`) that produces it."""
+type CompletedStopReason = (
+    Literal["iteration_limit", "skipped", "rejected", "output_limit"]
+    | RepeatedToolFailureStopReason
+)
 
 
 class CompletedTermination(SessionModel):
@@ -191,6 +230,12 @@ class CompletedTermination(SessionModel):
     The worker writes it, and the clients of the Session decrypt it. This field is experimental: a
     minor release can change it without a compatibility path."""
 
+
+type RetryCategory = Annotated[
+    Literal["rate_limited", "server_error", "timed_out", "connection", "unknown"],
+    Field(json_schema_extra=EXPERIMENTAL),
+]
+"""Why a model call failed before the runtime tries it again. Experimental, like `RetryState`."""
 
 # Open: a newer server may name a cause this client does not know yet.
 type CancelledCause = Literal["lifetime_limit", "idle_limit", "budget_limit"] | str

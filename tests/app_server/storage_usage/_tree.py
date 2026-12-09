@@ -40,6 +40,7 @@ class Tree:
         cwd: Path | None = None,
         parent: str | None = None,
         meta: bool = True,
+        worktrees: list[Path] = (),  # type: ignore[assignment]
     ) -> Path:
         folder = self.sessions_root / "unified" / session_id
         write(folder / "journal" / "000001", size)
@@ -60,6 +61,7 @@ class Tree:
                     "environment": {
                         "working_directory": None if cwd is None else str(cwd)
                     },
+                    "worktrees": [{"path": str(item)} for item in worktrees],
                 })
             )
         return folder
@@ -95,6 +97,9 @@ class Tree:
         admin = self.home / "repo" / ".git" / "worktrees" / (admin_name or name)
         admin.mkdir(parents=True, exist_ok=True)
         (admin / "index").write_bytes(b"index")
+        (admin / "gitdir").write_text(f"{folder / '.git'}\n")
+        (admin / "commondir").write_text("../..\n")
+        (admin / "HEAD").write_text(f"ref: refs/heads/vibe/{name}\n")
         if copy_on_write:
             (admin / "config.worktree").write_text(
                 "[core]\n\tcheckStat = minimal\n\ttrustctime = false\n"

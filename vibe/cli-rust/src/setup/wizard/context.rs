@@ -36,12 +36,18 @@ pub struct OnboardingContext {
     /// client-side guess: it also weighs the provider's backend.
     pub supports_browser_sign_in: bool,
     pub oidc_enabled: bool,
+    /// Whether the server permits storing a Mistral API key on this setup
+    /// flow (from `SetupStatus.allowMistralApiKeySetup`).
+    pub allow_mistral_api_key_setup: bool,
     /// The server-resolved TLS trust flag (ADR 0015).
     pub enable_system_trust_store: bool,
     /// The administrator-pinned console URL (`VIBE_CUSTOM_CONSOLE_URL`), when
     /// the server resolved one: sign-in locks to it and the domain cannot be
     /// modified.
     pub pinned_console_url: Option<String>,
+    /// The provider's sign-in URLs come from `console_base_url`, not from
+    /// the config (`SetupStatus.signInUrlsDerived`).
+    pub sign_in_urls_derived: bool,
     /// The provider's key env var when the shell sets it: it overrides any
     /// key setup saves, so the sign-in target screen warns.
     pub shell_key_override: Option<String>,
@@ -56,8 +62,10 @@ impl Default for OnboardingContext {
             theme: "auto".into(),
             supports_browser_sign_in: true,
             oidc_enabled: false,
+            allow_mistral_api_key_setup: true,
             enable_system_trust_store: false,
             pinned_console_url: None,
+            sign_in_urls_derived: false,
             shell_key_override: None,
         }
     }
@@ -85,8 +93,14 @@ impl OnboardingContext {
             theme,
             supports_browser_sign_in: status.supports_browser_sign_in,
             oidc_enabled: status.oidc_enabled,
+            // Legacy skew fallback when an older server omits `allowMistralApiKeySetup`
+            // (or when the rollout flag is off): mirrors `credentials::oidc::uses_oidc_for_client`.
+            allow_mistral_api_key_setup: status
+                .allow_mistral_api_key_setup
+                .unwrap_or(!status.oidc_enabled),
             enable_system_trust_store: status.enable_system_trust_store,
             pinned_console_url: status.pinned_console_url.clone(),
+            sign_in_urls_derived: status.sign_in_urls_derived,
             shell_key_override: shell_override_env_var(
                 status.active_credential_source.as_deref(),
                 &status.provider,
@@ -103,9 +117,12 @@ pub fn shell_override_env_var(source: Option<&str>, provider: &ProviderView) -> 
 
 /// Whether the wizard still holds the launch snapshot: provider, console,
 /// and vibe URL all equal what the server resolved before the wizard opened,
-/// so no on-prem tenant resolution could add information.
+/// so no on-prem tenant resolution could add information. Sign-in URLs
+/// derived from `console_base_url` are not in the config, so a snapshot
+/// holding them never matches.
 pub fn matches_launch_snapshot(context: &OnboardingContext, snapshot: &OnboardingContext) -> bool {
-    context.provider == snapshot.provider
+    !snapshot.sign_in_urls_derived
+        && context.provider == snapshot.provider
         && context.console_base_url == snapshot.console_base_url
         && context.vibe_base_url == snapshot.vibe_base_url
 }
@@ -214,6 +231,13 @@ pub fn configured_custom_api_base(provider: &ProviderView) -> Option<String> {
         return None;
     }
     Some(api.to_owned())
+}
+
+/// The configured custom sign-in target, if any: its domain, else its
+/// split-horizon API base. *Other* is preselected for it, and choosing
+/// *Mistral AI* warns before replacing it.
+pub fn configured_custom_target(provider: &ProviderView) -> Option<String> {
+    configured_custom_domain(provider).or_else(|| configured_custom_api_base(provider))
 }
 
 /// The configured split-horizon API base belonging to the admin-pinned

@@ -7,6 +7,7 @@ use crate::core::step_protocol::Outcome;
 use crate::core::step_protocol::configuration_update;
 use crate::core::step_protocol::{DeterminismContext, HarnessCommand};
 use crate::core::turn::{ReportedToolResult, TurnEvent, dispatch};
+use crate::core::wire::content::validate_image_sources;
 use crate::core::wire::tool::{ProtocolError, StructuredContent, ToolResult};
 
 /// Classifies one Step Protocol command and delegates turn lifecycle events.
@@ -20,13 +21,19 @@ pub(crate) fn reduce(
     determinism: DeterminismContext,
 ) -> Result<Outcome, CoreError> {
     validate_correlation(state, &command)?;
+    validate_image_sources(command.content_blocks())?;
 
     match command {
-        HarnessCommand::ApprovalCompleted { action_id, outcome } => dispatch(
+        HarnessCommand::ApprovalCompleted {
+            action_id,
+            outcome,
+            reason,
+        } => dispatch(
             state,
             TurnEvent::Approval {
                 action_id,
                 resolution: Ok(outcome),
+                reason,
             },
             determinism,
         ),
@@ -35,6 +42,7 @@ pub(crate) fn reduce(
             TurnEvent::Approval {
                 action_id,
                 resolution: Err(reason),
+                reason: None,
             },
             determinism,
         ),
@@ -79,6 +87,19 @@ pub(crate) fn reduce(
         HarnessCommand::ContextMessage { content } => {
             dispatch(state, TurnEvent::ContextMessage { content }, determinism)
         }
+        HarnessCommand::ContextInput {
+            turn_id,
+            mode,
+            content,
+        } => dispatch(
+            state,
+            TurnEvent::ContextInput {
+                turn_id,
+                mode,
+                content,
+            },
+            determinism,
+        ),
         HarnessCommand::InstructionsUpsert { key, content } => dispatch(
             state,
             TurnEvent::InstructionsUpsert { key, content },

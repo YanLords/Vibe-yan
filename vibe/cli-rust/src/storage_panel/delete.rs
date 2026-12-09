@@ -78,12 +78,14 @@ pub fn begin(app: &mut App, single: Option<(String, String)>) -> Vec<String> {
     let pending = match single {
         Some((id, title)) => {
             app.storage.busy = Some(format!("Deleting \"{title}\"…"));
+            let snapshot = app.storage.usage.snapshot.as_ref();
+            let row = snapshot.and_then(|s| s.sessions.iter().find(|s| s.session_id == id));
             Pending {
                 single: Some(title),
                 suggested: 0,
                 selected: vec![id],
                 unselected: Vec::new(),
-                estimate: None,
+                estimate: row.and_then(row_estimate),
                 measured_at,
             }
         }
@@ -132,19 +134,22 @@ pub fn deleted(app: &mut App, answer: Result<StorageSessionsDeleteResponse, Stri
             return crate::notices::failed(app, &format!("Failed to delete: {error}"));
         }
     };
-    if pending.single.is_none() {
-        report::bulk_delete(
-            app,
-            &report::BulkDeleteCounts {
-                suggested: pending.suggested,
-                selected: pending.selected.len(),
-                deleted: answer.removed.len(),
-                refused: answer.kept.len(),
-                estimated: pending.estimate.map_or(0, |e| e.bytes),
-                measured: answer.freed_bytes,
-            },
-        );
-    }
+    let (source, suggested) = match pending.single {
+        Some(_) => (report::Source::Row, None),
+        None => (report::Source::Review, Some(pending.suggested)),
+    };
+    report::bulk_delete(
+        app,
+        &report::BulkDeleteCounts {
+            source,
+            suggested,
+            selected: pending.selected.len(),
+            deleted: answer.removed.len(),
+            refused: answer.kept.len(),
+            estimated: pending.estimate.map_or(0, |e| e.bytes),
+            measured: answer.freed_bytes,
+        },
+    );
     for text in result_rows(app, &pending, &answer) {
         status(app, &text);
     }
@@ -181,11 +186,9 @@ fn result_rows(
         .map(|kept| (title_of(app, &kept.id), session_reason(&kept.reason)))
         .collect();
     rows.extend(kept_row(&sessions, ("session", "sessions")));
-    rows.extend(kept_text(
-        &answer.kept_worktrees,
-        &[],
-        ("worktree", "worktrees"),
-    ));
+    let snapshot = app.storage.usage.snapshot.as_ref();
+    let noun = ("worktree", "worktrees");
+    rows.extend(kept_text(&answer.kept_worktrees, snapshot, noun));
     if !pending.unselected.is_empty() {
         let count = plural(pending.unselected.len(), "session", "sessions");
         let names = pending.unselected.join(", ");
@@ -223,6 +226,25 @@ fn drop_deleted(app: &mut App, answer: &StorageSessionsDeleteResponse, measured_
         snapshot
             .sessions
             .retain(|s| !removed.contains(&s.session_id));
+        let cleanup = &mut snapshot.leftover_cleanup;
+        let removed_wt_bytes: u64 = snapshot
+            .worktrees
+            .iter()
+            .filter(|w| {
+                worktrees.contains(&w.id)
+                    && cleanup.worktree_ids.contains(&w.id)
+                    && !cleanup.unverified_worktree_ids.contains(&w.id)
+            })
+            .filter_map(|w| w.bytes)
+            .sum();
+        cleanup.reclaimable_bytes = cleanup.reclaimable_bytes.saturating_sub(removed_wt_bytes);
+        cleanup.worktree_ids.retain(|id| !worktrees.contains(id));
+        cleanup
+            .unverified_worktree_ids
+            .retain(|id| !worktrees.contains(id));
+        cleanup
+            .broken_worktree_ids
+            .retain(|id| !worktrees.contains(id));
         snapshot.worktrees.retain(|w| !worktrees.contains(&w.id));
         for worktree in &mut snapshot.worktrees {
             worktree.session_ids.retain(|id| !removed.contains(id));

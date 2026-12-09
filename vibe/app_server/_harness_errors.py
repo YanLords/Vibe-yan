@@ -15,7 +15,7 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionNotFoundError,
 )
 from vibe.app_server._error_message_cap import bounded_error_message
-from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_backend_port import SESSION_NOT_FOUND, SessionBackendError
 from vibe.app_server.protocol import ProtocolErrorCode
 
 
@@ -23,7 +23,9 @@ async def harness_call[ResultT](operation: Awaitable[ResultT]) -> ResultT:
     try:
         return await operation
     except HarnessSessionNotFoundError as exc:
-        raise SessionBackendError(ProtocolErrorCode.NOT_FOUND, str(exc)) from exc
+        raise SessionBackendError(
+            ProtocolErrorCode.NOT_FOUND, str(exc), {"harnessCode": SESSION_NOT_FOUND}
+        ) from exc
     except HarnessNotImplementedError as exc:
         raise SessionBackendError(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from exc
     except HarnessSessionError as exc:
@@ -45,7 +47,16 @@ _DIRECT_SESSION_ERROR_CODES: dict[str, ProtocolErrorCode] = {
 
 
 # Internal harness errors the client explains to the user: not Vibe bugs.
-_EXPLAINED_HARNESS_CODES = frozenset({"store_requires_newer_reader"})
+_EXPLAINED_HARNESS_CODES = frozenset({
+    "store_requires_newer_reader",
+    "store_requires_newer_writer",
+})
+
+
+def harness_code(exc: SessionBackendError) -> str | None:
+    """The harness error code a backend error carries, if the harness raised it."""
+    code = exc.data.get("harnessCode") if isinstance(exc.data, dict) else None
+    return code if isinstance(code, str) else None
 
 
 def raise_session_backend_error(exc: HarnessSessionError) -> Never:
@@ -99,12 +110,15 @@ def raise_session_backend_error(exc: HarnessSessionError) -> Never:
             ProtocolErrorCode.INVALID_PARAMS, str(exc), exc.details
         ) from exc
     code = {
+        "background_processes_running": ProtocolErrorCode.CONFLICT,
         "child_session_requires_parent": ProtocolErrorCode.CONFLICT,
         "client_command_conflict": ProtocolErrorCode.CONFLICT,
         "fork_active_turn": ProtocolErrorCode.CONFLICT,
         "fork_entry_not_found": ProtocolErrorCode.INVALID_PARAMS,
         "fork_entry_required": ProtocolErrorCode.CONFLICT,
+        "plugin_rewrite_busy": ProtocolErrorCode.CONFLICT,
         "session_busy": ProtocolErrorCode.CONFLICT,
+        "store_requires_newer_writer": ProtocolErrorCode.CONFLICT,
         "turn_conflict": ProtocolErrorCode.CONFLICT,
         "turn_queue_pending": ProtocolErrorCode.CONFLICT,
         "unfinished_work_migration": ProtocolErrorCode.CONFLICT,

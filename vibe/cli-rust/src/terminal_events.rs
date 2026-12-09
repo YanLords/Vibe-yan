@@ -1,11 +1,14 @@
 //! Filtered Crossterm events with bounded backpressure.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
 use tokio::sync::{mpsc, oneshot};
 
+use crate::cli::StartupInput;
 use crate::key_burst::KeyBurst;
 use crate::mouse::pixels;
 use crate::program_status::detection::Detection;
@@ -21,6 +24,10 @@ const FULL_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 pub struct Reader {
     pauses: std_mpsc::Sender<Pause>,
     pub program_status: Detection,
+    /// A pause kept for the rest of the run; the reader cannot answer another one.
+    kept: std::sync::Mutex<Option<Paused>>,
+    /// Set while paused, so the tmux focus poller sends nothing meanwhile.
+    paused: Arc<AtomicBool>,
 }
 
 struct Pause {
@@ -31,32 +38,56 @@ struct Pause {
 /// Keeps the reader paused; dropping it resumes reading.
 pub struct Paused {
     _resume: std_mpsc::Sender<()>,
+    paused: Arc<AtomicBool>,
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        self.paused.store(false, Ordering::Relaxed);
+    }
 }
 
 impl Reader {
     /// Stop reading the terminal; returns once the reader thread no longer touches it.
     pub async fn pause(&self) -> Paused {
+        let kept = self.kept.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(paused) = kept {
+            return paused;
+        }
+        self.paused.store(true, Ordering::Relaxed);
         let (stopped, stopped_rx) = oneshot::channel();
         let (resume_tx, resume) = std_mpsc::channel();
         if self.pauses.send(Pause { stopped, resume }).is_ok() {
             let _ = stopped_rx.await;
         }
-        Paused { _resume: resume_tx }
+        Paused {
+            _resume: resume_tx,
+            paused: self.paused.clone(),
+        }
+    }
+
+    /// Keep the reader paused until the run ends.
+    pub fn keep(&self, paused: Paused) {
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(paused);
     }
 }
 
-pub fn spawn() -> (mpsc::Receiver<Event>, Reader) {
+pub fn spawn(startup: StartupInput) -> (mpsc::Receiver<Event>, Reader) {
     let (tx, rx) = mpsc::channel(CHANNEL_CAP);
     let (pauses_tx, pauses) = std_mpsc::channel();
     let program_status = Detection::default();
     let deadline = program_status.query();
     let detection = program_status.clone();
-    std::thread::spawn(move || read_terminal(&tx, &pauses, detection, deadline));
+    let paused = Arc::new(AtomicBool::new(false));
+    crate::tmux::focus::spawn(tx.downgrade(), paused.clone());
+    std::thread::spawn(move || read_terminal(&tx, &pauses, detection, deadline, startup));
     (
         rx,
         Reader {
             pauses: pauses_tx,
             program_status,
+            kept: std::sync::Mutex::default(),
+            paused,
         },
     )
 }
@@ -67,12 +98,17 @@ fn read_terminal(
     pauses: &std_mpsc::Receiver<Pause>,
     detection: Detection,
     deadline: Option<Instant>,
+    startup: StartupInput,
 ) {
     let mut filter = TerminalInputFilter::default();
     let mut bursts = KeyBurst::default();
     let mut coalesce = pixels::Coalesce::default();
     crate::platform::keep_key_records();
     let mut typed = crate::typeahead::read(&mut filter);
+    // A picker or wizard opens first: input typed before it was never meant for it.
+    if startup == StartupInput::Ignored {
+        typed.clear();
+    }
     let submit = crate::typeahead::take_submit(&mut typed);
     if cfg!(windows) {
         typed = bursts.push(typed, crate::clock::real_now());

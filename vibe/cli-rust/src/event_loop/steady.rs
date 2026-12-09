@@ -12,7 +12,7 @@ use super::helpers::{apply_command, frame_settled, redraw_frame};
 use super::keys::{handle_input_batch, next_input, LoopState};
 use super::notifications::{absorb_notification, surface_server_close};
 use super::suspend::suspend_once;
-use super::{EventLoop, LoopExit, REDRAW_INTERVAL};
+use super::{EventLoop, LoopExit, QuitReason, REDRAW_INTERVAL};
 use crate::clock;
 
 impl EventLoop {
@@ -47,7 +47,7 @@ impl EventLoop {
                     guard: &mut self.terminal_guard,
                     reader: &self.input_reader,
                 };
-                let quit = open_external_editor(
+                if let Some(signal) = open_external_editor(
                     &mut self.app,
                     &self.client,
                     handoff,
@@ -56,9 +56,9 @@ impl EventLoop {
                     &mut deferred_notification,
                     file,
                 )
-                .await?;
-                if quit {
-                    return Ok(LoopExit::Quit);
+                .await?
+                {
+                    return Ok(LoopExit::Quit(QuitReason::Signal(signal)));
                 }
                 state.redraw_pending = true;
                 continue;
@@ -80,7 +80,7 @@ impl EventLoop {
                 // First: a signal must land even while other sources are
                 // continuously ready, and Ctrl+Z suspension must not leave a
                 // Burst backlog of missed animation ticks.
-                _ = shutdown.wait() => return Ok(LoopExit::Quit),
+                signal = shutdown.wait() => return Ok(LoopExit::Quit(QuitReason::Signal(signal))),
                 _ = selection_scroll.tick(), if crate::selection::is_auto_scrolling(&self.app)
                     || crate::mouse::is_track_paging(&self.app) =>
                 {
@@ -209,7 +209,7 @@ impl EventLoop {
                         &self.config_tx,
                         event,
                     ) {
-                        return Ok(LoopExit::Quit);
+                        return Ok(LoopExit::Quit(QuitReason::User));
                     }
                     if self.app.trust.open {
                         // Keys typed at the chat frame must not answer a gate
@@ -260,6 +260,10 @@ impl EventLoop {
                     crate::feedback::hide_expired(&mut self.app);
                     state.redraw_pending = true;
                 }
+                _ = clock::sleep_until(self.app.user_hints.working_deadline()) => {
+                    self.app.on_working_hint_due();
+                    state.redraw_pending = true;
+                }
                 _ = clock::sleep_until_real(self.app.subagents.refresh_at) => {
                     // One fetch per 50ms window, even while updates stream.
                     crate::subagents::start_refresh(&mut self.app, &self.client);
@@ -292,8 +296,8 @@ impl EventLoop {
                     event,
                     &mut state,
                 ) {
-                    None => return Ok(LoopExit::Quit),
-                    Some(reset_blink) => {
+                    Err(reason) => return Ok(LoopExit::Quit(reason)),
+                    Ok(reset_blink) => {
                         if reset_blink {
                             blink.reset();
                         }

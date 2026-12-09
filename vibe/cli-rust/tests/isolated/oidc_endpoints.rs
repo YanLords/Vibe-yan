@@ -1,7 +1,8 @@
 //! First-party audio credential swaps through a fake app-server.
 
 use serde_json::json;
-use vibe_rs::credentials::{oidc, resolve_api_key};
+use vibe_rs::credentials::{oidc, resolve_api_key, resolve_request_credential, RequestCredential};
+use vibe_rs::server::CliAuthMechanism;
 use vibe_rs::setup::wizard::{actions, Action, OnboardingState};
 
 use crate::onboarding_common::{fake_server, sandbox};
@@ -11,10 +12,36 @@ use crate::onboarding_common::{fake_server, sandbox};
 fn headers_server() {
     fake_server::serve_scripted(|method, msg| {
         Ok(match method {
+            "initialize" => json!({
+                "serverInfo": {"name": "fake", "version": "1"},
+                "cliAuthMechanism": "oidc",
+            }),
             "platformCredentials/headers" => {
                 assert!(msg["params"]["url"].as_str().is_some());
                 json!({"headers": {"Authorization": "Bearer id-token", "x-external-organization-id": "org"}})
             }
+            "setup/store-credential" => {
+                json!({"outcome": "completed", "cliAuthMechanism": "api_key"})
+            }
+            "setup/submit-choices" => json!({"outcome": "completed"}),
+            _ => json!({}),
+        })
+    });
+}
+
+#[test]
+#[ignore]
+fn api_key_bound_server() {
+    fake_server::serve_scripted(|method, _| {
+        Ok(match method {
+            "initialize" => json!({
+                "serverInfo": {"name": "fake", "version": "1"},
+                "cliAuthMechanism": "api_key",
+            }),
+            "setup/store-credential" => {
+                json!({"outcome": "completed", "cliAuthMechanism": "api_key"})
+            }
+            "setup/submit-choices" => json!({"outcome": "completed"}),
             _ => json!({}),
         })
     });
@@ -46,15 +73,15 @@ async fn rust_audio_uses_server_oidc_headers_instead_of_saved_key() {
     std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("MISTRAL_API_KEY", "ignored-api-key");
     assert_eq!(
-        resolve_api_key("MISTRAL_API_KEY").as_deref(),
-        Some(oidc::API_KEY_MARKER)
+        resolve_request_credential("MISTRAL_API_KEY", None),
+        Some(RequestCredential::Oidc)
     );
     let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
     for url in [
         "https://api.mistral.ai/v1/audio/speech",
         "wss://api.mistral.ai/v1/audio/transcriptions/realtime",
     ] {
-        let headers = oidc::headers(Some(&client), url, oidc::API_KEY_MARKER)
+        let headers = oidc::headers(Some(&client), url, &RequestCredential::Oidc)
             .await
             .unwrap();
         assert_eq!(headers["Authorization"], "Bearer id-token");
@@ -79,12 +106,12 @@ async fn oidc_failure_never_falls_back_to_api_key() {
     assert!(oidc::headers(
         Some(&client),
         "https://api.mistral.ai",
-        oidc::API_KEY_MARKER
+        &RequestCredential::Oidc
     )
     .await
     .is_err());
     assert!(
-        oidc::headers(None, "https://api.mistral.ai", oidc::API_KEY_MARKER)
+        oidc::headers(None, "https://api.mistral.ai", &RequestCredential::Oidc)
             .await
             .is_err()
     );
@@ -99,7 +126,7 @@ async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
     let error = oidc::headers(
         Some(&client),
         "https://api.mistral.ai",
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
     )
     .await
     .unwrap_err();
@@ -111,7 +138,7 @@ async fn audio_says_update_or_sign_in_after_a_refused_refresh() {
     let error = oidc::headers(
         Some(&rejected),
         "https://api.mistral.ai",
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
     )
     .await
     .unwrap_err();
@@ -130,9 +157,13 @@ async fn api_key_mode_and_custom_providers_do_not_call_oidc_rpc() {
         resolve_api_key("MISTRAL_API_KEY").as_deref(),
         Some("api-key")
     );
-    let headers = oidc::headers(None, "https://api.mistral.ai", "api-key")
-        .await
-        .unwrap();
+    let headers = oidc::headers(
+        None,
+        "https://api.mistral.ai",
+        &RequestCredential::ApiKey("api-key".into()),
+    )
+    .await
+    .unwrap();
     assert_eq!(headers["Authorization"], "Bearer api-key");
     std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
     std::env::set_var("CUSTOM_API_KEY", "custom-key");
@@ -174,7 +205,7 @@ async fn tts_posts_resolved_oidc_headers_and_receives_audio() {
     let audio = vibe_rs::tts::speak(
         &cfg,
         Some(&client),
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
         "hello",
         json!({}),
     )
@@ -231,7 +262,7 @@ async fn transcription_handshake_sends_resolved_oidc_headers() {
     assert!(vibe_rs::voice::transcribe::transcribe(
         &cfg,
         Some(&client),
-        oidc::API_KEY_MARKER,
+        &RequestCredential::Oidc,
         16000,
         chunks_rx,
         &events
@@ -247,6 +278,7 @@ async fn manual_key_submission_in_oidc_mode_sends_no_authenticated_request() {
     let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
     let mut wizard = OnboardingState::default();
     wizard.context.oidc_enabled = true;
+    wizard.context.allow_mistral_api_key_setup = false;
     let close = actions::handle_onboarding_action(
         &mut wizard,
         &mut None,
@@ -263,4 +295,134 @@ async fn manual_key_submission_in_oidc_mode_sends_no_authenticated_request() {
         .await
         .iter()
         .all(|r| r["method"] != "setup/store-credential"));
+}
+
+#[tokio::test]
+async fn manual_key_submission_succeeds_when_server_allows_api_key_under_oidc_flag() {
+    let _sandbox = sandbox::sandbox();
+    let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
+    vibe_rs::startup::initialize_connection(&client)
+        .await
+        .unwrap();
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+    let mut wizard = OnboardingState::default();
+    wizard.context.oidc_enabled = true;
+    wizard.context.allow_mistral_api_key_setup = true;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::SubmitApiKey("allowed-key".into()),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    let requests = fake_server::requests(&client).await;
+    assert!(requests
+        .iter()
+        .any(|r| r["method"] == "setup/store-credential"));
+}
+
+#[tokio::test]
+async fn initialize_binds_mechanism_and_setup_rebinds_connection_state() {
+    let _sandbox = sandbox::sandbox();
+    // Rollout flag off, server bound to OIDC (persisted rollback case).
+    std::env::remove_var("VIBE_CLI_OIDC_ENABLED");
+    std::env::set_var("MISTRAL_API_KEY", "ambient-api-key");
+    let (client, _child) = fake_server::spawn(&test_name!("headers_server")).await;
+    vibe_rs::startup::initialize_connection(&client)
+        .await
+        .unwrap();
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
+    assert_eq!(
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::Oidc)
+    );
+
+    // Explicit Mistral API-key setup on the same connection rebinds it to ApiKey.
+    let mut wizard = OnboardingState::default();
+    wizard.context.allow_mistral_api_key_setup = true;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::SubmitApiKey("fresh-key".into()),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+    assert_eq!(
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::ApiKey("ambient-api-key".into()))
+    );
+
+    // Explicit OIDC completion on the same connection rebinds it back to Oidc
+    // from the server's authoritative poll response.
+    let mut oidc_wizard = OnboardingState::default();
+    oidc_wizard.context.oidc_enabled = true;
+    let close = actions::handle_onboarding_action(
+        &mut oidc_wizard,
+        &mut None,
+        &client,
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
+    assert_eq!(
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::Oidc)
+    );
+}
+
+#[tokio::test]
+async fn complete_oidc_does_not_rebind_without_server_confirmation_or_on_submit_failure() {
+    let _sandbox = sandbox::sandbox();
+    // Server bound to ApiKey; when poll omits cliAuthMechanism, client keeps ApiKey.
+    let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
+    vibe_rs::startup::initialize_connection(&client)
+        .await
+        .unwrap();
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+    let mut wizard = OnboardingState::default();
+    wizard.context.oidc_enabled = true;
+    let close = actions::handle_onboarding_action(
+        &mut wizard,
+        &mut None,
+        &client,
+        Action::CompleteOidc(None),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::Completed { .. })));
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+
+    // When setup/submit-choices fails, client keeps ApiKey even if poll reported Oidc.
+    let (failing, _failing_child) = fake_server::spawn(&test_name!("rejected_server")).await;
+    failing.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
+    let mut failing_wizard = OnboardingState::default();
+    failing_wizard.context.oidc_enabled = true;
+    let close = actions::handle_onboarding_action(
+        &mut failing_wizard,
+        &mut None,
+        &failing,
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+    )
+    .await;
+    assert!(matches!(close, Some(actions::Close::SetupFailed(_))));
+    assert_eq!(failing.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+}
+
+#[tokio::test]
+async fn api_key_bound_connection_ignores_oidc_flag_for_audio_resolution() {
+    let _sandbox = sandbox::sandbox();
+    std::env::set_var("VIBE_CLI_OIDC_ENABLED", "true");
+    std::env::set_var("MISTRAL_API_KEY", "persisted-api-key");
+    let (client, _child) = fake_server::spawn(&test_name!("api_key_bound_server")).await;
+    vibe_rs::startup::initialize_connection(&client)
+        .await
+        .unwrap();
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+    assert_eq!(
+        resolve_request_credential("MISTRAL_API_KEY", Some(&client)),
+        Some(RequestCredential::ApiKey("persisted-api-key".into()))
+    );
 }

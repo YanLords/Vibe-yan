@@ -26,7 +26,7 @@ pub struct Command {
     pub aliases: &'static [&'static str],
     pub description: &'static str,
     pub side_channel: bool,
-    /// A side-channel command that still waits for a compaction or agent install.
+    /// A side-channel command that still waits for a compaction.
     pub waits_for_jobs: bool,
     /// Replaces the session or its history, dropping the server's queue with it.
     pub drops_queue: bool,
@@ -94,8 +94,8 @@ impl Command {
 const COMMANDS: &[Command] = &[
     cmd(&["/help"], "Show help message", true),
     cmd(&["/config"], "Edit config settings", false),
-    cmd(&["/model"], "Select active model", false),
-    cmd(&["/thinking"], "Select thinking level", false).args("[level]"),
+    cmd(&["/model"], "Select active model", true).after_jobs(),
+    cmd(&["/thinking", "/effort"], "Select thinking level", true).args("[level]").after_jobs(),
     cmd(&["/reload"], "Reload configuration, agent instructions, and skills from disk", false),
     cmd(&["/clear", "/new"], "Start a new conversation. Optionally pass a prompt to seed it.", false).args("[prompt]").drops_queue(),
     cmd(&["/copy"], "Copy the last agent message to the clipboard", true),
@@ -130,10 +130,9 @@ const COMMANDS: &[Command] = &[
     cmd(&["/reload-plugins"], "Re-pin this session's plugins and report what changed", false),
     cmd(&["/skills"], "Browse and manage skills", true).after_jobs(),
     cmd(&["/trusted-folders"], "Browse trusted and untrusted folders, toggle or forget one", true),
+    cmd(&["/hooks"], "Browse, add, edit or delete the hooks this session runs", true),
     cmd(&["/voice"], "Configure voice settings", true).after_jobs(),
     cmd(&["/agent"], "List agents, or switch the session to one", false).args("[name]"),
-    cmd(&["/leanstall"], "Install the Lean 4 agent (leanstral)", false),
-    cmd(&["/unleanstall"], "Uninstall the Lean 4 agent", false),
     cmd(&["/rewind"], "Rewind to a previous message (or press Esc twice)", false).drops_queue(),
     cmd(&["/branch", "/fork"], "Fork the current conversation into a new resumable session, leaving this session unchanged. Resume the copy with `vibe --resume <id>`.", true).after_jobs(),
     cmd(&["/retry"], "Retry a failed or interrupted response; optionally pass additional instructions", false).args("[instructions]"),
@@ -149,7 +148,7 @@ const PASTE_IMAGE: Command = cmd(
     true,
 );
 
-/// `/paste-image` is macOS-only; the e2e replay hides it so goldens match on every OS.
+/// `/paste-image` needs a desktop clipboard; the e2e replay hides it so goldens match on every OS.
 fn available() -> impl Iterator<Item = &'static Command> {
     let paste_image = crate::paste_image::is_supported() && !crate::utils::is_replaying();
     COMMANDS.iter().chain(paste_image.then_some(&PASTE_IMAGE))
@@ -161,7 +160,12 @@ fn offered(on: impl Fn(Feature) -> bool) -> impl Iterator<Item = &'static Comman
 }
 
 /// Removed slash commands and the version that removed them.
-const REMOVED: &[(&str, &str)] = &[("/teleport", "3.1.1"), ("/remote-project", "3.1.1")];
+const REMOVED: &[(&str, &str)] = &[
+    ("/teleport", "3.1.1"),
+    ("/remote-project", "3.1.1"),
+    ("/leanstall", "3.2.1"),
+    ("/unleanstall", "3.2.1"),
+];
 
 /// The removed slash command `input` starts with, and the version that removed it.
 pub fn removed(input: &str) -> Option<(&'static str, &'static str)> {
@@ -178,11 +182,6 @@ pub fn runs(label: &str, on: impl Fn(Feature) -> bool) -> bool {
         .find(|command| command.aliases[0] == label)
         .and_then(|command| command.requires.filter(|_| command.prompt_when_off))
         .is_none_or(on)
-}
-
-/// Whether a built-in command with this canonical alias is registered.
-pub fn has_command(label: &str) -> bool {
-    available().any(|command| command.aliases[0] == label)
 }
 
 /// Arguments hint shown in slash mode after `command ` until the first argument character is typed; `prefix` is the input-mode prefix.
@@ -205,7 +204,7 @@ pub fn is_side_channel(label: &str) -> bool {
     available().any(|command| command.aliases.contains(&label) && command.side_channel)
 }
 
-/// Whether a side-channel command still waits for a compaction or agent install.
+/// Whether a side-channel command still waits for a compaction.
 pub fn waits_for_jobs(label: &str) -> bool {
     available().any(|command| command.aliases.contains(&label) && command.waits_for_jobs)
 }
@@ -276,7 +275,7 @@ pub fn entries(skills: &[Skill], on: impl Fn(Feature) -> bool) -> Vec<Completion
         (!shadowed).then(|| CompletionEntry {
             label,
             description: skill.description.clone(),
-            origin: Some(skill.origin),
+            origin: Some(crate::completion_manager::Origin::Skill(skill.origin)),
         })
     }));
     out.sort_by(|a, b| {

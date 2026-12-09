@@ -1,6 +1,6 @@
 [package]
 name = "vibe-rs"
-version = "3.1.5"
+version = "3.2.1"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
@@ -28,11 +28,11 @@ futures = "0.3"
 ignore = "0.4"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # Native poll avoids the mio EOF spin; libc is required by Crossterm's wake path.
-crossterm = { version = "0.29", features = ["use-dev-tty", "libc"] }
+# Exact version: [patch.crates-io] replaces only 0.29.0 with vendor/crossterm.
+crossterm = { version = "=0.29.0", features = ["use-dev-tty", "libc"] }
 pulldown-cmark = { version = "0.10", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-cpal = { version = "0.15", optional = true }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-native-roots"] }
 base64 = "0.22"
 notify = "8"
@@ -60,16 +60,17 @@ sentry = { version = "0.49.2", default-features = false, features = ["backtrace"
 uuid = { version = "1", features = ["v4"] }
 percent-encoding = "2"
 
+[build-dependencies]
+cc = "1"
+
 [dev-dependencies]
 ctor = "0.2"
 tokio = { version = "1", features = ["test-util"] }
 
 [features]
-# Voice capture pulls in `cpal`, whose Linux backend links ALSA via pkg-config
-# (a system dependency the CI build image lacks). Keep voice on by default for
-# local builds; CI builds with `--no-default-features` to skip the audio path.
+# Voice compiles the vendored miniaudio; on Linux it loads ALSA or PulseAudio at runtime, so builds need no audio packages.
 default = ["voice"]
-voice = ["dep:cpal"]
+voice = []
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -107,3 +108,7 @@ incremental = false
 # Crossterm parses an SGR-pixels edge report (pixel 0) as `0 - 1`: wrap like release instead of panicking.
 [profile.dev.package.crossterm]
 overflow-checks = false
+
+# crossterm 0.29.0 with the patches listed in vendor/crossterm/VIBE.md.
+[patch.crates-io]
+crossterm = { path = "vendor/crossterm" }

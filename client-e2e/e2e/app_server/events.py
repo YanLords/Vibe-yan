@@ -355,7 +355,7 @@ def scheduled_loop_fired(message: str, loop_id: str) -> AppServerEvent:
     return notice(message, {"kind": "scheduled_loop_fired", "loopId": loop_id})
 
 
-def hook_run_started(scope: str, tool_call_id: str) -> AppServerEvent:
+def hook_run_started(scope: str, tool_call_id: str | None = None) -> AppServerEvent:
     """Open the hook-run container that later hook lines render inside."""
     return notice(
         "Hook run started",
@@ -363,8 +363,20 @@ def hook_run_started(scope: str, tool_call_id: str) -> AppServerEvent:
     )
 
 
+def hook_run_completed(scope: str, tool_call_id: str | None = None) -> AppServerEvent:
+    """Close the hook-run container a `hook_run_started` opened."""
+    return notice(
+        "Hooks completed",
+        {"kind": "hook_run_completed", "scope": scope, "toolCallId": tool_call_id},
+    )
+
+
 def hook_completed(
-    hook_name: str, content: str, status: str, scope: str, tool_call_id: str
+    hook_name: str,
+    content: str,
+    status: str,
+    scope: str,
+    tool_call_id: str | None = None,
 ) -> AppServerEvent:
     """A completed hook whose output renders as a system message line."""
     return notice(
@@ -716,6 +728,26 @@ def subagent(
                 ),
                 "display": {"success": True, "verb": "Explored", "message": task},
             },
+        )
+    )
+
+
+def agent_result(
+    outcome: str,
+    *,
+    message: str | None = None,
+    output: str | None = None,
+    agent_name: str = "explore-1",
+) -> AppServerEvent:
+    """Build the parent-session entry for how one subagent Turn ended."""
+    return _added(
+        _entry(
+            "agent_result",
+            agentPath=f"/root/{agent_name}",
+            childSessionId="child-session",
+            outcome=outcome,
+            message=message,
+            output=output,
         )
     )
 
@@ -1255,6 +1287,8 @@ def _tool_approval_entry(
     required_permissions: list[dict[str, Any]],
     callback_id: str,
     session_id: str,
+    choices: list[str] | None = None,
+    grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     return _entry(
         "callback",
@@ -1281,13 +1315,15 @@ def _tool_approval_entry(
                 "input": tool_input,
             },
             "requiredPermissions": required_permissions,
-            "choices": [
+            "choices": choices
+            or [
                 "approve",
                 "approve_for_session",
                 "approve_permanently",
                 "deny",
                 "cancel_turn",
             ],
+            "grantScopes": grant_scopes or {},
             "relatedEntryId": None,
         },
         state={"status": "open"},
@@ -1336,6 +1372,25 @@ def tool_approval_answered(
     )
 
 
+def tool_approval_expired(
+    *,
+    callback_id: str = "callback-tool-approval",
+    reason: str = "Tool approval timed out after 5m: the user did not respond in time.",
+) -> AppServerEvent:
+    """Move the approval history entry to `expired`, as the server does on timeout."""
+    return _updated(
+        callback_id,
+        [
+            {
+                "op": "replace",
+                "path": "/state",
+                "value": {"status": "expired", "reason": reason},
+            },
+            {"op": "replace", "path": "/generationStatus", "value": "completed"},
+        ],
+    )
+
+
 def tool_approval(
     tool_name: str,
     effect_kind: str,
@@ -1345,6 +1400,8 @@ def tool_approval(
     callback_id: str = "callback-tool-approval",
     request_id: int = 9001,
     session_id: str = SESSION_ID,
+    choices: list[str] | None = None,
+    grant_scopes: dict[str, list[dict[str, Any]]] | None = None,
 ) -> AppServerEvent:
     """Build the server-to-client `callback/call` for a tool approval."""
     entry = _tool_approval_entry(
@@ -1354,6 +1411,8 @@ def tool_approval(
         required_permissions or [],
         callback_id,
         session_id,
+        choices,
+        grant_scopes,
     )
     event = _event("callback/call", {"callback": entry})
     event["id"] = request_id
@@ -1361,9 +1420,18 @@ def tool_approval(
 
 
 def ask_user_question_effect(
-    question: str, answer: str, *, is_other: bool = False
+    question: str, answer: str, *, is_other: bool = False, header: str = ""
 ) -> AppServerEvent:
-    """Build the settled `ask_user_question` effect the tool call leaves behind."""
+    """Build the settled single-question `ask_user_question` effect."""
+    return ask_user_questions_effect([(header, question, answer, is_other)])
+
+
+def ask_user_questions_effect(
+    answered: Sequence[tuple[str, str, str, bool]],
+) -> AppServerEvent:
+    """Build the settled `ask_user_question` effect from `(header, question, answer, is_other)` rows."""
+    first = answered[0][1]
+    asked = first if len(answered) == 1 else f"{len(answered)} questions"
     return _added(
         _entry(
             "effect",
@@ -1371,13 +1439,13 @@ def ask_user_question_effect(
             detail={
                 "toolName": "ask_user_question",
                 "display": {
-                    "summary": f"Asking: {question}",
+                    "summary": f"Asking: {asked}",
                     "content": None,
                     "suffix": "",
                     "verb": "Asking",
-                    "message": question,
+                    "message": asked,
                     "settledVerb": "Asked",
-                    "settledMessage": question,
+                    "settledMessage": asked,
                     "statusText": "Waiting for user input",
                 },
                 "kind": "user_question",
@@ -1385,8 +1453,10 @@ def ask_user_question_effect(
                     "questions": [
                         {
                             "question": question,
+                            "header": header,
                             "options": [{"label": answer}, {"label": "Something else"}],
                         }
+                        for header, question, answer, _ in answered
                     ],
                     "footerNote": None,
                 },
@@ -1396,13 +1466,17 @@ def ask_user_question_effect(
                 "output": {
                     "answers": [
                         {"question": question, "answer": answer, "isOther": is_other}
+                        for _, question, answer, is_other in answered
                     ],
                     "cancelled": False,
                 },
                 "display": {
                     "success": True,
                     "verb": "Answered",
-                    "message": f'"{question}" \u2192 {"(Other) " if is_other else ""}{answer}',
+                    "message": " \u00b7 ".join(
+                        f'"{question}" \u2192 {"(Other) " if is_other else ""}{answer}'
+                        for _, question, answer, is_other in answered
+                    ),
                 },
             },
         )

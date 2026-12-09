@@ -6,6 +6,7 @@ from pathlib import Path
 
 from vibe.core.config.layer import RawConfig
 from vibe.core.config.layers._base import BaseTomlConfigLayer
+from vibe.core.config.models import normalize_mcp_server_name
 from vibe.core.paths._vibe_home import VIBE_HOME
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
 
@@ -42,6 +43,9 @@ class ProjectConfigLayer(BaseTomlConfigLayer):
         copied._state = copy.deepcopy(self._state, memo)
         return copied
 
+    def rebind_trust_store(self, trust_store: TrustedFoldersManager) -> None:
+        self._trust_store = trust_store
+
     @property
     def config_file_path(self) -> Path | None:
         return self._config_file_path
@@ -49,6 +53,30 @@ class ProjectConfigLayer(BaseTomlConfigLayer):
     @property
     def is_file_discovered(self) -> bool:
         return self._is_set and self._config_file_path is not None
+
+    @property
+    def project_root(self) -> Path | None:
+        """The folder holding ``.vibe/config.toml``, once discovered."""
+        if self._config_file_path is None:
+            return None
+        # The folder holding `.vibe`, not where a symlinked config file points.
+        return self._config_file_path.parent.parent.resolve()
+
+    def declares_mcp_server(self, name: str) -> bool:
+        """Whether the loaded config declares an MCP server named ``name``.
+
+        ``name`` is the merged config's, which normalizes each server's name,
+        so the raw TOML name is normalized the same way before comparing. Only
+        a trusted layer loads data, so an untrusted project declares none.
+        """
+        data = self.cached_data
+        servers = None if data is None else data.model_dump().get("mcp_servers")
+        return isinstance(servers, list) and any(
+            isinstance(server, dict)
+            and isinstance(raw := server.get("name"), str)
+            and normalize_mcp_server_name(raw) == name
+            for server in servers
+        )
 
     @property
     def _target_path(self) -> Path:

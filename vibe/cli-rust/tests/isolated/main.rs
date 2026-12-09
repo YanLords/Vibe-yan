@@ -17,7 +17,9 @@ macro_rules! test_name {
     };
 }
 
-#[allow(dead_code)]
+#[path = "../common/mod.rs"]
+mod common;
+
 #[path = "../onboarding_common/mod.rs"]
 mod onboarding_common;
 
@@ -29,6 +31,7 @@ mod app_server_process_group;
 mod app_server_stderr_drain;
 mod app_server_stderr_level;
 mod argument_errors;
+mod child_env;
 mod clipboard;
 mod clipboard_copies;
 mod clipboard_fail_closed;
@@ -41,10 +44,12 @@ mod crash_report_dsn_handoff;
 mod deleted_working_directory;
 mod dotenv_child_env;
 mod dotenv_env;
+mod external_url_browser;
 mod file_index;
 mod headless_denials;
 mod headless_history_paging;
 mod headless_open_stdin;
+mod headless_refused_request;
 mod headless_signal;
 mod headless_streaming_history_failure;
 mod headless_turn_events_before_reply;
@@ -69,6 +74,7 @@ mod onboarding_round;
 mod onboarding_setup_scenarios;
 mod pending_commands_ready;
 mod piped_stdin;
+mod program_resume;
 mod rail_last_use;
 mod replay_clock;
 mod runtime_config_refresh;
@@ -86,6 +92,8 @@ mod terminal_disconnect;
 mod terminal_init;
 mod theme_picker_state;
 mod tls_custom_roots;
+mod tmux_focus_poller;
+mod tmux_keys_hint;
 mod tmux_mouse;
 mod tmux_mouse_hint;
 mod tts_trust;

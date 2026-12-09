@@ -5,10 +5,8 @@ use crate::app::App;
 use crate::transcript::Snapshot;
 use crate::ui::loading::OPENING_SESSION_STATUS;
 
-/// A switch in flight: the session it opens (empty for a new one) and the
-/// transcript, with its scroll, to put back when it fails.
+/// A switch in flight: the transcript, with its scroll, to put back when it fails.
 pub struct Switching {
-    pub id: String,
     previous: Snapshot,
     scroll: (u16, u16),
 }
@@ -31,15 +29,11 @@ pub(super) fn start(app: &mut App, id: String) {
         }
         None => app.view.transcript.clear(),
     }
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     if app.begin_command_loading() {
         app.view.loading.set_label(OPENING_SESSION_STATUS);
     }
-    app.sessions_page.switching = Some(Switching {
-        id,
-        previous,
-        scroll,
-    });
+    app.sessions_page.switching = Some(Switching { previous, scroll });
     app.sessions_page.open = false;
     // The session's own resume reads its history: a settling preview read would fetch it twice.
     super::preview::cancel(app);
@@ -67,7 +61,7 @@ pub(super) fn abandon(app: &mut App) -> bool {
     };
     app.view.transcript.restore(switching.previous);
     (app.view.scroll, app.view.scroll_target) = switching.scroll;
-    app.view.transcript_cache.invalidate_layouts();
+    app.view.transcript_cache.invalidate_layout();
     app.view.command_loading = false;
     true
 }

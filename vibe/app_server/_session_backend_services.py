@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import JsonValue
 
@@ -12,12 +12,15 @@ from vibe.app_server.models import PublicCallbackEntry
 from vibe.app_server.protocol import (
     ClientCapabilities,
     ClientInfo,
+    SessionBotApprovalParams,
     SessionPeerArchiveParams,
     SessionPeerArchiveResponse,
     SessionPeerListParams,
     SessionPeerListResponse,
     SessionPeerMarkSeenParams,
     SessionPeerMarkSeenResponse,
+    SessionPeerPinParams,
+    SessionPeerPinResponse,
     SessionPeerReadParams,
     SessionPeerReadResponse,
     SessionPeerRenameParams,
@@ -26,6 +29,7 @@ from vibe.app_server.protocol import (
     SessionPeerRestoreResponse,
     SessionPeerSendParams,
     SessionPeerSendResponse,
+    SessionPeerWaitingParams,
     SessionSpawnParams,
     SessionSpawnResponse,
 )
@@ -65,6 +69,11 @@ class SessionBackendServices(Protocol):
         self, params: SessionPeerSendParams
     ) -> SessionPeerSendResponse: ...
 
+    async def report_bot_approval(self, params: SessionBotApprovalParams) -> None: ...
+    async def tell_peer_session_waiting(
+        self, params: SessionPeerWaitingParams
+    ) -> None: ...
+
     async def archive_peer_sessions(
         self, params: SessionPeerArchiveParams
     ) -> SessionPeerArchiveResponse: ...
@@ -81,6 +90,10 @@ class SessionBackendServices(Protocol):
         self, params: SessionPeerMarkSeenParams
     ) -> SessionPeerMarkSeenResponse: ...
 
+    async def pin_peer_sessions(
+        self, params: SessionPeerPinParams
+    ) -> SessionPeerPinResponse: ...
+
 
 @runtime_checkable
 class SessionBackendClientOwner(Protocol):
@@ -90,7 +103,24 @@ class SessionBackendClientOwner(Protocol):
 
 
 @runtime_checkable
+class SessionBackendLeftTurns(Protocol):
+    def left_turns_pending(self) -> Literal["listing"] | frozenset[str] | None: ...
+
+
+@runtime_checkable
 class SessionBackendPlatformCredentials(Protocol):
     def platform_credentials(
         self, api_key_env_var: str
     ) -> PlatformCredentialProvider: ...
+
+
+@runtime_checkable
+class SessionBackendHeldRouting(Protocol):
+    async def route_held_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None: ...
+
+
+@runtime_checkable
+class SessionBackendLoopNotifications(Protocol):
+    def notify_scheduled_loops_changed(self, session_id: str) -> None: ...

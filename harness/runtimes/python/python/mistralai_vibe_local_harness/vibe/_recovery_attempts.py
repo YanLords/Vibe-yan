@@ -29,8 +29,11 @@ def interrupted_turn_id(stored: StoredSession) -> str | None:
 
 
 def recovery_attempts(session_root: Path, turn_id: str) -> int:
+    path = session_root / _FILE_NAME
+    if not path.is_file():
+        return 0
     try:
-        document = json.loads((session_root / _FILE_NAME).read_bytes())
+        document = json.loads(path.read_bytes())
     except FileNotFoundError:
         return 0
     except (OSError, ValueError):
@@ -40,6 +43,11 @@ def recovery_attempts(session_root: Path, turn_id: str) -> int:
         return 0
     attempts = document.get("attempts")
     return attempts if isinstance(attempts, int) and attempts > 0 else 0
+
+
+def recovery_exhausted(session_root: Path, turn_id: str) -> bool:
+    """Whether the Turn's recovery was started too often to offer it again."""
+    return recovery_attempts(session_root, turn_id) >= MAX_RECOVERY_ATTEMPTS
 
 
 def record_recovery_attempt(session_root: Path, turn_id: str) -> None:

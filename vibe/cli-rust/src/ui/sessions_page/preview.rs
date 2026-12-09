@@ -5,10 +5,10 @@ use super::super::theme;
 use super::facts;
 use super::legend::State;
 use crate::app::App;
-use crate::selection::Folds;
+use crate::selection::{fold, Fold, Folds};
 use crate::sessions_page::preview_view::View;
 use crate::ui::transcript::{draw_tail, Shown, Tail};
-use crate::utils::text::{capitalize, ellipsize, wrap_hard};
+use crate::utils::text::{capitalize, ellipsize};
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::Frame;
@@ -26,16 +26,23 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     };
     let width = usize::from(area.width);
     let mut y = area.y;
+    let mut folds = Folds {
+        x: area.x,
+        rows: Vec::new(),
+    };
     let title = theme::text(theme::text_primary()).add_modifier(Modifier::BOLD);
-    let mut rows = wrap_hard(session.label(), width);
+    let mut rows = fold::wrap_hard(session.label(), width);
     if rows.len() > TITLE_LINES {
         rows.truncate(TITLE_LINES);
-        if let Some(last) = rows.last_mut() {
+        if let Some((last, _)) = rows.last_mut() {
             *last = ellipsize(&format!("{last}…"), width);
         }
     }
-    for row in rows.iter().take(usize::from(area.height)) {
+    for (row, gap) in rows.iter().take(usize::from(area.height)) {
         f.buffer_mut().set_stringn(area.x, y, row, width, title);
+        if let Some(fold) = Fold::hung(*gap, 0) {
+            folds.rows.push((y, fold));
+        }
         y += 1;
     }
     let current = app.session.session_id.as_deref() == Some(session.id.as_str());
@@ -50,19 +57,10 @@ pub(super) fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         y += 1;
     }
     // The facts one blank row under the state, as many as fit.
-    y += 1;
-    for (label, value) in facts::of(app, &session) {
-        if y >= area.bottom() {
-            break;
-        }
-        let spans = facts::row(label, &value, width);
-        let mut x = area.x;
-        for (text, style) in spans {
-            let room = usize::from(area.right() - x);
-            (x, _) = f.buffer_mut().set_stringn(x, y, &text, room, style);
-        }
-        y += 1;
-    }
+    y = facts::draw(app, &session, f, area, y + 1, &mut folds).min(area.bottom());
+    let header = Rect::new(area.x, area.y, area.width, y - area.y);
+    app.sessions_page.header_selection = crate::ui::selection::frame_region(header);
+    app.sessions_page.header_folds = folds;
     // A rule one blank row under the facts, then the conversation one blank
     // row under it, only when enough of it shows.
     app.sessions_page.preview.view.area = Rect::default();
@@ -161,17 +159,9 @@ fn scrollbar(app: &mut App, f: &mut Frame, body: Rect) {
         return;
     }
     let position = view.total - body.height - view.scroll.min(view.total - body.height);
-    let bar = Rect::new(body.right(), body.y, 1, body.height);
-    let (total, height) = (view.total, body.height);
-    super::super::scrollbar::draw(
-        app,
-        f,
-        crate::mouse::MouseTarget::SessionsPreview,
-        bar,
-        total,
-        height,
-        position,
-    );
+    let target = crate::mouse::MouseTarget::SessionsPreview;
+    let total = view.total.into();
+    super::super::scrollbar::column(app, f, target, body.right(), body, total, position.into());
 }
 
 fn note(f: &mut Frame, area: Rect, text: &str) {

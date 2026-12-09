@@ -1,4 +1,4 @@
-"""One model call outside a turn, such as a session title or a Host's side call.
+"""One model call outside a turn, such as a classifier gate or a Host's side call.
 
 The call has no tools and no session state. It runs on the same provider
 adapters as the session's own completions, so a Host needs no second set.
@@ -6,7 +6,7 @@ adapters as the session's own completions, so a Host needs no second set.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -24,6 +24,7 @@ from mistralai_vibe_local_harness.vibe._credentials import (
     ProviderCredentialSnapshot,
     ProviderRejectionReason,
 )
+from mistralai_vibe_local_harness.vibe._request_images import without_oversized_images
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     LocalModelRoute,
     LocalRuntimeAdapterConfig,
@@ -46,14 +47,14 @@ class CompletionFn(Protocol):
     The leading parameters are positional-only so any callable matching the
     adapters' shape satisfies the protocol, whatever it names its arguments.
     ``metadata`` is the Host's request metadata for the call, or ``None`` when
-    the Host provides no source. The generic adapters accept and drop it: their
-    provider APIs have no request-metadata channel.
+    the Host provides no source. Generic adapters send only session lineage in
+    headers; other metadata needs a provider-specific request field.
     """
 
     async def __call__(
         self,
         messages: list[RustMessage],
-        tools: list[RustToolDefinition],
+        tools: Sequence[RustToolDefinition],
         config: LocalRuntimeAdapterConfig,
         credential: ProviderCredentialSnapshot,
         route: LocalModelRoute,
@@ -113,8 +114,9 @@ async def execute_utility_completion(
     """Run one completion on ``config``'s provider; raise ``UtilityCompletionError``.
 
     ``config.retry_max_elapsed_time_s`` bounds the retries and
-    ``config.max_tokens`` caps the reply. ``metadata`` reaches only providers
-    with a request-metadata field. ``complete`` replaces the provider adapter
+    ``config.max_tokens`` caps the reply. Generic providers receive session
+    lineage in HTTP headers; other metadata needs a provider request field.
+    ``complete`` replaces the provider adapter
     ``config.backend`` selects.
     """
     try:
@@ -124,7 +126,7 @@ async def execute_utility_completion(
                 raise CompletionBudgetDenied(reason)
         adapter = complete or _completion_for_backend(config.backend)
         result = await adapter(
-            messages,
+            without_oversized_images(messages),
             [],
             config,
             credential,
@@ -137,7 +139,7 @@ async def execute_utility_completion(
         raise UtilityCompletionError(
             failure.message,
             status=None if failure.response is None else failure.response.status,
-            rejection=credential_rejection(failure),
+            rejection=credential_rejection(failure, credential),
             explanation=failure.explanation,
         ) from exc
     if config.completion_budget is not None:

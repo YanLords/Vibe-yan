@@ -16,6 +16,7 @@ pub(super) struct ToolContracts {
     runtime: Vec<RuntimeContract>,
     provided: Vec<ProvidedInputContract>,
     bash_timeout: file_system::BashTimeout,
+    agent_types: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,14 +36,15 @@ struct ProvidedInputContract {
 impl ToolContracts {
     pub(super) fn compile(config: &HarnessConfig) -> Self {
         let bash_timeout = assembly::bash_timeout(config);
-        let mut runtime = file_system::runtime_contracts(bash_timeout)
-            .into_iter()
-            .map(|contract| RuntimeContract {
-                name: contract.name,
-                input_schema: contract.input_schema,
-                output_schema: Some(contract.output_schema),
-            })
-            .collect::<Vec<_>>();
+        let mut runtime =
+            file_system::runtime_contracts(bash_timeout, config.settings.tools.bash.descriptions)
+                .into_iter()
+                .map(|contract| RuntimeContract {
+                    name: contract.name,
+                    input_schema: contract.input_schema,
+                    output_schema: Some(contract.output_schema),
+                })
+                .collect::<Vec<_>>();
         runtime.push(RuntimeContract {
             name: RuntimeBuiltinToolName::SelfWait,
             input_schema: crate::core::features::model_wait::runtime_input_schema(
@@ -103,6 +105,10 @@ impl ToolContracts {
             runtime,
             provided,
             bash_timeout,
+            agent_types: config
+                .agent_types()
+                .map(|agent_type| agent_type.name.clone())
+                .collect(),
         }
     }
 
@@ -132,7 +138,7 @@ impl ToolContracts {
             ExternalTool::Provided { .. } => None,
         };
         let schema = self.input_schema(&original.call)?;
-        if let Err(rejection) = validate_arguments(tool, schema, &arguments) {
+        if let Err(rejection) = validate_arguments(tool, schema, &arguments, &self.agent_types) {
             return Ok(EffectiveCall::Invalid {
                 detail: rejection.detail_without_values(schema),
             });
@@ -178,7 +184,12 @@ impl ToolContracts {
             tool_name,
             self.input_schema_for_target(target)?,
             value,
+            &self.agent_types,
         )
+    }
+
+    pub(super) fn agent_types(&self) -> &[String] {
+        &self.agent_types
     }
 
     pub(super) fn validate_runtime_builtin_output(
@@ -249,8 +260,9 @@ pub(super) fn validate_model_input(
     tool_name: &str,
     schema: &Value,
     value: &Value,
+    agent_types: &[String],
 ) -> Result<(), CoreError> {
-    validate_arguments(tool, schema, value).map_err(|rejection| {
+    validate_arguments(tool, schema, value, agent_types).map_err(|rejection| {
         CoreError::invalid_command(match rejection {
             ArgumentsRejection::Domain(message) => {
                 format!("Invalid arguments for {tool_name}: {message}")
@@ -284,6 +296,7 @@ mod tests {
             "agents_spawn",
             &spawn_schema(),
             &json!({"name": "a/b", "message": "hi"}),
+            &[],
         )
         .unwrap_err();
 
@@ -301,6 +314,7 @@ mod tests {
             "agents_spawn",
             &spawn_schema(),
             &json!({"name": "a", "message": "hi", "context": {"mode": "forked", "turns": 3.0}}),
+            &[],
         )
         .unwrap_err();
 
@@ -320,6 +334,7 @@ mod tests {
             "agents_spawn",
             &spawn_schema(),
             &json!({"name": "a", "message": 7}),
+            &[],
         )
         .unwrap_err();
 
@@ -347,7 +362,7 @@ mod tests {
                 default_seconds: 120,
                 max_seconds: 300,
             }));
-        let bash = file_system::runtime_contracts(timeout)
+        let bash = file_system::runtime_contracts(timeout, file_system::BashDescriptions::Disabled)
             .into_iter()
             .find(|contract| contract.name == RuntimeBuiltinToolName::FileSystemBash)
             .unwrap();
@@ -359,6 +374,7 @@ mod tests {
             "bash",
             &bash.input_schema,
             &arguments,
+            &[],
         )
         .unwrap_err();
         let restored = file_system::restored_bash_call(arguments, timeout).unwrap_err();

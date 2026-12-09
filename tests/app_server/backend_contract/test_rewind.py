@@ -11,6 +11,12 @@ import httpx
 import pytest
 import respx
 
+from tests.app_server.backend_contract._background_processes import (
+    act,
+    open_auto_approved_session,
+    process_ids,
+    process_starting_model,
+)
 from tests.app_server.backend_contract.conftest import connect_backend_contract_host
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.models import PublicMessageEntry
@@ -42,13 +48,6 @@ def _user_entry_id(session: AppServerSession, text: str) -> str:
     raise AssertionError(f"No user history entry with text {text!r}: {_texts(session)}")
 
 
-async def _act(session: AppServerSession, prompt: str, client_message_id: str) -> None:
-    _ = [
-        event
-        async for event in session.act(prompt, client_message_id=client_message_id)
-    ]
-
-
 def _last_prompt(route: respx.Route) -> list[str]:
     """The non-system turns of the conversation the last model call was sent."""
     payload = json.loads(route.calls.last.request.content)
@@ -75,7 +74,7 @@ async def test_in_place_rewind_of_the_only_message_returns_it_and_keeps_the_sess
     backend_contract_mistral_api.mock(
         return_value=backend_contract_mistral_response("First answer")
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "First", "user-1")
     session_id = backend_contract_persistent_session.session_id
     entry_id = _user_entry_id(backend_contract_persistent_session, "First")
 
@@ -106,7 +105,7 @@ async def test_in_place_rewind_leaves_the_session_usable_for_the_next_turn(
             backend_contract_mistral_response("Second answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "First", "user-1")
     session_id = backend_contract_persistent_session.session_id
 
     # A rewind is issued the moment the client sees the turn complete, so the
@@ -116,7 +115,7 @@ async def test_in_place_rewind_leaves_the_session_usable_for_the_next_turn(
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "Second", "user-2")
     result = await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Second"),
         restore_files=False,
@@ -147,8 +146,8 @@ async def test_in_place_rewind_past_the_latest_turn_leaves_no_earlier_turn_outco
     )
     session = backend_contract_persistent_session
     with pytest.raises(AppServerTurnError):
-        await _act(session, "First", "user-1")
-    await _act(session, "Second", "user-2")
+        await act(session, "First", "user-1")
+    await act(session, "Second", "user-2")
 
     result = await session.resources.sessions.rewind(
         "user-2", restore_files=False, inplace=True
@@ -161,7 +160,7 @@ async def test_in_place_rewind_past_the_latest_turn_leaves_no_earlier_turn_outco
     reread = await session.resources.sessions.get_session_history(session.session_id)
     assert [entry.id for entry in reread] == [entry.id for entry in session.history]
 
-    await _act(session, "Third", "user-3")
+    await act(session, "Third", "user-3")
 
     assert session.state.session.status.type == "idle"
     latest = session.state.latest_turn
@@ -187,15 +186,15 @@ async def test_the_turn_that_replaces_a_rewound_turn_is_answered_by_the_model(
             backend_contract_mistral_response("Third answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "Second", "user-2")
 
     await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Second"),
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Third", "user-3")
+    await act(backend_contract_persistent_session, "Third", "user-3")
 
     assert _last_prompt(backend_contract_mistral_api) == [
         "First",
@@ -227,9 +226,9 @@ async def test_two_sequential_in_place_rewinds_leave_the_abandoned_turns_behind(
             backend_contract_mistral_response("Fourth answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
-    await _act(backend_contract_persistent_session, "Second", "user-2")
-    await _act(backend_contract_persistent_session, "Weather", "user-3")
+    await act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "Weather", "user-3")
 
     await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Weather"),
@@ -241,7 +240,7 @@ async def test_two_sequential_in_place_rewinds_leave_the_abandoned_turns_behind(
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Fourth", "user-4")
+    await act(backend_contract_persistent_session, "Fourth", "user-4")
 
     assert _last_prompt(backend_contract_mistral_api) == [
         "First",
@@ -274,21 +273,21 @@ async def test_a_turn_kept_by_a_rewind_can_be_rewound_onto_after_the_next_turn(
             backend_contract_mistral_response("Fourth answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "Second", "user-2")
 
     await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Second"),
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Third", "user-3")
+    await act(backend_contract_persistent_session, "Third", "user-3")
     result = await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "First"),
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Fourth", "user-4")
+    await act(backend_contract_persistent_session, "Fourth", "user-4")
 
     assert result.message == "First"
     assert _last_prompt(backend_contract_mistral_api) == ["Fourth"]
@@ -315,11 +314,11 @@ async def test_a_turn_can_be_rewound_after_an_earlier_turn_was_interrupted(
             ),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "First", "user-1")
     session_id = backend_contract_persistent_session.session_id
 
     async def consume_turn() -> None:
-        await _act(backend_contract_persistent_session, "Second", "user-2")
+        await act(backend_contract_persistent_session, "Second", "user-2")
 
     turn = asyncio.create_task(consume_turn())
     try:
@@ -356,7 +355,7 @@ async def test_a_turn_can_be_rewound_after_the_session_was_renamed_between_turns
     backend_contract_mistral_api.mock(
         return_value=backend_contract_mistral_response("First answer")
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "First", "user-1")
     await backend_contract_persistent_session.resources.sessions.rename("Renamed")
 
     result = await backend_contract_persistent_session.resources.sessions.rewind(
@@ -380,7 +379,7 @@ async def test_rewind_rejects_an_entry_that_is_not_a_rewindable_message(
     backend_contract_mistral_api.mock(
         return_value=backend_contract_mistral_response("First answer")
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "First", "user-1")
 
     with pytest.raises(AppServerResponseError) as exc_info:
         await backend_contract_persistent_session.resources.sessions.rewind(
@@ -404,8 +403,8 @@ async def test_fork_rewind_attaches_a_truncated_child_and_keeps_the_source_whole
             backend_contract_mistral_response("Second answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "Second", "user-2")
     source_session_id = backend_contract_persistent_session.session_id
     entry_id = _user_entry_id(backend_contract_persistent_session, "Second")
 
@@ -456,8 +455,8 @@ async def test_a_forked_child_can_be_rewound_in_place_onto_an_inherited_turn(
             backend_contract_mistral_response("Third answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "Second", "user-2")
     await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Second"),
         restore_files=False,
@@ -470,7 +469,7 @@ async def test_a_forked_child_can_be_rewound_in_place_onto_an_inherited_turn(
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Third", "user-3")
+    await act(backend_contract_persistent_session, "Third", "user-3")
 
     assert result.message == "First"
     assert backend_contract_persistent_session.session_id == child_session_id
@@ -490,8 +489,8 @@ async def test_a_forked_child_can_be_forked_again_onto_an_inherited_turn(
             backend_contract_mistral_response("Third answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "Second", "user-2")
     await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Second"),
         restore_files=False,
@@ -504,7 +503,7 @@ async def test_a_forked_child_can_be_forked_again_onto_an_inherited_turn(
         restore_files=False,
         inplace=False,
     )
-    await _act(backend_contract_persistent_session, "Third", "user-3")
+    await act(backend_contract_persistent_session, "Third", "user-3")
 
     assert result.message == "First"
     assert backend_contract_persistent_session.session_id != child_session_id
@@ -524,7 +523,7 @@ async def test_fork_rewind_of_the_only_message_yields_an_empty_child(
             backend_contract_mistral_response("Second answer"),
         ]
     )
-    await _act(backend_contract_persistent_session, "First", "user-1")
+    await act(backend_contract_persistent_session, "First", "user-1")
     source_session_id = backend_contract_persistent_session.session_id
 
     result = await backend_contract_persistent_session.resources.sessions.rewind(
@@ -532,7 +531,7 @@ async def test_fork_rewind_of_the_only_message_yields_an_empty_child(
         restore_files=False,
         inplace=False,
     )
-    await _act(backend_contract_persistent_session, "Second", "user-2")
+    await act(backend_contract_persistent_session, "Second", "user-2")
 
     assert result.message == "First"
     assert backend_contract_persistent_session.session_id != source_session_id
@@ -590,7 +589,7 @@ async def test_in_place_rewind_restores_a_file_the_rewound_turn_created(
     )
     try:
         session = await connection.host.open_session()
-        await _act(session, "create the file", "user-1")
+        await act(session, "create the file", "user-1")
         assert target.read_text(encoding="utf-8") == "created"
         entry_id = _user_entry_id(session, "create the file")
 
@@ -632,7 +631,7 @@ async def test_in_place_rewind_restores_a_file_the_rewound_turn_overwrote(
     )
     try:
         session = await connection.host.open_session()
-        await _act(session, "overwrite the config", "user-1")
+        await act(session, "overwrite the config", "user-1")
         assert target.read_text(encoding="utf-8") == "key: overwritten"
 
         changes = await session.resources.sessions.rewind_has_file_changes(
@@ -683,8 +682,8 @@ async def test_a_fork_restores_files_of_the_turns_it_inherited(
     )
     try:
         session = await connection.host.open_session()
-        await _act(session, "create the first file", "user-1")
-        await _act(session, "create the second file", "user-2")
+        await act(session, "create the first file", "user-1")
+        await act(session, "create the second file", "user-2")
         await session.resources.sessions.rewind(
             _user_entry_id(session, "create the second file"),
             restore_files=False,
@@ -726,16 +725,16 @@ async def test_a_turn_after_rewinding_past_a_compaction_is_answered_below_its_me
         ]
     )
     for index, prompt in enumerate(("First", "Second", "Third", "Fourth"), start=1):
-        await _act(backend_contract_persistent_session, prompt, f"user-{index}")
+        await act(backend_contract_persistent_session, prompt, f"user-{index}")
     await backend_contract_persistent_session.compact()
-    await _act(backend_contract_persistent_session, "Fifth", "user-5")
+    await act(backend_contract_persistent_session, "Fifth", "user-5")
 
     await backend_contract_persistent_session.resources.sessions.rewind(
         _user_entry_id(backend_contract_persistent_session, "Fifth"),
         restore_files=False,
         inplace=True,
     )
-    await _act(backend_contract_persistent_session, "Sixth", "user-6")
+    await act(backend_contract_persistent_session, "Sixth", "user-6")
 
     assert _texts(backend_contract_persistent_session) == [
         "First",
@@ -749,3 +748,108 @@ async def test_a_turn_after_rewinding_past_a_compaction_is_answered_below_its_me
         "Sixth",
         "Sixth answer",
     ]
+
+
+_REWIND_STOP = "was stopped when the conversation was rewound"
+
+
+@pytest.mark.asyncio
+async def test_rewind_is_refused_while_a_background_process_runs(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session whose first turn left a background process running.
+    *Do*: Rewind to the second message, in place and as a fork.
+    *Assert*: Both are refused as a conflict that names the running process.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=process_starting_model(
+            backend_contract_mistral_response, {"First": "sleep 30"}
+        )
+    )
+    connection, session = await open_auto_approved_session(process_services, tmp_path)
+    try:
+        await act(session, "First", "user-1")
+        await act(session, "Second", "user-2")
+        entry_id = _user_entry_id(session, "Second")
+        process_id = process_ids(session)["sleep 30"]
+
+        # Do
+        refusals: list[AppServerResponseError] = []
+        for inplace in (True, False):
+            with pytest.raises(AppServerResponseError) as refused:
+                await session.resources.sessions.rewind(
+                    entry_id, restore_files=False, inplace=inplace
+                )
+            refusals.append(refused.value)
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    processes = [{"process_id": process_id, "command": "sleep 30"}]
+    for refusal in refusals:
+        assert refusal.error.code is ProtocolErrorCode.CONFLICT
+        assert refusal.error.data == {
+            "harnessCode": "background_processes_running",
+            "reason": "background_processes_running",
+            "details": {
+                "reason": "background_processes_running",
+                "processes": processes,
+            },
+        }
+
+
+@pytest.mark.parametrize("inplace", [True, False], ids=["in-place", "fork"])
+@pytest.mark.asyncio
+async def test_a_rewind_that_stops_background_processes_tells_the_model_about_kept_starts(
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[..., httpx.Response],
+    backend_contract_persistent_config: None,
+    process_services: ProcessServices,
+    tmp_path: Path,
+    inplace: bool,
+) -> None:
+    """*Prepare*: A session whose first and second turns each left a background
+        process running.
+    *Do*: Rewind to the second message, stopping processes, then send a message.
+    *Assert*: No process runs anymore. The next model call hears that the first
+        process was stopped by the rewind, and nothing of the second, whose start
+        the rewind dropped.
+    """
+    # Prepare
+    backend_contract_mistral_api.mock(
+        side_effect=process_starting_model(
+            backend_contract_mistral_response,
+            {"First": "sleep 30", "Second": "sleep 31"},
+        )
+    )
+    connection, session = await open_auto_approved_session(process_services, tmp_path)
+    try:
+        await act(session, "First", "user-1")
+        await act(session, "Second", "user-2")
+        processes = process_ids(session)
+
+        # Do
+        rewound = await session.resources.sessions.rewind(
+            _user_entry_id(session, "Second"),
+            restore_files=False,
+            inplace=inplace,
+            stop_background_processes=True,
+        )
+        await act(session, "Third", "user-3")
+        prompt = "\n".join(_last_prompt(backend_contract_mistral_api))
+    finally:
+        await session.close()
+        await connection.host.close()
+
+    # Assert
+    assert not any(
+        process.status == "running" for process in rewound.state.background_processes
+    )
+    assert f"Background process {processes['sleep 30']} {_REWIND_STOP}" in prompt
+    assert processes["sleep 31"] not in prompt

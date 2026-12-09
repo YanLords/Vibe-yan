@@ -12,6 +12,9 @@ from pydantic import AliasChoices, BaseModel, Field, computed_field, model_valid
 from vibe.core.scratchpad import is_scratchpad_path
 from vibe.core.tools.base import BaseTool, BaseToolConfig, BaseToolState, ToolPermission
 from vibe.core.tools.builtins._shell_command_policy import (
+    ONLY_READING_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_POSIX,
+    READ_ONLY_COMMANDS_WINDOWS,
     analyze_shell_command_policy,
     git_repository_requires_approval,
     path_candidates,
@@ -25,6 +28,7 @@ from vibe.core.tools.builtins.bash import (
     _collect_sensitive_files,
     _expand_guardrail_commands,
     _git_repository_permission_pattern,
+    _is_working_directory_command,
     _split_command_tokens,
     _update_guardrail_cwds,
     command_session_pattern,
@@ -163,56 +167,14 @@ def _extract_commands(command: str) -> list[str]:
     return list(analyze_shell_command(command).command_parts)
 
 
-_READ_ONLY_COMMANDS_WINDOWS = ["dir", "findstr", "more", "type", "ver", "where"]
-_READ_ONLY_COMMANDS_POSIX = [
-    "basename",
-    "cat",
-    "comm",
-    "cut",
-    "date",
-    "diff",
-    "dirname",
-    "du",
-    "file",
-    "find",
-    "fmt",
-    "fold",
-    "grep",
-    "head",
-    "join",
-    "less",
-    "ls",
-    "md5sum",
-    "more",
-    "nl",
-    "od",
-    "paste",
-    "pwd",
-    "readlink",
-    "sha1sum",
-    "sha256sum",
-    "shasum",
-    "sort",
-    "stat",
-    "sum",
-    "tac",
-    "tail",
-    "tr",
-    "uname",
-    "uniq",
-    "wc",
-    "which",
-]
-
-
 def default_read_only_commands() -> list[str]:
     return list(
-        _READ_ONLY_COMMANDS_WINDOWS if is_windows() else _READ_ONLY_COMMANDS_POSIX
+        READ_ONLY_COMMANDS_WINDOWS if is_windows() else READ_ONLY_COMMANDS_POSIX
     )
 
 
 def posix_read_only_commands() -> list[str]:
-    return list(_READ_ONLY_COMMANDS_POSIX)
+    return list(READ_ONLY_COMMANDS_POSIX)
 
 
 def posix_shell_default_allowlist() -> list[str]:
@@ -278,7 +240,7 @@ def _get_default_denylist_standalone() -> list[str]:
 
 
 _MUTATING_PATH_COMMANDS = {"cd", "chmod", "chown", "cp", "mkdir", "mv", "rm", "touch"}
-_PATH_COMMANDS = _MUTATING_PATH_COMMANDS | set(_READ_ONLY_COMMANDS_POSIX)
+_PATH_COMMANDS = _MUTATING_PATH_COMMANDS | ONLY_READING_COMMANDS_POSIX
 
 
 def _looks_like_path(token: str, cwd: Path) -> bool:
@@ -310,28 +272,39 @@ def _collect_outside_paths(
     ) and not is_scratchpad_path(str(command_cwd), scratchpad_dir=scratchpad_dir):
         paths[str(command_cwd)] = supplied_cwd or str(command_cwd)
 
+    # A relative operand is read from every directory an earlier ``cd`` may
+    # have moved to, as the Git guardrail does, not only from the command's.
+    possible_cwds = {command_cwd}
     for part in _expand_guardrail_commands(command_parts):
         tokens = _split_command_tokens(part)
         command = Path(tokens[0]).name if tokens else None
         if not command:
             continue
         command_name = command if case_sensitive_commands else command.lower()
+        cwds = tuple(possible_cwds)
+        moves = _is_working_directory_command(command)
+        # A bare name is a path when it is a cd's operand, or once a cd may
+        # have left the command's directory: there it names something else.
+        bare_is_path = moves or any(cwd != command_cwd for cwd in cwds)
         for token in path_candidates(
             tokens,
-            inspect_positional_paths=command_name in path_commands,
+            inspect_positional_paths=command_name in path_commands or moves,
             grep_pattern_may_be_omitted=grep_pattern_may_be_omitted,
         ):
-            if not _looks_like_path(token, command_cwd) or is_stream_device_path(token):
+            if is_stream_device_path(token) or not (
+                bare_is_path or any(_looks_like_path(token, cwd) for cwd in cwds)
+            ):
                 continue
-
-            resolved = resolve_tool_path(token, command_cwd)
-
-            if is_path_within_workdir(str(resolved), workspace=workspace):
-                continue
-            if is_scratchpad_path(str(resolved), scratchpad_dir=scratchpad_dir):
-                continue
-
-            paths.setdefault(str(resolved), token)
+            for cwd in cwds:
+                resolved = resolve_tool_path(token, cwd)
+                if is_path_within_workdir(str(resolved), workspace=workspace):
+                    continue
+                if is_scratchpad_path(str(resolved), scratchpad_dir=scratchpad_dir):
+                    continue
+                paths.setdefault(str(resolved), token)
+        # A cd may fail, or run in a pipeline's subshell: its target only
+        # joins the places the shell may stand.
+        _update_guardrail_cwds(tokens, possible_cwds)
     return paths
 
 
@@ -643,6 +616,7 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
         label: str,
         *,
         literal: bool = False,
+        secret: bool = False,
     ) -> RequiredPermission:
         return RequiredPermission(
             scope=PermissionScope.COMMAND_PATTERN,
@@ -650,6 +624,7 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
             session_pattern=session_pattern,
             label=label,
             literal=literal,
+            secret=secret,
         )
 
     @staticmethod
@@ -926,6 +901,7 @@ class _BashPermissionMixin[ConfigT: BashToolConfig]:
                         else analysis.approval_label
                     ),
                     literal=True,
+                    secret=sensitive_files.requires_exact_command,
                 )
             )
         required.extend(context_required)

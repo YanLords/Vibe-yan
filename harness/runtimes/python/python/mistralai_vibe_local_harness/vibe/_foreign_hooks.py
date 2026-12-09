@@ -92,6 +92,7 @@ from mistralai_vibe_local_harness.vibe._processes._windows import WindowsTermina
 from mistralai_vibe_local_harness.vibe._projection import (
     HOOK_CONTEXT_META_KEY,
     HOOK_ORIGINAL_TEXT_META_KEY,
+    OMIT_FROM_CUT_META_KEY,
 )
 from mistralai_vibe_local_harness.vibe._runtime_config import LocalRuntimeAdapterConfig
 from mistralai_vibe_local_harness.vibe._sandbox_helper import kill
@@ -183,6 +184,7 @@ async def _emit_completed(
         HookNoticeData(
             kind="hook_completed",
             scope=scope,
+            turn_id=context.turn_id,
             tool_call_id=tool_call_id,
             hook_name=name,
             status=notice.status,
@@ -809,9 +811,18 @@ def _accept() -> RustPostAgentTurnHookResult:
     )
 
 
+def _retry_feedback(text: str) -> list[RustContentBlock]:
+    # Core hands it to the model as a user message; the tag keeps smart approve
+    # from reading the hook's text as the user's request.
+    block: RustContentBlock = RustTextContentBlock(text=text).model_copy(
+        update={"meta": {"vibe.injected": True}}
+    )
+    return [block]
+
+
 def _retry(feedback: str) -> RustPostAgentTurnHookResult:
     return RustPostAgentTurnHookResult(
-        output=RustCompletionHookRetry(feedback=_text_reason(feedback))
+        output=RustCompletionHookRetry(feedback=_retry_feedback(feedback))
     )
 
 
@@ -968,10 +979,24 @@ def _typed_text(user_content: list[RustContentBlock]) -> str:
 def _pre_agent_payload(
     hook_input: RustPreAgentTurnHookInput, context: HookContext
 ) -> dict[str, Any]:
-    return {
+    payload: dict[str, Any] = {
         **_turn_payload(context, _PRE_AGENT_EVENT_NAME),
-        "prompt": _typed_text(hook_input.user_content),
+        "input_kind": hook_input.input_kind,
     }
+    if hook_input.input_kind == "context":
+        # Model-only context started the turn: nobody typed a prompt, so the
+        # context the model reads at the turn's start is passed as such, never
+        # as the user's prompt.
+        payload["prompt"] = ""
+        payload["context"] = "\n\n".join(
+            block.text
+            for message in hook_input.context_messages
+            for block in message.content
+            if isinstance(block, RustTextContentBlock)
+        )
+    else:
+        payload["prompt"] = _typed_text(hook_input.user_content)
+    return payload
 
 
 def _rewritten_text_block(text: str, *, original: str) -> RustTextContentBlock:
@@ -986,7 +1011,7 @@ def _hook_text_block(text: str) -> RustTextContentBlock:
     return RustTextContentBlock.model_validate({
         "type": "text",
         "text": text,
-        "_meta": {HOOK_CONTEXT_META_KEY: True},
+        "_meta": {HOOK_CONTEXT_META_KEY: True, OMIT_FROM_CUT_META_KEY: True},
     })
 
 
@@ -1039,9 +1064,17 @@ def _pre_agent_fail(
 
 
 def _interpret_pre_agent_stdout(  # noqa: PLR0911 - one early return per stdout shape
-    stdout: str, user_content: list[RustContentBlock], *, strict: bool
+    stdout: str,
+    user_content: list[RustContentBlock],
+    *,
+    strict: bool,
+    rewrites_prompt: bool = True,
 ) -> tuple[RustPreAgentTurnHookResult, _HookNotice | None]:
-    """Map exit-0 stdout to a result + notice. Empty stdout lets the message through."""
+    """Map exit-0 stdout to a result + notice. Empty stdout lets the message through.
+
+    A turn that context started has no prompt, so a ``prompt`` rewrite is
+    ignored there; a deny or added context still applies.
+    """
     text = stdout.strip()
     if not text:
         return _pre_agent_continue(user_content), None
@@ -1086,7 +1119,7 @@ def _interpret_pre_agent_stdout(  # noqa: PLR0911 - one early return per stdout 
     prompt = hook_output.get("prompt") if isinstance(hook_output, dict) else None
     # An empty prompt is a rewrite too: it removes the typed text, so a hook that
     # strips the message must not let it through.
-    if isinstance(prompt, str):
+    if isinstance(prompt, str) and rewrites_prompt:
         rewritten = _with_prompt(content, prompt)
         if rewritten is not content:
             content = rewritten
@@ -1141,7 +1174,10 @@ def build_pre_agent_turn_handler(
             )
         else:
             result, notice = _interpret_pre_agent_stdout(
-                stdout, user_content, strict=strict
+                stdout,
+                user_content,
+                strict=strict,
+                rewrites_prompt=hook_input.input_kind == "user",
             )
         await _emit_completed(
             context, name=name, scope="pre_agent", tool_call_id=None, notice=notice
@@ -1315,7 +1351,7 @@ def _interpret_post_llm(
                 return (
                     RustPostLlmCallHookResult(
                         output=RustCompletionHookRetry(
-                            feedback=_text_reason(
+                            feedback=_retry_feedback(
                                 str(reason) if reason else _POST_LLM_DENY_REASON
                             )
                         )

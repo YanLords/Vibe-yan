@@ -1,9 +1,9 @@
-//! The startup terminal query: the palette, mouse pixel-report support, and XTVERSION, in one round trip that DA1 bounds.
+//! The startup terminal query: mouse pixel-report support and XTVERSION, in one round trip that DA1 bounds.
 
 /// Device Attributes (DA1), which every terminal answers, so its reply ends the read.
-const DA1: &[u8] = b"\x1b[c";
+pub const DA1: &[u8] = b"\x1b[c";
 
-/// Ask the terminal once, then hand its reply to the palette and to mouse pixel reports; it always runs since DA1 bounds it and a later theme switch may need the palette.
+/// Ask the terminal once, then hand its reply to mouse pixel reports; it always runs since DA1 bounds it.
 pub fn run() {
     #[cfg(unix)]
     {
@@ -15,12 +15,26 @@ pub fn run() {
         let Some(response) = response else {
             return;
         };
-        crate::terminal_colors::record(&response);
         crate::mouse::pixels::record(&response);
     }
 }
 
-/// The terminal's reply to the palette and pixel-report queries, read until DA1.
+/// Discard input left at exit; the DA1 reply comes after every report the terminal sent before capture ended.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub fn drain(await_reply: bool) {
+    #[cfg(unix)]
+    {
+        let Some(mut tty) = crate::tty_query::open() else {
+            return;
+        };
+        // A panic already left raw mode, where the reply cannot be read.
+        let answered = crate::terminal_capabilities::probed().answered();
+        let barrier = (await_reply && answered && !std::thread::panicking()).then_some(DA1);
+        crate::tty_query::drain(&mut tty, barrier, is_answered);
+    }
+}
+
+/// The terminal's reply to the pixel-report and XTVERSION queries, read until DA1.
 #[cfg(unix)]
 pub fn query(tty: &mut std::fs::File) -> Option<Vec<u8>> {
     crate::tty_query::query(tty, &request(), is_answered)
@@ -29,7 +43,6 @@ pub fn query(tty: &mut std::fs::File) -> Option<Vec<u8>> {
 /// The bytes the probe sends.
 pub fn request() -> Vec<u8> {
     [
-        crate::terminal_colors::QUERY,
         crate::mouse::pixels::QUERY,
         crate::terminal_capabilities::QUERY,
         DA1,

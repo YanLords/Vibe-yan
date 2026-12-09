@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -10,6 +11,7 @@ from vibe.app_server import _left_turns
 from vibe.app_server._left_turns import (
     AccountLender,
     LeftTurn,
+    LeftTurnAction,
     LeftTurns,
     LeftTurnsRead,
     LeftTurnsStopped,
@@ -30,6 +32,18 @@ OWNER = ("desktop", "org", "ws", "alice")
 BOB = ("desktop", "org", "ws", "bob")
 
 
+class _Token:
+    def __init__(self, sessions: _Sessions, session_id: str) -> None:
+        self.sessions = sessions
+        self.session_id = session_id
+
+    def runs_turn(self) -> bool:
+        return self.session_id not in self.sessions.loops_only
+
+    def ended_left_turn(self) -> bool:
+        return self.session_id in self.sessions.ended
+
+
 class _Sessions:
     """What the process holds: a parked token per session, as a resume left it."""
 
@@ -37,9 +51,13 @@ class _Sessions:
         self.tokens: dict[str, object] = {}
         self.held: set[str] = set()
         self.resuming_ids: list[str] = []
+        # Parked with no turn running, kept open for their scheduled loops.
+        self.loops_only: set[str] = set()
+        # Whose resume ended the turn a stopped process left.
+        self.ended: set[str] = set()
 
-    def parked(self, session_id: str) -> object | None:
-        return self.tokens.get(session_id)
+    def parked(self, session_id: str) -> _Token | None:
+        return _Token(self, session_id) if session_id in self.tokens else None
 
     def held_open(self, session_id: str) -> bool:
         return session_id in self.held
@@ -57,21 +75,26 @@ class _Sessions:
 
 class _Resumes:
     """Resumes that run until released. A plain resume parks its session; an
-    interrupt ends it, unless told to leave it running.
+    interrupt ends it, unless told to leave it running. A loop session's
+    reopen (``loops``) interrupts and stays open, as a plain resume.
     """
 
     def __init__(self, sessions: _Sessions) -> None:
         self.sessions = sessions
-        self.calls: list[tuple[str, bool]] = []
+        self.calls: list[tuple[str, LeftTurnAction]] = []
         self.release: dict[str, asyncio.Event] = {}
         self.running = 0
         self.peak = 0
         self.fail: set[str] = set()
         self.hang: set[str] = set()
         self.keep_running: set[str] = set()
+        self.loops: set[str] = set()
+        self.gone: set[str] = set()
+        self.refused: set[str] = set()
+        self.busy: set[str] = set()
 
-    async def __call__(self, session_id: str, interrupt: bool) -> None:
-        self.calls.append((session_id, interrupt))
+    async def __call__(self, session_id: str, left_turn: LeftTurnAction) -> None:
+        self.calls.append((session_id, left_turn))
         self.running += 1
         self.peak = max(self.peak, self.running)
         try:
@@ -79,7 +102,18 @@ class _Resumes:
                 await asyncio.Event().wait()
             if session_id in self.fail:
                 raise RuntimeError("replay failed")
-            if not interrupt:
+            if session_id in self.gone:
+                raise _gone(session_id)
+            if session_id in self.busy:
+                raise _busy(session_id)
+            if session_id in self.refused:
+                raise AppServerResponseError(
+                    ProtocolError(
+                        code=ProtocolErrorCode.NOT_FOUND,
+                        message="Session logging is disabled",
+                    )
+                )
+            if left_turn == "carry_on" or session_id in self.loops:
                 await self.release.setdefault(session_id, asyncio.Event()).wait()
                 self.sessions.tokens[session_id] = object()
             elif session_id in self.keep_running:
@@ -130,15 +164,15 @@ def _release(resumes: _Resumes, *ids: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_at_most_four_left_turns_resume_at_once() -> None:
+async def test_at_most_three_left_turns_resume_at_once() -> None:
     turns, _sessions, resumes = _start(*(f"s{i}" for i in range(6)))
     await _settle()
 
     read = await turns.read(OWNER)
 
-    assert resumes.peak == 4
+    assert resumes.peak == 3
     assert (
-        sorted(turn.state for turn in read.turns) == ["queued"] * 2 + ["resuming"] * 4
+        sorted(turn.state for turn in read.turns) == ["queued"] * 3 + ["resuming"] * 3
     )
     _release(resumes, *(f"s{i}" for i in range(6)))
     await turns.close()
@@ -151,7 +185,7 @@ async def test_a_left_turn_is_resumed_once_per_owner_per_process() -> None:
     _release(resumes, "a")
     await _settle()
 
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     await turns.close()
 
 
@@ -171,7 +205,7 @@ async def test_a_listing_that_fails_reads_so_and_is_tried_again() -> None:
     await _settle()
 
     assert failed == "listing_failed"
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     await turns.close()
 
 
@@ -251,7 +285,7 @@ async def test_a_turn_a_client_took_since_is_neither_read_nor_stopped() -> None:
     assert [(item.session_id, item.outcome) for item in stopped] == [
         ("a", "taken_by_client")
     ]
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     await turns.close()
 
 
@@ -279,8 +313,8 @@ async def test_stopping_ends_queued_turns_without_running_them_and_interrupts_th
     _release(resumes, "a")
     stopped = (await asyncio.wait_for(stopping, 1)).turns
 
-    assert ("b", True) in resumes.calls
-    assert ("b", False) not in resumes.calls
+    assert ("b", "interrupt") in resumes.calls
+    assert ("b", "carry_on") not in resumes.calls
     assert sorted((item.session_id, item.outcome) for item in stopped) == [
         ("a", "interrupted"),
         ("b", "ended_before_running"),
@@ -302,7 +336,7 @@ async def test_a_queued_turn_still_running_after_its_interrupt_is_reported_and_k
     _release(resumes, "a")
     stopped = (await asyncio.wait_for(stopping, 1)).turns
 
-    assert resumes.calls.count(("b", True)) == 2
+    assert resumes.calls.count(("b", "interrupt")) == 2
     assert sorted((item.session_id, item.outcome) for item in stopped) == [
         ("a", "interrupted"),
         ("b", "still_running"),
@@ -394,7 +428,9 @@ async def test_two_stops_at_once_interrupt_each_turn_once() -> None:
 
     first, second = await asyncio.gather(turns.interrupt(OWNER), turns.interrupt(OWNER))
 
-    assert [call for call in resumes.calls if call[1]] == [("a", True)]
+    assert [call for call in resumes.calls if call[1] == "interrupt"] == [
+        ("a", "interrupt")
+    ]
     assert [item.outcome for item in first.turns + second.turns] == ["interrupted"]
     await turns.close()
 
@@ -403,11 +439,20 @@ class _Parked:
     def __init__(self) -> None:
         self.stops = 0
 
-    def has_turn_work(self) -> bool:
+    def keeps_running(self) -> bool:
+        return True
+
+    def runs_turn(self) -> bool:
         return True
 
     async def stop(self) -> None:
         self.stops += 1
+
+    def owner(self) -> None:
+        return None
+
+    def root(self) -> None:
+        return None
 
 
 @pytest.mark.asyncio
@@ -418,7 +463,7 @@ async def test_a_resume_cut_by_the_process_exit_parks_before_parked_sessions_sto
     parked = _Parked()
     started = asyncio.Event()
 
-    async def resume(session_id: str, interrupt: bool) -> None:
+    async def resume(session_id: str, left_turn: LeftTurnAction) -> None:
         started.set()
         try:
             await asyncio.Event().wait()
@@ -447,7 +492,7 @@ async def test_a_chat_opened_while_its_left_turn_is_queued_is_not_read_as_failed
     read = await turns.read(OWNER)
     stopped = (await turns.interrupt(OWNER)).turns
 
-    assert ("b", False) not in resumes.calls
+    assert ("b", "carry_on") not in resumes.calls
     assert [turn.session_id for turn in read.turns] == ["a"]
     assert sorted((item.session_id, item.outcome) for item in stopped) == [
         ("a", "interrupted"),
@@ -477,7 +522,7 @@ async def test_a_stop_racing_a_chat_attach_answers_taken_by_client() -> None:
     attach.set()
     stopped = (await stopping).turns
 
-    assert [call for call in resumes.calls if call[1]] == []
+    assert [call for call in resumes.calls if call[1] == "interrupt"] == []
     assert [(item.session_id, item.outcome) for item in stopped] == [
         ("a", "taken_by_client")
     ]
@@ -499,7 +544,7 @@ async def test_a_stop_asked_before_a_failed_listing_holds_once_it_is_listed() ->
     await _settle()
 
     assert (stopped.status, stopped.turns) == ("listing_failed", [])
-    assert resumes.calls == [("a", True)]
+    assert resumes.calls == [("a", "interrupt")]
     await turns.close()
 
 
@@ -526,7 +571,7 @@ async def test_a_left_turn_runs_as_soon_as_a_durable_lender_signs_in() -> None:
     assert [(turn.session_id, turn.state) for turn in waiting.turns] == [
         ("a", "waiting_for_lender")
     ]
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     await turns.close()
 
 
@@ -546,7 +591,7 @@ async def test_a_stop_ends_a_turn_waiting_for_a_lender_without_one() -> None:
 
     stopped = (await asyncio.wait_for(turns.interrupt(OWNER), 1)).turns
 
-    assert resumes.calls == [("a", True)]
+    assert resumes.calls == [("a", "interrupt")]
     assert [(item.session_id, item.outcome) for item in stopped] == [
         ("a", "ended_before_running")
     ]
@@ -568,7 +613,7 @@ async def test_a_queued_turn_a_chat_opened_and_closed_still_reads_as_running(
     read = await turns.read(OWNER)
     stopped = (await turns.interrupt(OWNER)).turns
 
-    assert ("b", False) not in resumes.calls
+    assert ("b", "carry_on") not in resumes.calls
     assert sorted((turn.session_id, turn.state) for turn in read.turns) == [
         ("a", "running"),
         ("b", "running"),
@@ -639,7 +684,7 @@ async def test_a_turn_that_ends_while_its_stop_waits_is_not_opened_again() -> No
     ended.set()
     stopped = (await stopping).turns
 
-    assert [call for call in resumes.calls if call[1]] == []
+    assert [call for call in resumes.calls if call[1] == "interrupt"] == []
     assert [(item.session_id, item.outcome) for item in stopped] == [
         ("a", "already_ended")
     ]
@@ -661,7 +706,7 @@ async def test_a_stop_taken_on_a_failed_listing_holds_for_its_relisting() -> Non
     failed.stop.set()
     await _settle()
 
-    assert resumes.calls == [("a", True)]
+    assert resumes.calls == [("a", "interrupt")]
     await turns.close()
 
 
@@ -708,7 +753,7 @@ async def test_a_turn_whose_lender_leaves_while_it_waits_for_a_slot_waits_again(
     _release(resumes, "a")
     await _settle()
 
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     assert ("b", "waiting_for_lender") in [
         (turn.session_id, turn.state) for turn in (await turns.read(OWNER)).turns
     ]
@@ -723,9 +768,9 @@ async def test_a_resume_that_fails_after_its_turn_started_is_read_and_stopped(
     turns, sessions = LeftTurns(), _Sessions()
     resumes = _Resumes(sessions)
 
-    async def starts_then_hangs(session_id: str, interrupt: bool) -> None:
-        if interrupt:
-            await resumes(session_id, interrupt)
+    async def starts_then_hangs(session_id: str, left_turn: LeftTurnAction) -> None:
+        if left_turn == "interrupt":
+            await resumes(session_id, left_turn)
             return
         try:
             await asyncio.Event().wait()
@@ -755,7 +800,7 @@ async def test_a_stop_whose_resume_fails_with_the_turn_running_reports_it_runnin
     monkeypatch.setattr(_left_turns, "RESUME_TIMEOUT_S", 0.1)
     turns, sessions = LeftTurns(), _Sessions()
 
-    async def parks_then_hangs(session_id: str, interrupt: bool) -> None:
+    async def parks_then_hangs(session_id: str, left_turn: LeftTurnAction) -> None:
         sessions.tokens[session_id] = object()
         await asyncio.Event().wait()
 
@@ -851,6 +896,16 @@ async def test_an_ended_turn_a_chat_left_running_reads_and_stops_alike() -> None
     await turns.close()
 
 
+def _gone(session_id: str) -> AppServerResponseError:
+    return AppServerResponseError(
+        ProtocolError(
+            code=ProtocolErrorCode.NOT_FOUND,
+            message=f"Session not found: {session_id}",
+            data={"harnessCode": "session_not_found"},
+        )
+    )
+
+
 def _busy(session_id: str) -> AppServerResponseError:
     return AppServerResponseError(
         ProtocolError(
@@ -905,7 +960,7 @@ async def test_a_turn_another_process_holds_open_reads_and_stops_as_running_else
     claim = _Claim()
     claim.held.add("a")
 
-    async def resume(session_id: str, interrupt: bool) -> None:
+    async def resume(session_id: str, left_turn: LeftTurnAction) -> None:
         raise _busy(session_id)
 
     turns.resume_once(
@@ -976,7 +1031,7 @@ async def test_the_owner_s_next_opt_in_takes_the_claim_once_its_holder_is_gone()
     _release(resumes, "a")
     await _settle()
 
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     # Settled once resumed: let go, with nothing left published.
     assert claim.published == []
     assert (await turns.read(OWNER)).status == "listed"
@@ -1112,7 +1167,7 @@ async def test_a_stop_asked_while_another_process_held_the_claim_does_not_carry_
     _release(resumes, "a")
     await _settle()
 
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     await turns.close()
 
 
@@ -1123,13 +1178,13 @@ class _BusyUntilFree:
 
     def __init__(self, sessions: _Sessions, claim: _Claim) -> None:
         self.sessions, self.claim = sessions, claim
-        self.calls: list[tuple[str, bool]] = []
+        self.calls: list[tuple[str, LeftTurnAction]] = []
 
-    async def __call__(self, session_id: str, interrupt: bool) -> None:
+    async def __call__(self, session_id: str, left_turn: LeftTurnAction) -> None:
         if session_id in self.claim.held:
             raise _busy(session_id)
-        self.calls.append((session_id, interrupt))
-        if not interrupt:
+        self.calls.append((session_id, left_turn))
+        if left_turn == "carry_on":
             self.sessions.tokens[session_id] = object()
 
 
@@ -1154,7 +1209,7 @@ async def test_a_turn_running_elsewhere_is_resumed_once_its_lease_is_free() -> N
     await _settle()
 
     assert elsewhere == ["running_elsewhere"]
-    assert resume.calls == [("a", False)]
+    assert resume.calls == [("a", "carry_on")]
     assert [turn.state for turn in (await turns.read(OWNER)).turns] == ["running"]
     await turns.close()
 
@@ -1170,7 +1225,7 @@ async def test_a_stopped_turn_running_elsewhere_ends_once_its_lease_is_free() ->
     again = await asyncio.wait_for(turns.interrupt(OWNER), 2)
 
     assert [item.outcome for item in stopped.turns] == ["running_elsewhere"]
-    assert resume.calls == [("a", True)]
+    assert resume.calls == [("a", "interrupt")]
     assert [item.outcome for item in again.turns] == ["ended_before_running"]
     await turns.close()
 
@@ -1194,7 +1249,7 @@ async def test_the_exit_releases_the_owner_s_claim_only_once_parked_sessions_sto
     claim = _Claim()
     parked = _ClaimCheckingParked(claim)
 
-    async def resume(session_id: str, interrupt: bool) -> None:
+    async def resume(session_id: str, left_turn: LeftTurnAction) -> None:
         if session_id == "b":
             # Still being resumed at the exit: the claim is not settled.
             await asyncio.Event().wait()
@@ -1269,7 +1324,7 @@ async def test_a_turn_running_elsewhere_is_resumed_after_a_sweep_that_failed(
             break
         await asyncio.sleep(0.01)
 
-    assert resume.calls == [("a", False)]
+    assert resume.calls == [("a", "carry_on")]
     await turns.close()
 
 
@@ -1333,7 +1388,7 @@ async def test_a_process_without_the_claim_takes_it_once_freed_and_resumes(
         await asyncio.sleep(0.01)
 
     assert nothing_yet == []
-    assert resumes.calls == [("a", False)]
+    assert resumes.calls == [("a", "carry_on")]
     assert (await turns.read(OWNER)).status == "listed"
     _release(resumes, "a")
     await turns.close()
@@ -1357,7 +1412,7 @@ async def test_a_holder_relists_when_its_owner_opts_in_after_letting_the_claim_g
     )
     await _settle()
 
-    assert resumes.calls == [("a", False), ("b", False)]
+    assert resumes.calls == [("a", "carry_on"), ("b", "carry_on")]
     assert sorted(turn.session_id for turn in (await turns.read(OWNER)).turns) == [
         "a",
         "b",
@@ -1419,8 +1474,8 @@ async def test_a_stop_does_not_hold_for_turns_listed_once_it_settled() -> None:
     )
     await _settle()
 
-    assert ("b", False) in resumes.calls
-    assert ("b", True) not in resumes.calls
+    assert ("b", "carry_on") in resumes.calls
+    assert ("b", "interrupt") not in resumes.calls
     await turns.close()
 
 
@@ -1443,7 +1498,7 @@ async def test_a_relisting_resumes_a_session_this_process_saw_end_before() -> No
     )
     await _settle()
 
-    assert resumes.calls == [("a", False), ("a", False)]
+    assert resumes.calls == [("a", "carry_on"), ("a", "carry_on")]
     _release(resumes, "a")
     await turns.close()
 
@@ -1528,4 +1583,331 @@ async def test_a_turn_a_chat_opened_while_it_was_being_resumed_does_not_read_res
     assert [turn.state for turn in while_own.turns] == ["resuming"]
     assert read.turns == []
     _release(resumes, "a")
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_a_left_turn_kept_open_for_its_loops_once_it_ended_is_no_left_turn() -> (
+    None
+):
+    turns, sessions, resumes = _start("a")
+    _release(resumes, "a")
+    await _settle()
+    sessions.loops_only.add("a")
+
+    read = await turns.read(OWNER)
+    stopped = await turns.interrupt(OWNER)
+
+    assert read.turns == []
+    assert stopped.turns == [StoppedLeftTurn("a", "already_ended")]
+    assert resumes.calls == [("a", "carry_on")]
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_a_left_turn_whose_session_was_deleted_is_dropped_quietly(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    turns, sessions = LeftTurns(), _Sessions()
+    resumes = _Resumes(sessions)
+    resumes.gone = {"a"}
+    claim = _Claim()
+
+    with caplog.at_level("WARNING"):
+        turns.resume_once(
+            OWNER, lambda: _listed("a"), resumes, sessions, lender=_durable, claim=claim
+        )
+        await _settle()
+        read = await turns.read(OWNER)
+        stopped = await turns.interrupt(OWNER)
+
+    # Deleted, it is no left turn any longer: nothing to read, stop or warn.
+    assert read.turns == []
+    assert stopped.turns == []
+    assert caplog.records == []
+    assert claim.released
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_a_resume_refused_as_not_found_for_another_reason_still_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    turns, sessions = LeftTurns(), _Sessions()
+    resumes = _Resumes(sessions)
+    resumes.refused = {"a"}
+
+    with caplog.at_level("WARNING"):
+        turns.resume_once(
+            OWNER, lambda: _listed("a"), resumes, sessions, lender=_durable
+        )
+        await _settle()
+        read = await turns.read(OWNER)
+
+    # Only a session that is gone ends quietly: this one reads as failed.
+    assert read.turns == [LeftTurn("a", "failed")]
+    assert [record.levelname for record in caplog.records] == ["WARNING"]
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_left_turns_resume_newest_first_in_listing_order() -> None:
+    lenders = PlatformCredentialLenders()
+    turns, sessions = LeftTurns(concurrency=1), _Sessions()
+    resumes = _Resumes(sessions)
+    turns.resume_once(
+        OWNER,
+        lambda: _listed("newest", "middle", "oldest"),
+        resumes,
+        sessions,
+        lender=AccountLender(lenders, _ACCOUNT),
+    )
+    await _settle()
+    assert resumes.calls == []
+
+    lenders.register(_ACCOUNT, _lender(), durable=True)
+    _release(resumes, "newest", "middle", "oldest")
+    await _settle()
+
+    assert [session_id for session_id, _action in resumes.calls] == [
+        "newest",
+        "middle",
+        "oldest",
+    ]
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_startup_grace_defers_listing_after_ready_and_wakes_on_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_left_turns, "LISTING_GRACE_S", 5.0)
+    turns, sessions = LeftTurns(startup_grace_s=0.12), _Sessions()
+    resumes = _Resumes(sessions)
+    ready = asyncio.Event()
+    listed_at: list[float] = []
+
+    async def list_left() -> list[str]:
+        listed_at.append(time.monotonic())
+        return ["a"]
+
+    turns.resume_once(OWNER, list_left, resumes, sessions, lender=_durable, ready=ready)
+    await _settle()
+    ready_at = time.monotonic()
+    ready.set()
+    await asyncio.sleep(0.03)
+    assert listed_at == []
+
+    _release(resumes, "a")
+    await _until_listed(turns)
+    assert listed_at and listed_at[0] - ready_at >= 0.09
+    await turns.close()
+
+    # An interrupt during the grace wakes immediately instead of waiting it out.
+    slow_turns, slow_sessions = LeftTurns(startup_grace_s=60.0), _Sessions()
+    slow_resumes = _Resumes(slow_sessions)
+    slow_ready = asyncio.Event()
+    slow_turns.resume_once(
+        OWNER,
+        lambda: _listed("a"),
+        slow_resumes,
+        slow_sessions,
+        lender=_durable,
+        ready=slow_ready,
+    )
+    await _settle()
+    slow_ready.set()
+    await _settle()
+
+    stopped = await asyncio.wait_for(slow_turns.interrupt(OWNER), 2.0)
+    assert stopped.status == "listed"
+    await slow_turns.close()
+
+
+@pytest.mark.asyncio
+async def test_launch_stagger_spaces_out_background_resumes() -> None:
+    turns, sessions = LeftTurns(concurrency=3, launch_stagger_s=0.06), _Sessions()
+    started_at: list[tuple[str, float]] = []
+
+    async def resume(session_id: str, _left_turn: LeftTurnAction) -> None:
+        started_at.append((session_id, time.monotonic()))
+        sessions.tokens[session_id] = object()
+
+    turns.resume_once(
+        OWNER, lambda: _listed("s1", "s2", "s3"), resume, sessions, lender=_durable
+    )
+    async with asyncio.timeout(2.0):
+        while len(started_at) < 3:
+            await asyncio.sleep(0.01)
+
+    assert [sid for sid, _t in started_at] == ["s1", "s2", "s3"]
+    assert started_at[1][1] - started_at[0][1] >= 0.045
+    assert started_at[2][1] - started_at[1][1] >= 0.045
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_bypasses_launch_stagger_for_queued_turns() -> None:
+    turns, sessions = LeftTurns(concurrency=3, launch_stagger_s=60.0), _Sessions()
+    resumes = _Resumes(sessions)
+    turns.resume_once(
+        OWNER, lambda: _listed("s1", "s2", "s3"), resumes, sessions, lender=_durable
+    )
+    await _settle()
+    assert [sid for sid, _action in resumes.calls] == ["s1"]
+
+    _release(resumes, "s1")
+    stopped = await asyncio.wait_for(turns.interrupt(OWNER), 2.0)
+
+    assert stopped.status == "listed"
+    assert sorted(turn.session_id for turn in stopped.turns) == ["s1", "s2", "s3"]
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_user_opened_session_while_staggered_skips_background_resume() -> None:
+    turns, sessions = LeftTurns(concurrency=3, launch_stagger_s=0.06), _Sessions()
+    resumes = _Resumes(sessions)
+    turns.resume_once(
+        OWNER, lambda: _listed("s1", "s2"), resumes, sessions, lender=_durable
+    )
+    await _settle()
+    assert [sid for sid, _action in resumes.calls] == ["s1"]
+
+    # User opens s2 before its staggered background resume fires.
+    sessions.held.add("s2")
+    _release(resumes, "s1")
+    await asyncio.sleep(0.1)
+
+    assert resumes.calls == [("s1", "carry_on")]
+    read = await turns.read(OWNER)
+    assert [turn.session_id for turn in read.turns] == ["s1"]
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_already_open_sessions_do_not_consume_launch_stagger() -> None:
+    turns, sessions = LeftTurns(concurrency=3, launch_stagger_s=60.0), _Sessions()
+    resumes = _Resumes(sessions)
+    sessions.held.update({"s0", "s1", "s2", "s3"})
+    turns.resume_once(
+        OWNER,
+        lambda: _listed("s0", "s1", "s2", "s3", "s4"),
+        resumes,
+        sessions,
+        lender=_durable,
+    )
+
+    async with asyncio.timeout(2.0):
+        while not resumes.calls:
+            await asyncio.sleep(0.01)
+
+    assert resumes.calls == [("s4", "carry_on")]
+    _release(resumes, "s4")
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_takeover_without_loop_reporting_skips_startup_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_left_turns, "_CLAIM_RETRY_S", 0.01)
+    turns, sessions = LeftTurns(startup_grace_s=0.0), _Sessions()
+    resumes = _Resumes(sessions)
+    claim = _Claim(free=False)
+    listed = asyncio.Event()
+
+    async def list_left() -> list[str]:
+        listed.set()
+        return ["a"]
+
+    turns.resume_once(OWNER, list_left, resumes, sessions, lender=_durable, claim=claim)
+    await _settle()
+    assert (await turns.read(OWNER)).status == "resumed_elsewhere"
+
+    turns._startup_grace_s = 60.0
+    claim.claimable = True
+    _release(resumes, "a")
+    await asyncio.wait_for(listed.wait(), 2.0)
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_listing_grace_timeout_does_not_also_wait_startup_grace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(_left_turns, "LISTING_GRACE_S", 0.03)
+    turns, sessions = LeftTurns(startup_grace_s=60.0), _Sessions()
+    resumes = _Resumes(sessions)
+    never_ready = asyncio.Event()
+    listed = asyncio.Event()
+
+    async def list_left() -> list[str]:
+        listed.set()
+        return ["a"]
+
+    turns.resume_once(
+        OWNER, list_left, resumes, sessions, lender=_durable, ready=never_ready
+    )
+    _release(resumes, "a")
+    await asyncio.wait_for(listed.wait(), 2.0)
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_settled_notifications_fire_on_listing_failure_and_idle_carry_on() -> (
+    None
+):
+    settled: list[tuple[tuple[str, str, str, str], str | None]] = []
+    turns, sessions = LeftTurns(startup_grace_s=0.0, launch_stagger_s=0.0), _Sessions()
+    turns.on_settled(lambda owner, sid: settled.append((owner, sid)))
+
+    async def failing_list() -> list[str]:
+        raise RuntimeError("store unreadable")
+
+    turns.resume_once(
+        OWNER, failing_list, _Resumes(sessions), sessions, lender=_durable
+    )
+    await _settle()
+    assert turns.pending_for_owner(OWNER) is None
+    assert (OWNER, None) in settled
+
+    settled.clear()
+
+    async def idle_resume(_session_id: str, _action: LeftTurnAction) -> None:
+        return None
+
+    turns.resume_once(
+        OWNER, lambda: _listed("s1"), idle_resume, sessions, lender=_durable
+    )
+    await _settle()
+    assert turns.pending_for_owner(OWNER) == frozenset()
+    assert (OWNER, None) in settled
+    assert (OWNER, "s1") in settled
+    await turns.close()
+
+
+@pytest.mark.asyncio
+async def test_resumed_elsewhere_does_not_keep_pending_listing() -> None:
+    settled: list[tuple[tuple[str, str, str, str], str | None]] = []
+    turns, sessions = LeftTurns(startup_grace_s=0.0), _Sessions()
+    turns.on_settled(lambda owner, sid: settled.append((owner, sid)))
+    claim = _Claim()
+    claim.claimable = False
+
+    turns.resume_once(
+        OWNER,
+        lambda: _listed("a"),
+        _Resumes(sessions),
+        sessions,
+        lender=_durable,
+        claim=claim,
+    )
+    await _settle()
+    assert turns.pending_for_owner(OWNER) is None
+    assert (OWNER, None) in settled
+
+    stopped = await turns.interrupt(OWNER)
+    assert stopped.status == "resumed_elsewhere"
+    assert turns.pending_for_owner(OWNER) is None
     await turns.close()

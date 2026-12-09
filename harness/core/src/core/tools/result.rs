@@ -45,23 +45,29 @@ fn invalid_tool_call_result_with_code(code: &str, reason: String) -> ToolResult 
 pub(crate) fn permission_denied_result() -> ToolResult {
     const MESSAGE: &str = "Tool call denied by permission policy.";
 
-    permission_failure_result(MESSAGE)
+    permission_failure_result(MESSAGE.to_string())
 }
 
-pub(crate) fn approval_rejected_result() -> ToolResult {
+/// The result of a call rejected during approval. A non-blank `reason` from
+/// the approver replaces Core's text, so the model reads why; the code stays
+/// `permission_denied`.
+pub(crate) fn approval_rejected_result(reason: Option<String>) -> ToolResult {
     const MESSAGE: &str = "Tool call was rejected during approval.";
 
-    permission_failure_result(MESSAGE)
+    let message = reason
+        .filter(|reason| !reason.trim().is_empty())
+        .unwrap_or_else(|| MESSAGE.to_string());
+    permission_failure_result(message)
 }
 
-fn permission_failure_result(message: &'static str) -> ToolResult {
+fn permission_failure_result(message: String) -> ToolResult {
     ToolResult::Failure {
-        content: text_content(message),
+        content: text_content(message.clone()),
         structured_content: StructuredContent::Absent,
         meta: None,
         error: ProtocolError {
             code: "permission_denied".to_string(),
-            message: message.to_string(),
+            message,
             retryable: false,
             details: Value::Null,
         },
@@ -274,6 +280,51 @@ mod tests {
         assert_eq!(
             serde_json::to_value(visible).expect("block serializes"),
             json!({"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"})
+        );
+    }
+
+    ///
+    /// *Prepare*: A tool's source image: empty data, its source in its metadata next
+    /// to another field, and annotations.
+    /// *Do*: Make it model-visible, and do the same to a link and a text block that
+    /// carry the same source key.
+    /// *Assert*: The image keeps its source and nothing else; the other blocks keep no
+    /// metadata, since only an image's bytes are put in by the Runtime.
+    ///
+    #[test]
+    fn a_source_image_keeps_only_its_source_when_made_model_visible() {
+        // Prepare
+        let source = json!({"ai.mistral.agents/source": {"version": 1, "type": "uri", "uri": "upload://agents/x"}});
+        let mut image_meta = source.clone();
+        image_meta["client"] = json!("hidden");
+        let image: ContentBlock = serde_json::from_value(json!({
+            "type": "image",
+            "data": "",
+            "mimeType": "image/png",
+            "annotations": {"priority": 0.5},
+            "_meta": image_meta,
+        }))
+        .expect("image block is valid");
+        let link: ContentBlock = serde_json::from_value(json!({
+            "type": "resource_link", "uri": "upload://agents/x", "name": "x", "_meta": source,
+        }))
+        .expect("link block is valid");
+        let text: ContentBlock =
+            serde_json::from_value(json!({"type": "text", "text": "x", "_meta": source}))
+                .expect("text block is valid");
+
+        // Do
+        let visible = [image, link, text]
+            .map(|block| model_visible_content_block(block).expect("block stays visible"));
+
+        // Assert
+        assert_eq!(
+            serde_json::to_value(visible).expect("blocks serialize"),
+            json!([
+                {"type": "image", "data": "", "mimeType": "image/png", "_meta": source},
+                {"type": "resource_link", "uri": "upload://agents/x", "name": "x"},
+                {"type": "text", "text": "x"},
+            ])
         );
     }
 }

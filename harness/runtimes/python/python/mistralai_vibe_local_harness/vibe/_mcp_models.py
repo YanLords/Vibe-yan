@@ -7,14 +7,19 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from fnmatch import fnmatch
 from functools import lru_cache
+import math
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import Final, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from pydantic import JsonValue
 
+from mistralai_vibe_local_harness.vibe._ssl import ClientCertificate
 from mistralai_vibe_local_harness.vibe._tool_schemas import ToolsLeftOutSignal
+
+if TYPE_CHECKING:
+    from mistralai_vibe_local_harness.vibe._http_pool import HttpTransportPool
 
 type JsonObject = dict[str, JsonValue]
 type JsonSchema = bool | JsonObject
@@ -87,9 +92,6 @@ class ResolvedMCPServerConfig:
     # The project whose config declares the server, if one does: the same
     # command there is another program, so its app another one.
     project_root: Path | None = None
-    # Who declared it: a plugin, whose install is its apps' consent, or the
-    # user's or the project's config, whose apps need the user's.
-    owner: Literal["config", "plugin"] = "config"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
@@ -115,15 +117,15 @@ class MCPToolFilter:
         return not (
             self.disabled_globs
             and _pattern_matches(
-                display_name, self.disabled_globs, unparseable_matches=True
+                display_name, self.disabled_globs, unparsable_matches=True
             )
         )
 
 
-# An unparseable ``re:`` pattern cannot be evaluated, so the caller says which way to
+# An unparsable ``re:`` pattern cannot be evaluated, so the caller says which way to
 # miss; both callers miss toward leaving the tool unpublished.
 def _pattern_matches(
-    name: str, patterns: tuple[str, ...], *, unparseable_matches: bool = False
+    name: str, patterns: tuple[str, ...], *, unparsable_matches: bool = False
 ) -> bool:
     lowered = name.lower()
     for raw in patterns:
@@ -133,7 +135,7 @@ def _pattern_matches(
         if pattern.startswith("re:"):
             compiled = _compile_icase(pattern[3:])
             if compiled is None:
-                if unparseable_matches:
+                if unparsable_matches:
                     return True
                 continue
             if compiled.fullmatch(name):
@@ -184,6 +186,51 @@ class MCPDescriptorCachePolicy:
 @dataclass(frozen=True, slots=True)
 class MCPHTTPTransportPolicy:
     enable_system_trust_store: bool = False
+    client_certificate: ClientCertificate | None = None
+    # Sent when the server config sets none; None sends the Vibe CLI's.
+    user_agent: str | None = None
+    http_transport_pool: HttpTransportPool | None = field(
+        default=None, compare=False, repr=False
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class McpStdioPoolPolicy:
+    idle_ttl_seconds: float | None = None
+    max_consecutive_crashes: int = 3
+    crash_backoff_base_s: float = 1.0
+    crash_backoff_max_s: float = 30.0
+    circuit_reset_seconds: float = 60.0
+    shutdown_timeout_s: float = 5.0
+
+    def __post_init__(self) -> None:
+        if self.idle_ttl_seconds is not None and not (
+            self.idle_ttl_seconds > 0 and math.isfinite(self.idle_ttl_seconds)
+        ):
+            raise ValueError(
+                "idle_ttl_seconds must be None or a positive finite number"
+            )
+        if self.max_consecutive_crashes < 1:
+            raise ValueError("max_consecutive_crashes must be at least 1")
+        if not (
+            self.crash_backoff_base_s >= 0 and math.isfinite(self.crash_backoff_base_s)
+        ):
+            raise ValueError(
+                "crash_backoff_base_s must be a non-negative finite number"
+            )
+        if not (
+            self.crash_backoff_max_s >= self.crash_backoff_base_s
+            and math.isfinite(self.crash_backoff_max_s)
+        ):
+            raise ValueError(
+                "crash_backoff_max_s must be finite and at least crash_backoff_base_s"
+            )
+        if not (
+            self.circuit_reset_seconds > 0 and math.isfinite(self.circuit_reset_seconds)
+        ):
+            raise ValueError("circuit_reset_seconds must be a positive finite number")
+        if not (self.shutdown_timeout_s > 0 and math.isfinite(self.shutdown_timeout_s)):
+            raise ValueError("shutdown_timeout_s must be a positive finite number")
 
 
 # Bumped when a cached descriptor gains a field: a record written before is a
@@ -247,6 +294,15 @@ class MCPToolGroup:
     name: str
     description: str
     tools: tuple[MCPToolDescriptor, ...]
+
+
+# What an MCP App's request to its server must pass. The Runtime calls it
+# synchronously when contact starts, with the config of the server the request
+# reaches (a reload after it does not change that config) and, for a tool call,
+# the tool as the snapshot lists it then. It raises to refuse: the server is
+# not contacted.
+type MCPReadAdmit = Callable[[ResolvedMCPServerConfig], None]
+type MCPCallAdmit = Callable[[ResolvedMCPServerConfig, MCPToolDescriptor], None]
 
 
 # The source error of a server a cached-only reconfigure did not contact.
@@ -385,6 +441,7 @@ __all__ = [
     "MCPAuthorizationRequiredSignal",
     "MCPAuthorizationResult",
     "MCPAuthorizationSnapshot",
+    "MCPCallAdmit",
     "MCPClientConnection",
     "MCPDescriptorCacheFormatVersion",
     "MCPDescriptorCacheKey",
@@ -392,6 +449,7 @@ __all__ = [
     "MCPDescriptorCacheRecordV1",
     "MCPHTTPTransportPolicy",
     "MCPNormalizedResult",
+    "MCPReadAdmit",
     "MCPRemoteToolDescriptor",
     "MCPRouteSnapshot",
     "MCPRuntimeEventSink",
@@ -408,6 +466,7 @@ __all__ = [
     "MCPToolRoute",
     "MCPTransportDisconnected",
     "MCPTransportFactory",
+    "McpStdioPoolPolicy",
     "ResolvedMCPCatalog",
     "ResolvedMCPServerConfig",
 ]

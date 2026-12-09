@@ -1,32 +1,33 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 import signal
 import sys
+from types import CoroutineType
 from typing import Any, cast, override
 from uuid import uuid4
 
 from acp import (
     PROTOCOL_VERSION,
-    Agent as AcpAgent,
     Client,
     InitializeResponse,
     LoadSessionResponse,
     NewSessionResponse,
     PromptResponse,
+    RequestError,
     SetSessionModeResponse,
     run_agent,
 )
-from acp.helpers import ContentBlock
 from acp.schema import (
     AcceptElicitationResponse,
     AcpMcpServer,
+    AgentAuthCapabilities,
     AgentCapabilities,
     AllowedOutcome,
     AuthenticateResponse,
@@ -34,19 +35,23 @@ from acp.schema import (
     CloseSessionResponse,
     ConfigOptionUpdate,
     Cost,
+    DeleteSessionResponse,
     ElicitationBooleanPropertySchema,
     ElicitationFormSessionMode,
     ElicitationIntegerPropertySchema,
     ElicitationMultiSelectPropertySchema,
     ElicitationNumberPropertySchema,
+    ElicitationOtherPropertySchema,
     ElicitationSchema,
     ElicitationStringPropertySchema,
     EnumOption,
-    EnvVarAuthMethod,
     ForkSessionResponse,
     HttpMcpServer,
     Implementation,
     ListSessionsResponse,
+    LogoutCapabilities,
+    LogoutResponse,
+    McpCapabilities,
     McpServerStdio,
     PromptCapabilities,
     ResumeSessionResponse,
@@ -54,6 +59,7 @@ from acp.schema import (
     SessionCloseCapabilities,
     SessionConfigOptionBoolean,
     SessionConfigOptionSelect,
+    SessionDeleteCapabilities,
     SessionForkCapabilities,
     SessionInfo,
     SessionInfoUpdate,
@@ -71,11 +77,15 @@ from acp.schema import (
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from vibe import __version__
+from vibe.acp._schema import ContentBlock
+from vibe.acp._unsupported_methods import UnsupportedAgentMethods
 from vibe.acp.acp_logger import acp_message_observer
 from vibe.acp.auth import (
+    OIDC_POLL_SECONDS,
     AcpAuthController,
     ApiKeyPersister,
     ApiKeyRemover,
+    AuthMechanismLoader,
     BrowserSignInServiceFactory,
     CredentialsPersister,
     OnboardingContextLoader,
@@ -91,6 +101,7 @@ from vibe.acp.exceptions import (
     SessionNotFoundError,
     UnauthenticatedError,
     from_public_error,
+    is_usage_limit,
 )
 from vibe.acp.models import (
     ConfigSchemaResponse,
@@ -101,8 +112,13 @@ from vibe.acp.models import (
     ConnectorsRefreshRequest,
     ConnectorsToggleRequest,
 )
+from vibe.acp.oidc_setup import AppServerOidcSetup, OidcSetupPort
 from vibe.acp.session import AcpSession
-from vibe.acp.session_updates import replay_session_updates, session_updates_for_event
+from vibe.acp.session_updates import (
+    permission_tool_call,
+    replay_session_updates,
+    session_updates_for_event,
+)
 from vibe.acp.tool_io import AcpClientToolHandler
 from vibe.acp.user_display_content import (
     USER_DISPLAY_CONTENT_META_KEY,
@@ -115,6 +131,8 @@ from vibe.acp.utils import (
     build_model_config,
     build_permission_options,
     is_jetbrains_client,
+    is_mistral_vscode_client,
+    is_t3_code_client,
     make_thinking_response,
 )
 from vibe.app_server._auth_context import OnboardingContextReader
@@ -148,8 +166,10 @@ from vibe.app_server.models import (
     MentionStats,
     PathGrantScope,
     PublicCallbackEntry,
+    PublicError,
     PublicRetryCategory,
     PublicTurn,
+    TokenUsage,
     TurnErrorCode,
     TurnStop,
     UserInputCallbackDetail,
@@ -184,11 +204,16 @@ from vibe.app_server.protocol import (
     VoiceNarrationPrepParams,
     VoiceTranscriptionDeltaParams,
 )
-from vibe.app_server.session import AppServerSession, AppServerTurnError
+from vibe.app_server.session import (
+    _INTERRUPT_ON_CANCEL_TIMEOUT_SECONDS,
+    AppServerSession,
+    AppServerTurnError,
+)
 from vibe.core.utils.signals import waking_loop_on_signals
 from vibe.observability.logging import logger
-from vibe.observability.sentry import capture_sentry_exception
+from vibe.observability.sentry import capture_sentry_exception, set_sentry_tags
 from vibe.questions import UserAnswer, UserQuestionRequest, UserQuestionResult
+from vibe.setup.auth.browser_sign_in import BrowserOpener
 from vibe.setup.auth.onboarding_context import OnboardingContext
 from vibe.user_content import UserDisplayContent, UserResource
 
@@ -208,7 +233,57 @@ def _session_agent_changed(event: SessionUpdated) -> bool:
 INITIAL_AVAILABLE_COMMANDS_DELAY_SECONDS = 0.1
 # On SIGTERM the agent gets this long to close before the closing is cancelled.
 _SIGTERM_CLOSE_TIMEOUT_SECONDS = 1.0
+# How long an out-of-allowance error waits for the allowance's reset date.
+_RESET_AT_LOOKUP_TIMEOUT_SECONDS = 2.0
 type SessionStarter = Callable[[LocalHarnessOptions], Awaitable[AppServerSession]]
+
+
+async def _allowance_reset_at(session: AcpSession) -> str | None:
+    try:
+        async with asyncio.timeout(_RESET_AT_LOOKUP_TIMEOUT_SECONDS):
+            account = await session.app_server.resources.account.read()
+    except Exception:
+        logger.warning("Could not read the Vibe allowance reset date", exc_info=True)
+        return None
+    return account.budget.reset_at if account.budget else None
+
+
+async def _turn_error_reply(session: AcpSession, error: PublicError) -> RequestError:
+    if not is_usage_limit(error):
+        return from_public_error(error)
+    return from_public_error(error, await _allowance_reset_at(session))
+
+
+def _report_unexpected_error(error: Exception, acp_method: str) -> None:
+    # RequestError and ValidationError are answers to the editor, not crashes.
+    if isinstance(error, RequestError | ValidationError):
+        return
+    capture_sentry_exception(
+        error,
+        fatal=False,
+        tags={"vibe_boundary": "acp_request_handler", "acp_method": acp_method},
+    )
+
+
+def _reports_unexpected_errors[**P, R](
+    acp_method: str,
+) -> Callable[
+    [Callable[P, CoroutineType[Any, Any, R]]], Callable[P, CoroutineType[Any, Any, R]]
+]:
+    def decorate(
+        handler: Callable[P, CoroutineType[Any, Any, R]],
+    ) -> Callable[P, CoroutineType[Any, Any, R]]:
+        @wraps(handler)
+        async def handle(*args: P.args, **kwargs: P.kwargs) -> R:
+            try:
+                return await handler(*args, **kwargs)
+            except Exception as exc:
+                _report_unexpected_error(exc, acp_method)
+                raise
+
+        return handle
+
+    return decorate
 
 
 type _ElicitationProperty = (
@@ -217,6 +292,7 @@ type _ElicitationProperty = (
     | ElicitationIntegerPropertySchema
     | ElicitationBooleanPropertySchema
     | ElicitationMultiSelectPropertySchema
+    | ElicitationOtherPropertySchema
 )
 
 
@@ -477,10 +553,10 @@ class _VoiceForwarder(VoiceNotificationListener):
         self._emit(VOICE_NARRATION_ERROR_METHOD, params)
 
 
-class VibeAcpAgent(AcpAgent):
+class VibeAcpAgent(UnsupportedAgentMethods):
     client: Client
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - one collaborator per concern, all keyword-only
         self,
         *,
         session_starter: SessionStarter | None = None,
@@ -490,7 +566,11 @@ class VibeAcpAgent(AcpAgent):
         api_key_remover: ApiKeyRemover | None = None,
         credentials_persister: CredentialsPersister | None = None,
         tenant_domain_resolver: TenantDomainResolver | None = None,
+        auth_mechanism_loader: AuthMechanismLoader | None = None,
         environ_before_dotenv_load: Mapping[str, str] | None = None,
+        oidc_setup: OidcSetupPort | None = None,
+        browser_opener: BrowserOpener | None = None,
+        oidc_poll_interval: float = OIDC_POLL_SECONDS,
     ) -> None:
         self.sessions: dict[str, AcpSession] = {}
         self.client_capabilities: ClientCapabilities | None = None
@@ -512,9 +592,14 @@ class VibeAcpAgent(AcpAgent):
             # cached layers, the same resolution the agent's sessions use.
             "context_loader": onboarding_context_loader
             or self._load_onboarding_context,
+            "oidc_setup": oidc_setup or AppServerOidcSetup(self._host_resources),
             "service_factory": browser_sign_in_service_factory,
             "environ_before_dotenv_load": environ_before_dotenv_load,
+            "on_credentials_changed": self._rebind_credentials,
+            "oidc_poll_interval": oidc_poll_interval,
         }
+        if browser_opener is not None:
+            auth_kwargs["browser_opener"] = browser_opener
         if api_key_persister is not None:
             auth_kwargs["api_key_persister"] = api_key_persister
         if api_key_remover is not None:
@@ -523,12 +608,15 @@ class VibeAcpAgent(AcpAgent):
             auth_kwargs["credentials_persister"] = credentials_persister
         if tenant_domain_resolver is not None:
             auth_kwargs["tenant_domain_resolver"] = tenant_domain_resolver
+        if auth_mechanism_loader is not None:
+            auth_kwargs["auth_mechanism_loader"] = auth_mechanism_loader
         self._auth = AcpAuthController(**auth_kwargs)
         self._command_controller = AcpCommandController(
-            lambda: self.client, self._send_config_options
+            lambda: self.client, lambda: is_t3_code_client(self.client_info)
         )
 
     @override
+    @_reports_unexpected_errors("initialize")
     async def initialize(
         self,
         protocol_version: int,
@@ -539,8 +627,13 @@ class VibeAcpAgent(AcpAgent):
         del protocol_version, kwargs
         self.client_capabilities = client_capabilities
         self.client_info = client_info
+        if client_info is not None:
+            set_sentry_tags({
+                "client_name": client_info.name,
+                "client_version": client_info.version,
+            })
         delegated = self._client_meta_flag("browser-auth-delegated")
-        auth_methods: list[EnvVarAuthMethod | TerminalAuthMethod | Any] = [
+        auth_methods: list[TerminalAuthMethod | Any] = [
             *(await self._auth.browser_methods(delegated=delegated))
         ]
         if self._client_meta_flag("terminal-auth"):
@@ -550,12 +643,18 @@ class VibeAcpAgent(AcpAgent):
                 if "python" not in Path(command).name
                 else [sys.argv[0], "--setup"]
             )
+            if await self._auth.signs_in_with_oidc():
+                name = "Sign in to Mistral"
+                description = "Sign in to Mistral in a terminal"
+            else:
+                name = "Register your API Key"
+                description = "Register your API Key inside Mistral Vibe"
             auth_methods.append(
                 TerminalAuthMethod(
                     type="terminal",
                     id="vibe-setup",
-                    name="Register your API Key",
-                    description="Register your API Key inside Mistral Vibe",
+                    name=name,
+                    description=description,
                     args=args,
                     field_meta={
                         "terminal-auth": {
@@ -573,12 +672,15 @@ class VibeAcpAgent(AcpAgent):
             auth_methods = []
         return InitializeResponse(
             agent_capabilities=AgentCapabilities(
+                auth=AgentAuthCapabilities(logout=LogoutCapabilities()),
                 load_session=True,
+                mcp_capabilities=McpCapabilities(http=True, sse=False),
                 prompt_capabilities=PromptCapabilities(
                     audio=False, embedded_context=True, image=True
                 ),
                 session_capabilities=SessionCapabilities(
                     close=SessionCloseCapabilities(),
+                    delete=SessionDeleteCapabilities(),
                     list=SessionListCapabilities(),
                     fork=SessionForkCapabilities(),
                 ),
@@ -593,12 +695,20 @@ class VibeAcpAgent(AcpAgent):
         )
 
     @override
+    @_reports_unexpected_errors("authenticate")
     async def authenticate(
         self, method_id: str, **kwargs: Any
     ) -> AuthenticateResponse | None:
         return await self._auth.authenticate(method_id, kwargs)
 
     @override
+    @_reports_unexpected_errors("logout")
+    async def logout(self, **kwargs: Any) -> LogoutResponse:
+        await self._auth.sign_out()
+        return LogoutResponse()
+
+    @override
+    @_reports_unexpected_errors("session/new")
     async def new_session(
         self,
         cwd: str,
@@ -608,6 +718,17 @@ class VibeAcpAgent(AcpAgent):
         **kwargs: Any,
     ) -> NewSessionResponse:
         del kwargs
+        return await self._finish_despite_cancel_request(
+            self._new_session(cwd, additional_directories, mcp_servers)
+        )
+
+    async def _new_session(
+        self,
+        cwd: str,
+        additional_directories: list[str] | None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+    ) -> NewSessionResponse:
         session = await self._create_session(
             Path(cwd),
             NewSessionIntent(),
@@ -624,6 +745,7 @@ class VibeAcpAgent(AcpAgent):
         )
 
     @override
+    @_reports_unexpected_errors("session/load")
     async def load_session(
         self,
         cwd: str,
@@ -634,6 +756,18 @@ class VibeAcpAgent(AcpAgent):
         **kwargs: Any,
     ) -> LoadSessionResponse | None:
         del kwargs
+        return await self._finish_despite_cancel_request(
+            self._load_session(cwd, session_id, mcp_servers, additional_directories)
+        )
+
+    async def _load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+        additional_directories: list[str] | None,
+    ) -> LoadSessionResponse:
         session = await self._create_session(
             Path(cwd),
             ResumeSessionIntent(session_id),
@@ -687,7 +821,10 @@ class VibeAcpAgent(AcpAgent):
                 data = exc.error.data
                 provider = data.get("provider") if isinstance(data, dict) else None
                 if isinstance(provider, str):
-                    raise UnauthenticatedError.for_provider(provider) from exc
+                    oidc = await self._auth.signs_in_with_oidc(provider)
+                    raise UnauthenticatedError.for_provider(
+                        provider, oidc=oidc
+                    ) from exc
             if exc.error.code is ProtocolErrorCode.NOT_FOUND and isinstance(
                 intent, ResumeSessionIntent
             ):
@@ -790,14 +927,23 @@ class VibeAcpAgent(AcpAgent):
             if isinstance(event, TurnCompleted):
                 self._send_usage_update(session)
 
-    async def _forward_event(self, session: AcpSession, event: AppServerEvent) -> None:
+    async def _forward_event(
+        self,
+        session: AcpSession,
+        event: AppServerEvent,
+        *,
+        omit_user_message_id: str | None = None,
+    ) -> None:
         if isinstance(event, CallbackRequested):
             try:
                 await self._answer_callback(session, event.callback)
             except AppServerResponseError as exc:
                 # A cancel that lands while the client is still answering closes
                 # the callback first; the turn then reports its own stop reason.
-                if exc.error.code is not ProtocolErrorCode.CALLBACK_CLOSED:
+                if exc.error.code not in {
+                    ProtocolErrorCode.CALLBACK_CLOSED,
+                    ProtocolErrorCode.CONFLICT,
+                }:
                     raise
             return
         if isinstance(event, TurnRetrying):
@@ -811,15 +957,17 @@ class VibeAcpAgent(AcpAgent):
                 session, event.params.warning.message
             )
             return
-        # A profile switch the client did not request (e.g. `/unleanstall` moving
-        # off the active Lean agent) patches the session's `agent`. The mode is
+        # A profile switch the client did not request (e.g. the org config
+        # disabling the active agent) patches the session's `agent`. The mode is
         # otherwise only carried on the load/new session response, so external
         # ACP clients would keep showing the stale mode. `SessionUpdated` is processed after the client state's
         # active agent is flipped, so re-pushing the full config options here
         # reflects the new profile (mode + model + thinking) on the selector.
         if isinstance(event, SessionUpdated) and _session_agent_changed(event):
             await self._send_config_options(session)
-        for update in session_updates_for_event(event):
+        for update in session_updates_for_event(
+            event, omit_user_message_id=omit_user_message_id
+        ):
             await self.client.session_update(session_id=session.id, update=update)
         if isinstance(event, StatsUpdated):
             self._send_usage_update(session)
@@ -867,11 +1015,44 @@ class VibeAcpAgent(AcpAgent):
             or getattr(connection, "_disconnected", False)
         )
 
+    async def _finish_despite_cancel_request[T](
+        self, operation: Coroutine[Any, Any, T]
+    ) -> T:
+        # A session setup or close cut short would leave a session the client cannot track.
+        task = asyncio.ensure_future(operation)
+        while True:
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                if task.cancelled():
+                    raise
+                if self._client_connection_closed():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    raise
+                if (current := asyncio.current_task()) is not None:
+                    current.uncancel()
+
     @override
+    @_reports_unexpected_errors("session/prompt")
     async def prompt(
         self, session_id: str, prompt: list[ContentBlock], **kwargs: Any
     ) -> PromptResponse:
         session = self._get_session(session_id)
+        if session.closing:
+            raise SessionNotFoundError(session_id)
+        try:
+            return await self._prompt(session, prompt, kwargs)
+        except Exception:
+            if not session.closing:
+                raise
+            # session/close cancels the session's work: its failures are the close.
+            logger.debug("Prompt ended by session/close", exc_info=True)
+            return PromptResponse(stop_reason="cancelled")
+
+    async def _prompt(
+        self, session: AcpSession, prompt: list[ContentBlock], kwargs: dict[str, Any]
+    ) -> PromptResponse:
         try:
             display = parse_user_display_content_metadata(
                 kwargs.get(USER_DISPLAY_CONTENT_META_KEY)
@@ -880,12 +1061,14 @@ class VibeAcpAgent(AcpAgent):
             raise InvalidRequestError(
                 f"Invalid user display content metadata: {exc}"
             ) from exc
+        prompt = self._command_controller.dollar_skill_to_slash(session, prompt)
         content = project_prompt(prompt)
-        text = content.text
         message_id = str(uuid4())
+        # The Mistral VS Code extension shows its prompt as pending until echoed.
+        echo_prompt = is_mistral_vscode_client(self.client_info)
         try:
             command_result = await self._command_controller.execute(
-                session, text, message_id
+                session, content.text, message_id, echo=echo_prompt
             )
         except AppServerResponseError as exc:
             raise InvalidRequestError(exc.error.message) from exc
@@ -895,7 +1078,7 @@ class VibeAcpAgent(AcpAgent):
             case RetryTurn(turn_id=turn_id, instructions=instructions):
                 start_turn = partial(session.app_server.retry, turn_id, instructions)
             case None:
-                self._record_skill_command(session, text)
+                self._record_skill_command(session, content.text)
                 turn_input = await self._prepare_turn_input(
                     session, content, message_id=message_id, display=display
                 )
@@ -913,8 +1096,13 @@ class VibeAcpAgent(AcpAgent):
         async def run_turn() -> None:
             async with aclosing(start_turn()) as events:
                 async for event in events:
-                    await self._forward_event(session, event)
+                    await self._forward_event(
+                        session,
+                        event,
+                        omit_user_message_id=None if echo_prompt else message_id,
+                    )
 
+        usage_at_start = session.app_server.resources.runtime.stats.token_usage
         try:
             await run_turn()
         except asyncio.CancelledError:
@@ -926,40 +1114,49 @@ class VibeAcpAgent(AcpAgent):
             self._send_usage_update(session)
             # Turn-level cancel: the client still waits for the prompt request
             # to settle, so the "cancelled" response must be delivered.
-            return PromptResponse(stop_reason="cancelled", usage=self._usage(session))
+            return PromptResponse(
+                stop_reason="cancelled", usage=self._usage(session, usage_at_start)
+            )
         except AppServerTurnError as exc:
             if exc.error.code == TurnErrorCode.RESPONSE_TOO_LONG:
                 self._send_usage_update(session)
                 return PromptResponse(
-                    stop_reason="max_tokens", usage=self._usage(session)
+                    stop_reason="max_tokens", usage=self._usage(session, usage_at_start)
                 )
-            raise from_public_error(exc.error) from exc
+            raise await _turn_error_reply(session, exc.error) from exc
         except Exception as exc:
             if isinstance(command_result, RetryTurn) and _is_nothing_to_retry(exc):
                 return await self._command_controller.reply_nothing_to_retry(session)
-            capture_sentry_exception(
-                exc,
-                fatal=False,
-                tags={
-                    "vibe_boundary": "acp_request_handler",
-                    "acp_method": "session/prompt",
-                },
-            )
+            if session.closing:
+                raise
+            _report_unexpected_error(exc, "session/prompt")
             raise InternalError(str(exc)) from exc
         self._send_usage_update(session)
         turn = next(reversed(session.app_server.state.turns or []), None)
         if (stop_reason := _early_stop_reason(turn)) is not None:
-            return PromptResponse(stop_reason=stop_reason, usage=self._usage(session))
-        show_feedback = await session.app_server.resources.feedback.should_show(
-            pending_user_messages=1
-        )
-        if show_feedback:
-            await session.app_server.resources.feedback.record("asked")
+            return PromptResponse(
+                stop_reason=stop_reason, usage=self._usage(session, usage_at_start)
+            )
+        show_feedback = await self._ask_for_feedback(session)
         return PromptResponse(
             stop_reason="end_turn",
-            usage=self._usage(session),
+            usage=self._usage(session, usage_at_start),
             field_meta={"show_feedback_prompt": True} if show_feedback else None,
         )
+
+    async def _ask_for_feedback(self, session: AcpSession) -> bool:
+        feedback = session.app_server.resources.feedback
+        try:
+            show_feedback = await feedback.should_show(pending_user_messages=1)
+            if show_feedback:
+                await feedback.record("asked")
+        except Exception:
+            if not session.closing:
+                raise
+            # The turn already ended: session/close only dropped this extra.
+            logger.debug("Skipped feedback check of a closing session", exc_info=True)
+            return False
+        return show_feedback
 
     async def _answer_callback(
         self, session: AcpSession, callback: PublicCallbackEntry
@@ -971,14 +1168,17 @@ class VibeAcpAgent(AcpAgent):
         if not isinstance(detail, ApprovalCallbackDetail):
             await session.app_server.deny_callback(callback)
             return
+        tool_call_id = detail.related_entry_id or detail.effect.tool_name
+        # Sub-agent tool calls are not streamed to the client, so the request carries the call.
+        tool_call = (
+            ToolCallUpdate(tool_call_id=tool_call_id)
+            if callback.session_id == session.app_server.session_id
+            else permission_tool_call(tool_call_id, callback.title, detail.effect)
+        )
         response = await self.client.request_permission(
             session_id=session.id,
-            tool_call=ToolCallUpdate(
-                tool_call_id=detail.related_entry_id or detail.effect.tool_name
-            ),
-            options=build_permission_options(
-                detail.required_permissions, detail.path_scope_choices
-            ),
+            tool_call=tool_call,
+            options=build_permission_options(detail),
         )
         decision = ApprovalDecisionType.DENY
         path_scope: PathGrantScope | None = None
@@ -1032,14 +1232,23 @@ class VibeAcpAgent(AcpAgent):
     ) -> None:
         request = detail.request
         schema = _build_elicitation_schema(request)
-        response = await self.client.create_elicitation(
-            message="User input required",
-            mode=ElicitationFormSessionMode(
-                session_id=session.id,
-                tool_call_id=detail.related_entry_id,
-                requested_schema=schema,
-            ),
+        mode = ElicitationFormSessionMode(
+            session_id=session.id,
+            tool_call_id=detail.related_entry_id,
+            requested_schema=schema,
         )
+        try:
+            response = await self.client.create_elicitation(
+                message="User input required", mode=mode
+            )
+        except ValidationError:
+            await session.app_server.reject_callback(
+                callback.callback_id,
+                CallbackResultError(
+                    message="Elicitation response does not match the requested schema"
+                ),
+            )
+            return
         if not isinstance(response, AcceptElicitationResponse) or not response.content:
             await session.app_server.deny_callback(callback)
             return
@@ -1065,11 +1274,14 @@ class VibeAcpAgent(AcpAgent):
         await session.cancel_prompt()
 
     @override
+    @_reports_unexpected_errors("session/close")
     async def close_session(
         self, session_id: str, **kwargs: Any
     ) -> CloseSessionResponse | None:
         del kwargs
-        if not await self._close_session_if_present(session_id):
+        if not await self._finish_despite_cancel_request(
+            self._close_session_if_present(session_id)
+        ):
             raise SessionNotFoundError(session_id)
         return CloseSessionResponse()
 
@@ -1077,9 +1289,31 @@ class VibeAcpAgent(AcpAgent):
         session = self.sessions.get(session_id)
         if session is None:
             return False
+        session.closing = True
+        try:
+            async with asyncio.timeout(_INTERRUPT_ON_CANCEL_TIMEOUT_SECONDS):
+                await session.cancel_prompt()
+        except Exception:
+            logger.warning(
+                "Could not cancel the prompt of a closing session", exc_info=True
+            )
         await session.close()
         self.sessions.pop(session_id, None)
         return True
+
+    @override
+    @_reports_unexpected_errors("session/delete")
+    async def delete_session(
+        self, session_id: str, **kwargs: Any
+    ) -> DeleteSessionResponse:
+        del kwargs
+        try:
+            await self._finish_despite_cancel_request(self._delete_session(session_id))
+        except AppServerResponseError as exc:
+            # ACP: deleting a session that does not exist succeeds silently.
+            if exc.error.code is not ProtocolErrorCode.NOT_FOUND:
+                raise
+        return DeleteSessionResponse()
 
     async def close(self) -> None:
         sessions = list(self.sessions.values())
@@ -1088,6 +1322,7 @@ class VibeAcpAgent(AcpAgent):
             await asyncio.gather(
                 *(session.close() for session in sessions), return_exceptions=True
             )
+        await self._auth.aclose()
         if self._passive_host is not None:
             await self._passive_host.close()
             self._passive_host = None
@@ -1107,6 +1342,7 @@ class VibeAcpAgent(AcpAgent):
         task.add_done_callback(self._config_changed_tasks.discard)
 
     @override
+    @_reports_unexpected_errors("session/list")
     async def list_sessions(
         self, cwd: str | None = None, cursor: str | None = None, **kwargs: Any
     ) -> ListSessionsResponse:
@@ -1129,6 +1365,7 @@ class VibeAcpAgent(AcpAgent):
         )
 
     @override
+    @_reports_unexpected_errors("session/set_mode")
     async def set_session_mode(
         self, session_id: str, mode_id: str, **kwargs: Any
     ) -> SetSessionModeResponse | None:
@@ -1140,6 +1377,7 @@ class VibeAcpAgent(AcpAgent):
         return SetSessionModeResponse()
 
     @override
+    @_reports_unexpected_errors("session/set_config_option")
     async def set_config_option(
         self, config_id: str, session_id: str, value: str | bool, **kwargs: Any
     ) -> SetSessionConfigOptionResponse:
@@ -1180,6 +1418,7 @@ class VibeAcpAgent(AcpAgent):
         )
 
     @override
+    @_reports_unexpected_errors("session/fork")
     async def fork_session(
         self,
         session_id: str,
@@ -1188,6 +1427,21 @@ class VibeAcpAgent(AcpAgent):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None = None,
         **kwargs: Any,
+    ) -> ForkSessionResponse:
+        return await self._finish_despite_cancel_request(
+            self._fork_session(
+                session_id, cwd, additional_directories, mcp_servers, kwargs
+            )
+        )
+
+    async def _fork_session(
+        self,
+        session_id: str,
+        cwd: str,
+        additional_directories: list[str] | None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+        kwargs: dict[str, Any],
     ) -> ForkSessionResponse:
         source = self._get_session(session_id)
         try:
@@ -1213,6 +1467,7 @@ class VibeAcpAgent(AcpAgent):
         )
 
     @override
+    @_reports_unexpected_errors("session/resume")
     async def resume_session(
         self,
         session_id: str,
@@ -1223,6 +1478,18 @@ class VibeAcpAgent(AcpAgent):
         **kwargs: Any,
     ) -> ResumeSessionResponse:
         del kwargs
+        return await self._finish_despite_cancel_request(
+            self._resume_session(session_id, cwd, additional_directories, mcp_servers)
+        )
+
+    async def _resume_session(
+        self,
+        session_id: str,
+        cwd: str,
+        additional_directories: list[str] | None,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+    ) -> ResumeSessionResponse:
         if session_id not in self.sessions:
             session = await self._create_session(
                 Path(cwd),
@@ -1237,7 +1504,14 @@ class VibeAcpAgent(AcpAgent):
         return ResumeSessionResponse()
 
     @override
-    async def ext_method(self, method: str, params: dict) -> dict:  # noqa: PLR0912
+    async def ext_method(self, method: str, params: dict) -> dict:
+        try:
+            return await self._handle_ext_method(method, params)
+        except Exception as exc:
+            _report_unexpected_error(exc, f"_{method}")
+            raise
+
+    async def _handle_ext_method(self, method: str, params: dict) -> dict:  # noqa: PLR0912
         match method:
             case "auth/status":
                 report = await self._auth.status_report()
@@ -1446,9 +1720,9 @@ class VibeAcpAgent(AcpAgent):
 
         saved_session_id = session.app_server.exit_summary().session_id
         await session.close()
+        self.sessions.pop(session.id, None)
         if saved_session_id is not None:
             await (await self._host_resources()).delete_session(saved_session_id)
-        self.sessions.pop(session.id, None)
 
     @override
     async def ext_notification(self, method: str, params: dict) -> None:
@@ -1498,6 +1772,16 @@ class VibeAcpAgent(AcpAgent):
                 )
         return self._passive_host
 
+    async def _rebind_credentials(self) -> None:
+        # Rebind every live app-server connection in place so open sessions and
+        # the passive host pick up new credentials without dropping in-flight
+        # IDE requests. Resolve once off the event loop so open sessions do not
+        # repeat blocking OS keyring reads.
+        from vibe.setup.auth._auth_mechanism import resolve_cli_auth_mechanism
+
+        resolved = await asyncio.to_thread(resolve_cli_auth_mechanism)
+        self._harness_host.rebind_credentials(resolved)
+
     async def _load_onboarding_context(self) -> OnboardingContext:
         # The connection binds the process's credential selection, so the
         # process and its passive host must exist before the reader asks it.
@@ -1506,6 +1790,8 @@ class VibeAcpAgent(AcpAgent):
             self._onboarding_contexts = OnboardingContextReader(
                 org_config=self._harness_host.services.org_config,
                 model_catalog=self._harness_host.services.model_catalog,
+                experiments=self._harness_host.services.experiments,
+                session_configs=self._harness_host.services.session_configs,
                 credentials=self._harness_host.process_credentials(),
             )
         return await self._onboarding_contexts.load()
@@ -1807,13 +2093,14 @@ class VibeAcpAgent(AcpAgent):
             make_thinking_response(config),
         ]
 
-    def _usage(self, session: AcpSession) -> Usage:
+    def _usage(self, session: AcpSession, at_start: TokenUsage) -> Usage:
         usage = session.app_server.resources.runtime.stats.token_usage
+        cached = max(0, usage.cached_input_tokens - at_start.cached_input_tokens)
         return Usage(
-            input_tokens=usage.input_tokens,
-            output_tokens=usage.output_tokens,
-            total_tokens=usage.total_tokens,
-            cached_read_tokens=usage.cached_input_tokens or None,
+            input_tokens=max(0, usage.input_tokens - at_start.input_tokens),
+            output_tokens=max(0, usage.output_tokens - at_start.output_tokens),
+            total_tokens=max(0, usage.total_tokens - at_start.total_tokens),
+            cached_read_tokens=cached or None,
         )
 
     def _send_usage_update(self, session: AcpSession) -> None:

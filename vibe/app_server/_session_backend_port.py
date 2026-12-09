@@ -12,20 +12,21 @@ from vibe.app_server._dispatch import DispatchResult
 from vibe.app_server._model import ProtocolModel
 from vibe.app_server.events import AppServerEvent
 from vibe.app_server.models import (
+    BlockedSessionStatus,
     PublicCallbackEntry,
     PublicSessionState,
+    PublicSessionStatus,
+    RunningSessionStatus,
     SessionLogSummary,
 )
 from vibe.app_server.protocol import (
-    AgentInstallParams,
-    AgentsListResponse,
+    AgentConfig,
     AgentSwitchParams,
     ApprovalPolicySwitchParams,
     ArtifactsListParams,
     ArtifactsListResponse,
     ArtifactsMarkViewedParams,
     ArtifactsSyncParams,
-    ArtifactUpdatedParams,
     CallbackResultError,
     CallbackResultParams,
     CallbackResultResponse,
@@ -38,6 +39,7 @@ from vibe.app_server.protocol import (
     ContextInjectParams,
     ContextInjectResponse,
     EmptyResponse,
+    EventNotificationParams,
     ModelConfigWriteParams,
     ProtocolErrorCode,
     RuntimeMutationResponse,
@@ -73,6 +75,10 @@ from vibe.app_server.protocol import (
     SessionStartParams,
     SessionTitleUpdateParams,
     SessionTitleUpdateResponse,
+    SubscriptionsListParams,
+    SubscriptionsListResponse,
+    SubscriptionsSetParams,
+    SubscriptionsSetResponse,
     TurnEnqueueParams,
     TurnEnqueueResponse,
     TurnInterruptParams,
@@ -122,6 +128,7 @@ class MCPAuthorizationRef:
     # Carried rather than inferred: resolving a plugin's reference against a
     # configured server would hand the plugin that server's credentials.
     owner: MCPCatalogOwner = "config"
+    principal_scope: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +179,11 @@ class ResolvedMCPServerConfig:
     sampling_enabled: bool
     disabled: bool
     disabled_tools: frozenset[str]
+    # The trusted project whose config declares the server, if one does.
+    project_root: Path | None = None
+    # A server of a project plugin: plugin-owned for its credentials, but its
+    # app's origin is its server's, like a config server's.
+    project_plugin: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -352,6 +364,10 @@ class SessionMCPControl(Protocol):
     ) -> SessionMCPState: ...
 
 
+# The ``harnessCode`` of the error a request naming no stored session answers.
+SESSION_NOT_FOUND = "session_not_found"
+
+
 class SessionBackendError(Exception):
     def __init__(
         self,
@@ -468,14 +484,6 @@ class SessionBackend(Protocol):
     async def switch_approval_policy(
         self, params: ApprovalPolicySwitchParams
     ) -> SessionBackendResult[RuntimeMutationResponse]: ...
-
-    async def install_agent(
-        self, params: AgentInstallParams
-    ) -> SessionBackendResult[AgentsListResponse]: ...
-
-    async def uninstall_agent(
-        self, params: AgentInstallParams
-    ) -> SessionBackendResult[AgentsListResponse]: ...
 
     async def update_settings(
         self, params: SessionSettingsUpdateParams
@@ -635,6 +643,16 @@ class SessionBackendOpenCallbacks(Protocol):
 
 
 @runtime_checkable
+class SessionBackendOwnIds(Protocol):
+    """Optional: the ids a session goes by, its own and those it had before a
+    `/clear` gave it a new one.
+    """
+
+    @property
+    def own_session_ids(self) -> frozenset[str]: ...
+
+
+@runtime_checkable
 class SessionBackendTurnWork(Protocol):
     """Optional report that a turn runs, waits, is queued or still settles."""
 
@@ -642,11 +660,143 @@ class SessionBackendTurnWork(Protocol):
     def has_turn_work(self) -> bool: ...
 
 
+type OwnTurnStatus = Literal["running", "waiting_for_user", "none"]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnFacts:
+    """What a read reports of a session's turn, without its history."""
+
+    is_root: bool
+    # Title, else preview.
+    title: str | None
+    status: OwnTurnStatus
+    has_turn_work: bool
+    # A subagent whose summary in a read shows it running or blocked.
+    subagent_runs: bool
+
+
+def own_turn_status(status: PublicSessionStatus) -> OwnTurnStatus:
+    match status:
+        case BlockedSessionStatus():
+            return "waiting_for_user"
+        case RunningSessionStatus():
+            return "running"
+        case _:
+            return "none"
+
+
+def status_runs(status: PublicSessionStatus) -> bool:
+    return own_turn_status(status) != "none"
+
+
+@runtime_checkable
+class SessionBackendTurnFacts(Protocol):
+    """Optional report of the session's turn from memory, with no read."""
+
+    def turn_facts(self) -> TurnFacts | None:
+        """None when only a read can tell."""
+        ...
+
+
+@runtime_checkable
+class SessionBackendTreeTurnWork(Protocol):
+    """Optional report of turn work in the session or in a subagent under it,
+    including one a resume has yet to reopen.
+    """
+
+    @property
+    def has_tree_turn_work(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendSubscriptionWork(Protocol):
+    """Optional report that a subscription evaluation is on its way to a turn."""
+
+    @property
+    def has_subscription_work(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendActiveWork(Protocol):
+    @property
+    def has_tree_active_work(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendEphemeral(Protocol):
+    @property
+    def ephemeral(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendTurnEndActions(Protocol):
+    """Optional report of what a session still does once its turn ended, such
+    as archiving itself.
+    """
+
+    def keeps_open_for_turn_end_actions(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendScheduledWork(Protocol):
+    """Optional report that scheduled loops are left to fire in the session."""
+
+    @property
+    def has_scheduled_loops(self) -> bool: ...
+
+    @property
+    def runs_loop_turn(self) -> bool:
+        """The running turn is one a scheduled loop started here."""
+        ...
+
+
+@runtime_checkable
+class SessionBackendLoopScheduling(Protocol):
+    @property
+    def has_child_scheduled_loops(self) -> bool: ...
+
+    @property
+    def unpersisted_defer_until(self) -> float | None: ...
+
+    def next_root_loop_due_in(self) -> float: ...
+
+    async def fire_due_scheduled_loop(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendParkedWork(Protocol):
+    @property
+    def has_active_goal(self) -> bool: ...
+
+    @property
+    def has_owed_reply(self) -> bool: ...
+
+
+@runtime_checkable
+class SessionBackendLeftTurnEnd(Protocol):
+    """Optional report that the resume that opened the session ended, as
+    interrupted, a turn a stopped process left instead of carrying it on.
+    """
+
+    @property
+    def ended_left_turn(self) -> bool: ...
+
+
 @runtime_checkable
 class SessionBackendRunningTurnAnnouncement(Protocol):
     """Optional re-announcement of a running turn to a newly attached client."""
 
     async def announce_running_turn(self) -> None: ...
+
+
+@runtime_checkable
+class SessionBackendClientWidening(Protocol):
+    """Optional widening of a running session with the folders a client
+    attaching to it names beside its cwd.
+    """
+
+    async def widen_for_client(self, options: AgentConfig | None) -> None: ...
 
 
 @runtime_checkable
@@ -703,6 +853,11 @@ class SessionBackendHostStorageRoot(Protocol):
 
 
 @runtime_checkable
+class SessionBackendHostListingCache(Protocol):
+    def invalidate_listings(self) -> None: ...
+
+
+@runtime_checkable
 class SessionBackendHostLeaseWatch(Protocol):
     def watch_leases(self) -> AsyncGenerator[dict[str, SessionLeaseHolder | None]]: ...
 
@@ -754,8 +909,23 @@ class SessionBackendHostArtifacts(Protocol):
     async def sync_artifacts(self, params: ArtifactsSyncParams) -> EmptyResponse: ...
 
     def subscribe_artifacts(
-        self, notify: Callable[[str, ArtifactUpdatedParams], None]
+        self, notify: Callable[[str, EventNotificationParams], None]
     ) -> Callable[[], None]: ...
+
+
+@runtime_checkable
+class SessionBackendHostSubscriptions(Protocol):
+    """Optional selected-backend ownership of a session's subscriptions, which
+    a stored session answers from its persisted state like ``artifacts/``.
+    """
+
+    async def list_subscriptions(
+        self, params: SubscriptionsListParams
+    ) -> SubscriptionsListResponse: ...
+
+    async def set_subscription(
+        self, params: SubscriptionsSetParams
+    ) -> SubscriptionsSetResponse: ...
 
 
 @runtime_checkable
@@ -819,6 +989,17 @@ class SessionBackendHostClientLoss(Protocol):
     def mark_client_disconnected(self) -> None: ...
 
     def mark_client_reconnected(self) -> None: ...
+
+
+@runtime_checkable
+class SessionBackendHostSavedOpenOptions(Protocol):
+    """Optional resume with the options the session's owner last opened it
+    with, for a resume the app server makes alone.
+    """
+
+    async def resume_with_saved_open_options(
+        self, params: SessionResumeParams
+    ) -> SessionLifecycleResult: ...
 
 
 @runtime_checkable

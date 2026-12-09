@@ -7,14 +7,16 @@ options, gets the same routing from ``env_proxy_transport``. Its ``NO_PROXY``
 rules also accept CIDR ranges and ports.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import cache
 import ipaddress
 import socket
 import ssl
+import threading
+import time
 from typing import TypedDict, Unpack
 from urllib.parse import urlparse
-from urllib.request import getproxies
+from urllib.request import getproxies, getproxies_environment
 
 import httpx2
 
@@ -28,44 +30,103 @@ class TransportOptions(TypedDict, total=False):
 
 
 def env_proxy_transport(
-    **options: Unpack[TransportOptions],
+    *, proxies: Mapping[str, str] | None = None, **options: Unpack[TransportOptions]
 ) -> httpx2.AsyncBaseTransport:
-    """A transport that sends each request through the proxy the environment sets."""
-    proxy_info = getproxies()
-    proxies = {
+    """A transport that sends each request through the proxy the environment
+    sets, or through ``proxies``, read the way ``getproxies`` reports them.
+    """
+    proxy_info = getproxies() if proxies is None else proxies
+    routes = {
         scheme: proxy_url
         for scheme in ("http", "https", "all")
         if (proxy_url := _normalize_proxy_url(proxy_info.get(scheme)))
     }
-    if not proxies:
+    if not routes:
         return httpx2.AsyncHTTPTransport(trust_env=False, **options)
     no_proxy = tuple(
         part.strip() for part in proxy_info.get("no", "").split(",") if part.strip()
     )
-    return _EnvProxyTransport(proxies, no_proxy, **options)
+    return _EnvProxyTransport(routes, no_proxy, **options)
+
+
+def proxy_settings(*, ttl_seconds: float | None = None) -> dict[str, str]:
+    """What ``getproxies`` reports, without its slow system lookup on every call.
+
+    The environment is read on every call, as it is cheap to read. Any proxy
+    variable set there, even ``NO_PROXY`` alone, replaces the system's settings,
+    as it does for ``getproxies``. Without one, ``getproxies`` asks the system
+    (on macOS, its network configuration), so that answer is reused for
+    ``ttl_seconds`` (defaults to ``_SYSTEM_PROXIES_TTL_S``).
+    """
+    if getproxies_environment():
+        return getproxies()
+    return _system_proxies.read(
+        ttl_seconds=_SYSTEM_PROXIES_TTL_S if ttl_seconds is None else ttl_seconds
+    )
+
+
+# Long enough that a VPN or proxy switch reaches model calls within a minute.
+_SYSTEM_PROXIES_TTL_S = 60.0
+
+
+class _SystemProxies:
+    # The wall clock, as the monotonic one stops while a Mac sleeps, and the
+    # network often changes across a sleep. A wall clock can step backwards:
+    # an answer from the future is read again rather than trusted.
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._fetched_at: float | None = None
+        self._proxies: dict[str, str] = {}
+
+    def read(self, *, ttl_seconds: float | None = None) -> dict[str, str]:
+        effective_ttl = _SYSTEM_PROXIES_TTL_S if ttl_seconds is None else ttl_seconds
+        now = self._clock()
+        with self._lock:
+            if (
+                self._fetched_at is not None
+                and 0 <= now - self._fetched_at < effective_ttl
+            ):
+                return self._proxies
+        proxies = getproxies()
+        with self._lock:
+            self._proxies = proxies
+            self._fetched_at = now
+        return proxies
+
+
+_system_proxies = _SystemProxies()
 
 
 @cache
-def keepalive_socket_options() -> tuple[SocketOption, ...]:
+def keepalive_socket_options(
+    *,
+    idle_seconds: int | None = None,
+    interval_seconds: int | None = None,
+    probes: int | None = None,
+) -> tuple[SocketOption, ...]:
     """TCP keepalive options that close a connection whose peer stopped answering.
 
     After a network change or a system sleep, a connection can stop receiving
     packets without a reset, and a read on it waits for its full timeout. With
-    these options the operating system probes the connection after 30 seconds
-    without traffic, and closes it after 3 probes 10 seconds apart that get no
-    answer. A peer that is alive answers the probes, however long its response
-    takes.
+    these options the operating system probes the connection after ``idle_seconds``
+    without traffic, and closes it after ``probes`` probes ``interval_seconds``
+    apart that get no answer. A peer that is alive answers the probes, however
+    long its response takes.
 
     Platforms name these options differently and can reject one of them. HTTPX2
     sets the options after it connects, and a rejected option fails the
     connection, so only the options that a new socket accepts are returned.
     """
+    idle = _KEEPALIVE_IDLE_S if idle_seconds is None else idle_seconds
+    interval = _KEEPALIVE_INTERVAL_S if interval_seconds is None else interval_seconds
+    count = _KEEPALIVE_PROBES if probes is None else probes
     candidates: list[SocketOption] = [(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
     for name, value in (
-        ("TCP_KEEPIDLE", _KEEPALIVE_IDLE_S),
-        ("TCP_KEEPALIVE", _KEEPALIVE_IDLE_S),
-        ("TCP_KEEPINTVL", _KEEPALIVE_INTERVAL_S),
-        ("TCP_KEEPCNT", _KEEPALIVE_PROBES),
+        ("TCP_KEEPIDLE", idle),
+        ("TCP_KEEPALIVE", idle),
+        ("TCP_KEEPINTVL", interval),
+        ("TCP_KEEPCNT", count),
     ):
         if (option := getattr(socket, name, None)) is not None:
             candidates.append((socket.IPPROTO_TCP, option, value))
@@ -211,4 +272,5 @@ __all__ = [
     "TransportOptions",
     "env_proxy_transport",
     "keepalive_socket_options",
+    "proxy_settings",
 ]

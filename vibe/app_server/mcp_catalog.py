@@ -50,6 +50,7 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.auth.mcp_oauth import MCPOAuthError
 from vibe.core.config import MCPHttp, MCPOAuth, MCPServer, MCPStdio, MCPStreamableHttp
+from vibe.core.config.layers.project import ProjectConfigLayer
 from vibe.core.config.mcp_servers import (
     MCP_DISABLED_MESSAGE,
     MCPServerAddError,
@@ -86,7 +87,7 @@ _ALIASES = {
 }
 
 # Not ``None``, which already means something here: that the caller has no
-# owner to name and wants the slot every sessionless one shares.
+# session owner to name and wants this service's per-channel sessionless slot.
 _OWNED_BY_ORCHESTRATOR = object()
 
 
@@ -107,6 +108,10 @@ class SessionMCPProjectionSink(Protocol):
     def update_mcp_projection(self, state: MCPState) -> None: ...
 
 
+class _SessionlessCatalogOwner:
+    pass
+
+
 class MCPCatalogService:
     """Own app configuration, OAuth coordination, and catalog-to-session calls."""
 
@@ -115,11 +120,30 @@ class MCPCatalogService:
         authentication: MCPAuthenticationService,
         *,
         sessionless_catalog_factory: SessionlessCatalogFactory | None = None,
+        principal_scope: Callable[[], str] | str = "",
     ) -> None:
         self._authentication = authentication
         self._sessionless_catalog_factory = sessionless_catalog_factory
+        self._principal_scope = principal_scope
+        self._sessionless_owner = _SessionlessCatalogOwner()
         self._auth_required_seen: set[tuple[str, str, str, str | None]] = set()
         self._convergence_errors: dict[tuple[str, str], str] = {}
+
+    def _catalog_owner(self, context: _CatalogContext) -> object:
+        return (
+            self._sessionless_owner
+            if context.catalog_owner is None
+            else context.catalog_owner
+        )
+
+    def _resolve_principal_scope(self, principal_scope: str | None = None) -> str:
+        if principal_scope is not None:
+            return principal_scope
+        return (
+            self._principal_scope()
+            if callable(self._principal_scope)
+            else self._principal_scope
+        )
 
     @staticmethod
     def handles(method: str) -> bool:
@@ -134,6 +158,7 @@ class MCPCatalogService:
         orchestrator: ConfigOrchestrator[VibeConfigSchema],
         *,
         owner: object | None = _OWNED_BY_ORCHESTRATOR,
+        principal_scope: str | None = None,
     ) -> ResolvedMCPCatalog:
         # The orchestrator stands for the session by default, which is what a
         # caller reading its own config wants. One whose orchestrator it does
@@ -141,7 +166,11 @@ class MCPCatalogService:
         # and names something it holds: the authentication service files the
         # binding under it weakly and would otherwise drop it mid-session.
         key = orchestrator if owner is _OWNED_BY_ORCHESTRATOR else owner
-        return await self._resolved(orchestrator, owner=key)
+        return await self._resolved(
+            orchestrator,
+            owner=key,
+            principal_scope=self._resolve_principal_scope(principal_scope),
+        )
 
     async def sessionless_orchestrator(self) -> ConfigOrchestrator[VibeConfigSchema]:
         if self._sessionless_catalog_factory is None:
@@ -384,16 +413,21 @@ class MCPCatalogService:
                 name=params.name, tool_name=None, reason="remove"
             )
         try:
+            scope = self._resolve_principal_scope()
+            owner = self._catalog_owner(context)
             if context.control is None:
                 await self._authentication.bind_catalog(
-                    context.orchestrator.config.mcp_servers, owner=context.catalog_owner
+                    context.orchestrator.config.mcp_servers,
+                    owner=owner,
+                    principal_scope=scope,
                 )
             result = await _remove_server_with_credentials(
                 self._authentication,
                 context.orchestrator,
                 configured=configured,
                 name=params.name,
-                owner=context.catalog_owner,
+                owner=owner,
+                principal_scope=scope,
             )
         except ConcurrencyConflictError as exc:
             await self._restore_after_restrictive_failure(
@@ -436,10 +470,13 @@ class MCPCatalogService:
         plugin_owned = context.plugin_entry(params.name) is not None
         # The catalog this session means by the name, handed to the service so
         # it does not decide ownership again over every session's bindings.
-        owner = context.plugin_mcp if plugin_owned else context.catalog_owner
+        owner = context.plugin_mcp if plugin_owned else self._catalog_owner(context)
+        scope = self._resolve_principal_scope()
         if not plugin_owned:
             await self._authentication.bind_catalog(
-                context.orchestrator.config.mcp_servers, owner=owner
+                context.orchestrator.config.mcp_servers,
+                owner=owner,
+                principal_scope=scope,
             )
 
         async def publish_url(url: str) -> None:
@@ -449,12 +486,14 @@ class MCPCatalogService:
 
         try:
             descriptor_revision = await self._authentication.login(
-                params.name, on_url=publish_url, owner=owner
+                params.name, on_url=publish_url, owner=owner, principal_scope=scope
             )
         except (MCPOAuthError, ValueError) as exc:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
         if plugin_owned:
-            return await self._plugin_authorization_changed(context, params.name)
+            return await self._plugin_authorization_changed(
+                context, params.name, descriptor_revision=descriptor_revision
+            )
         state = None
         if context.control is not None:
             try:
@@ -479,10 +518,13 @@ class MCPCatalogService:
         if not context.orchestrator.config.enable_mcp:
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, MCP_DISABLED_MESSAGE)
         plugin_owned = context.plugin_entry(params.name) is not None
-        owner = context.plugin_mcp if plugin_owned else context.catalog_owner
+        owner = context.plugin_mcp if plugin_owned else self._catalog_owner(context)
+        scope = self._resolve_principal_scope()
         if not plugin_owned:
             await self._authentication.bind_catalog(
-                context.orchestrator.config.mcp_servers, owner=owner
+                context.orchestrator.config.mcp_servers,
+                owner=owner,
+                principal_scope=scope,
             )
         original = (
             await self._resolved(context.orchestrator, owner=context.catalog_owner)
@@ -495,7 +537,7 @@ class MCPCatalogService:
             )
         try:
             descriptor_revision = await self._authentication.logout(
-                params.name, owner=owner
+                params.name, owner=owner, principal_scope=scope
             )
         except (MCPOAuthError, ValueError) as exc:
             await self._restore_after_restrictive_failure(
@@ -503,7 +545,9 @@ class MCPCatalogService:
             )
             raise RequestFailure(ProtocolErrorCode.INVALID_PARAMS, str(exc)) from exc
         if plugin_owned:
-            return await self._plugin_authorization_changed(context, params.name)
+            return await self._plugin_authorization_changed(
+                context, params.name, descriptor_revision=descriptor_revision
+            )
         state = None
         if context.control is not None:
             try:
@@ -522,7 +566,11 @@ class MCPCatalogService:
         return MCPCatalogMutationResponse(runtime=runtime), state is not None
 
     async def _plugin_authorization_changed(
-        self, context: _CatalogContext, name: str
+        self,
+        context: _CatalogContext,
+        name: str,
+        *,
+        descriptor_revision: str | None = None,
     ) -> tuple[MCPCatalogMutationResponse, bool]:
         # The plugin catalog is refreshed, then the harness is told to
         # re-resolve the authorization reference it holds for this server.
@@ -531,7 +579,10 @@ class MCPCatalogService:
         if context.plugin_mcp is None or context.control is None:
             return MCPCatalogMutationResponse(runtime=None), False
         await context.plugin_mcp.refresh(name)
-        descriptor_revision = self._authentication.descriptor_revision(name)
+        if descriptor_revision is None:
+            descriptor_revision = self._authentication.descriptor_revision(
+                name, principal_scope=self._resolve_principal_scope()
+            )
         state: SessionMCPState | None = None
         try:
             state = await context.control.authorization_changed(
@@ -651,10 +702,25 @@ class MCPCatalogService:
         orchestrator: ConfigOrchestrator[VibeConfigSchema],
         *,
         owner: object | None,
+        principal_scope: str | None = None,
     ) -> ResolvedMCPCatalog:
+        scope = self._resolve_principal_scope(principal_scope)
         servers = orchestrator.config.mcp_servers
-        await self._authentication.bind_catalog(servers, owner=owner)
-        resolved = tuple(self._resolve_server(server) for server in servers)
+        await self._authentication.bind_catalog(
+            servers,
+            owner=self._sessionless_owner if owner is None else owner,
+            principal_scope=scope,
+        )
+        project = _project_layer(orchestrator)
+        resolved = tuple(
+            replace(
+                self._resolve_server(server, principal_scope=scope),
+                project_root=project.project_root
+                if project is not None and project.declares_mcp_server(server.name)
+                else None,
+            )
+            for server in servers
+        )
         if not orchestrator.config.enable_mcp:
             resolved = tuple(replace(server, disabled=True) for server in resolved)
         payload = [
@@ -677,6 +743,9 @@ class MCPCatalogService:
                 "sampling_enabled": server.sampling_enabled,
                 "disabled": server.disabled,
                 "disabled_tools": sorted(server.disabled_tools),
+                "project_root": None
+                if server.project_root is None
+                else str(server.project_root),
             }
             for server in resolved
         ]
@@ -685,8 +754,12 @@ class MCPCatalogService:
         ).hexdigest()
         return ResolvedMCPCatalog(revision=revision, servers=resolved)
 
-    def _resolve_server(self, server: MCPServer) -> ResolvedMCPServerConfig:
-        reference = self._authentication.reference_for(server)
+    def _resolve_server(
+        self, server: MCPServer, *, principal_scope: str | None = None
+    ) -> ResolvedMCPServerConfig:
+        reference = self._authentication.reference_for(
+            server, principal_scope=self._resolve_principal_scope(principal_scope)
+        )
         if isinstance(server, MCPStdio):
             argv = server.argv()
             return ResolvedMCPServerConfig(
@@ -742,7 +815,9 @@ class MCPCatalogService:
                 "A sessionless MCP catalog mutation cannot target an active session implicitly",
             )
         orchestrator = await self.sessionless_orchestrator()
-        return _CatalogContext(orchestrator, None, None)
+        return _CatalogContext(
+            orchestrator, None, None, sessionless_owner=self._sessionless_owner
+        )
 
     def _project(self, context: _CatalogContext, state: SessionMCPState) -> MCPState:
         orchestrator = context.orchestrator
@@ -847,11 +922,14 @@ class _CatalogContext:
         control: SessionMCPControl | None,
         root: SessionBackend | None,
         plugin_mcp: PluginMCPCatalog | None = None,
+        *,
+        sessionless_owner: object | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.control = control
         self.root = root
         self.plugin_mcp = plugin_mcp
+        self.sessionless_owner = sessionless_owner
 
     @classmethod
     def for_session(cls, root: SessionBackend) -> _CatalogContext:
@@ -878,11 +956,9 @@ class _CatalogContext:
 
     @property
     def catalog_owner(self) -> object | None:
-        # What the authentication service files this session's configured
-        # servers under. None for a sessionless mutation: its orchestrator is
-        # built fresh per call, so keying on it would file the binding under
-        # something nothing holds, and it has no session to be confused with.
-        return self.orchestrator if self.root is not None else None
+        # Sessionless mutations build a fresh transient orchestrator per call, so
+        # they key on the channel's long-lived sessionless_owner instead.
+        return self.orchestrator if self.root is not None else self.sessionless_owner
 
     def plugin_entry(self, name: str) -> PluginMCPServerEntry | None:
         # A configured server owns the name outright, which is the answer
@@ -1050,13 +1126,27 @@ async def _remove_server_with_credentials(
     configured: MCPServer | None,
     name: str,
     owner: object | None,
+    principal_scope: str | None = None,
 ) -> RemovedMCPServerResult:
     if not orchestrator.config.enable_mcp:
         raise MCPServerRemoveError(MCP_DISABLED_MESSAGE)
     if not _is_oauth(configured):
         return await remove_mcp_server(orchestrator, name)
-    async with authentication.credential_removal(configured.name, owner=owner):
+    async with authentication.credential_removal(
+        configured.name, owner=owner, principal_scope=principal_scope
+    ):
         return await remove_mcp_server(orchestrator, name)
+
+
+def _project_layer(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> ProjectConfigLayer | None:
+    """The session's project config layer, which outranks the user's."""
+    try:
+        layer = orchestrator.get_layer(ProjectConfigLayer.NAME)
+    except KeyError:
+        return None
+    return layer if isinstance(layer, ProjectConfigLayer) else None
 
 
 __all__ = [

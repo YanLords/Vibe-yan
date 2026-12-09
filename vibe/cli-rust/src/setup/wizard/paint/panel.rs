@@ -18,6 +18,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::Frame;
 
 use super::browser_sign_in;
+use super::device_sign_in;
 pub(super) use super::hint_row::Hint;
 use super::input;
 use super::options;
@@ -67,13 +68,17 @@ pub(super) enum Row {
         step_idx: usize,
         state: BrowserSignInState,
     },
+    /// A boxed RFC 8628 user-code card, three rows tall.
+    DeviceCode(String),
+    /// The waiting, exchanging, success, or error status line for device flow.
+    DeviceStatus(BrowserSignInState),
     /// The wrapped sign-in-target warning, Enter highlighted wherever it
     /// lands.
     Warning(Vec<String>),
     /// The "copy this URL" help line under the step cards.
     UrlHelp,
-    /// The wrapped sign-in URL reveal lines, one row per line.
-    UrlLines(Vec<String>),
+    /// The wrapped sign-in URL reveal lines with soft-wrap fold gaps.
+    UrlLines(Vec<(String, Option<u16>)>),
     /// The bottom hint, wrapped to the panel width.
     Hint(Hint),
 }
@@ -99,7 +104,10 @@ impl Row {
             Row::Steps { step_idx, state } => {
                 sign_in::steps_height(state, *step_idx, width, u16::MAX)
             }
-            Row::Warning(lines) | Row::UrlLines(lines) => lines.len() as u16,
+            Row::DeviceCode(_) => 3,
+            Row::DeviceStatus(state) => device_sign_in::status_height(state, width),
+            Row::Warning(lines) => lines.len() as u16,
+            Row::UrlLines(lines) => lines.len() as u16,
         }
     }
 }
@@ -143,7 +151,10 @@ pub(super) fn render(
         let last_card = body.iter().rposition(|row| {
             matches!(
                 row,
-                Row::InputCard { .. } | Row::OptionCards { .. } | Row::Steps { .. }
+                Row::InputCard { .. }
+                    | Row::OptionCards { .. }
+                    | Row::Steps { .. }
+                    | Row::DeviceCode(_)
             )
         });
         chrome
@@ -228,9 +239,11 @@ pub(super) fn render(
         let left = body_bottom.saturating_sub(row_y);
         let height = match row {
             Row::Steps { step_idx, state } => sign_in::steps_height(state, *step_idx, width, left),
-            Row::Feedback(_) | Row::Text(_) | Row::Warning(_) | Row::UrlLines(_) => {
-                row.height(width).min(left)
-            }
+            Row::Feedback(_)
+            | Row::Text(_)
+            | Row::Warning(_)
+            | Row::UrlLines(_)
+            | Row::DeviceStatus(_) => row.height(width).min(left),
             _ => row.height(width),
         };
         // Stop drawing once the content reaches the bottom of the
@@ -262,34 +275,44 @@ pub(super) fn render(
                 input::draw_input_card(f, rect, input, *focused, card_title, placeholder, *secure);
             }
             Row::Feedback(validation) => {
-                input::draw_validation_feedback(f, rect, validation);
+                input::draw_validation_feedback(app, f, rect, validation);
             }
             Row::Text(text) => {
-                for (offset, line) in crate::utils::text::wrap_hard(text, width as usize)
+                app.view.bottom_app_selection_folds.x = x;
+                for (offset, (line, gap)) in crate::selection::fold::wrap_hard(text, width as usize)
                     .iter()
                     .take(height as usize)
                     .enumerate()
                 {
-                    f.buffer_mut()
-                        .set_string(x, row_y + offset as u16, line, theme::muted_style());
+                    let y = row_y + offset as u16;
+                    if let Some(fold) = crate::selection::Fold::hung(*gap, 0) {
+                        app.view.bottom_app_selection_folds.rows.push((y, fold));
+                    }
+                    f.buffer_mut().set_string(x, y, line, theme::muted_style());
                 }
             }
-            Row::Link(url) => draw_link(app, f, x, row_y, width, url),
+            Row::Link(url) => draw_link(app, f, x, row_y, url),
             Row::OptionCards { selected, opts } => {
-                options::draw_option_cards(f, rect, panel_x, *selected, opts);
+                options::draw_option_cards(app, f, rect, panel_x, *selected, opts);
             }
             Row::Steps { step_idx, state } => {
                 let budget = body_bottom.saturating_sub(rect.y);
-                browser_sign_in::draw_step_cards(f, rect, panel_x, *step_idx, budget, state);
+                browser_sign_in::draw_step_cards(app, f, rect, panel_x, *step_idx, budget, state);
             }
+            Row::DeviceCode(code) => device_sign_in::draw_code(f, rect, code),
+            Row::DeviceStatus(state) => device_sign_in::draw_status(f, rect, state),
             Row::Warning(lines) => {
                 options::draw_warning(f, x, row_y, &lines[..height as usize]);
             }
             Row::UrlHelp => browser_sign_in::draw_url_help(f, x, row_y),
             Row::UrlLines(lines) => {
-                for (offset, line) in lines.iter().take(height as usize).enumerate() {
-                    f.buffer_mut()
-                        .set_string(x, row_y + offset as u16, line, theme::muted_style());
+                app.view.bottom_app_selection_folds.x = x;
+                for (offset, (line, gap)) in lines.iter().take(height as usize).enumerate() {
+                    let y = row_y + offset as u16;
+                    if let Some(fold) = crate::selection::Fold::hung(*gap, 0) {
+                        app.view.bottom_app_selection_folds.rows.push((y, fold));
+                    }
+                    f.buffer_mut().set_string(x, y, line, theme::muted_style());
                 }
             }
             Row::Hint(hint) => hint.draw(f, rect),
@@ -315,21 +338,22 @@ fn pinned_hint<'a>(rows: &'a [&'a Row], index: usize) -> Option<&'a Hint> {
 /// One external link line, like the transcript's markdown links: the shared
 /// link style and hover paint, and the shared hitmap the mouse layer opens
 /// on a plain click.
-fn draw_link(app: &mut App, f: &mut Frame, x: u16, y: u16, width: u16, url: &str) {
+fn draw_link(app: &mut App, f: &mut Frame, x: u16, y: u16, url: &str) {
     let style = Style::default()
         .fg(theme::md_link())
         .add_modifier(Modifier::UNDERLINED);
     f.buffer_mut().set_string(x, y, url, style);
+    let link_width = (url.chars().count() as u16).min(f.area().right().saturating_sub(x));
     crate::mouse::register_region(
         app,
-        Rect::new(x, y, url.len() as u16, 1),
+        Rect::new(x, y, link_width, 1),
         crate::mouse::MouseTarget::OnboardingLinks,
     );
     let mut linked = crate::ui::markdown::LinkedLines::default();
     let link = linked.link(url.to_string(), crate::ui::markdown::LinkKind::External);
     let row: Vec<crate::ui::markdown::Sc> = url.chars().map(|c| (c, style, Some(link))).collect();
     linked.push_row(Vec::new(), &row);
-    let links = crate::ui::markdown::screen_links(&linked, true, Rect::new(x, y, width, 1), 0);
+    let links = crate::ui::markdown::screen_links(&linked, true, Rect::new(x, y, link_width, 1), 0);
     if let Some(position) = app.view.mouse_position {
         for link in &links {
             if link.contains(position) {

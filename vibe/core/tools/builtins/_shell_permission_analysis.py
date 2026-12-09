@@ -9,7 +9,7 @@ from tree_sitter import Node
 
 from vibe.core.tools.arity import known_session_pattern_arity
 from vibe.core.tools.builtins._shell_command_policy import has_option_guardrails
-from vibe.core.utils.bash_parser import bash_parser, walk
+from vibe.core.utils.bash_parser import parse_bash, walk
 
 _SUPPORTED_COMMAND_PARTS = {
     "command_name",
@@ -105,8 +105,8 @@ def _unquoted_word(node: Node, word: Node) -> bool:
 
 def shell_read_commands(command: str) -> list[str]:
     """Commands as written, including operands the approval analyzer omits."""
-    root = bash_parser().parse(command.encode("utf-8")).root_node
-    return [_text(node) for node in walk(root) if node.type == "command"]
+    root = parse_bash(command.encode("utf-8")).root_node
+    return [node_text(node) for node in walk(root) if node.type == "command"]
 
 
 def _glob_positions(node: Node) -> frozenset[int]:
@@ -114,10 +114,10 @@ def _glob_positions(node: Node) -> frozenset[int]:
     for word in walk(node):
         if not _unquoted_word(node, word):
             continue
-        for match in re.finditer(r"(?<!\\)(?:\\\\)*([?*\[])", _text(word)):
+        for match in re.finditer(r"(?<!\\)(?:\\\\)*([?*\[])", node_text(word)):
             prefix = (
-                _text(node).encode()[: word.start_byte - node.start_byte].decode()
-                + _text(word)[: match.start(1)]
+                node_text(node).encode()[: word.start_byte - node.start_byte].decode()
+                + node_text(word)[: match.start(1)]
             )
             try:
                 prefix_words = shlex.split(prefix + "x")
@@ -130,10 +130,18 @@ def _glob_positions(node: Node) -> frozenset[int]:
 
 def shell_arguments(command: str, tokens: list[str] | None = None) -> list[str]:
     """Annotate each decoded occurrence before authoritative path-role binding."""
-    root = bash_parser().parse(command.encode("utf-8")).root_node
+    root = parse_bash(command.encode("utf-8")).root_node
     arguments: list[str] = []
+    hung = {
+        word.id
+        for command in walk(root)
+        if command.type == "command"
+        for word in hung_operands(command)
+    }
     for node in walk(root):
-        if node.parent is None or node.parent.type != "command":
+        if node.parent is None or (
+            node.parent.type != "command" and node.id not in hung
+        ):
             continue
         ancestor = node.parent.parent
         while ancestor is not None and ancestor.type != "command":
@@ -150,7 +158,7 @@ def shell_arguments(command: str, tokens: list[str] | None = None) -> list[str]:
         if node.type not in _SUPPORTED_COMMAND_PARTS and not dynamic:
             continue
         try:
-            decoded = shlex.split(_text(node))
+            decoded = shlex.split(node_text(node))
         except ValueError:
             decoded = []
         if len(decoded) != 1:
@@ -158,7 +166,7 @@ def shell_arguments(command: str, tokens: list[str] | None = None) -> list[str]:
                 continue
             # The AST keeps a substitution containing spaces as one operand.
             # Its unresolved text is for role binding, never a file grant.
-            decoded = [_text(node)]
+            decoded = [node_text(node)]
             dynamic = True
         arguments.append(
             ShellArgument(
@@ -202,14 +210,7 @@ def _file_redirect_reason(node: Node) -> str | None:
     Each redirect is a separate node, so a command that mixes them still asks:
     ``cmd >out.txt 2>&1`` is approved on ``>out.txt``.
     """
-    target = next(
-        (
-            child
-            for child in reversed(node.children)
-            if child.type in _REDIRECT_VALUE_NODES
-        ),
-        None,
-    )
+    target = redirect_target(node)
     if target is None or target.text is None:
         return "redirection"
     operators = {
@@ -242,7 +243,7 @@ class RedirectWrite:
 
 # Operators that only open their target for reading. Every other one writes it:
 # ``<>`` reads and writes, and the grammar splits it into ``<`` and an error.
-_READ_OPERATORS = {"<", "<&"}
+READ_OPERATORS = {"<", "<&"}
 # Operators that close a descriptor and open nothing.
 _CLOSE_OPERATORS = {">&-", "<&-"}
 # Targets that are a stream, not a file the command leaves behind.
@@ -285,21 +286,21 @@ def redirect_writes(
     root; to any other POSIX shell those are relative paths.
     """
     source = command.encode("utf-8")
-    root = bash_parser().parse(source).root_node
-    faithful = not root.has_error and not _continues_code_line(source, root)
+    root = parse_bash(source).root_node
+    faithful = not root.has_error and not continues_code_line(source, root)
     writes: list[RedirectWrite] = []
     for node in walk(root):
         if node.type != "file_redirect":
             continue
-        target = _redirect_target(node)
+        target = redirect_target(node)
         if not _writes_a_file(node, target):
             continue
         if not faithful or target is None:
-            spelling = _text(target if target is not None else node)
+            spelling = node_text(target if target is not None else node)
             writes.append(RedirectWrite(spelling, None))
             continue
-        spelling = _text(target)
-        path = _plain_text(target)
+        spelling = node_text(target)
+        path = plain_text(target)
         if path is not None and _rooted(path, drive_paths=drive_paths):
             writes.append(RedirectWrite(spelling, path))
         elif not _moves_with_the_command(
@@ -309,11 +310,161 @@ def redirect_writes(
     return tuple(dict.fromkeys(writes))
 
 
-def _text(node: Node) -> str:
+def node_text(node: Node) -> str:
     return node.text.decode("utf-8") if node.text is not None else ""
 
 
-def _continues_code_line(source: bytes, root: Node) -> bool:
+# Shell facts the write and secret-print readers share.
+SHELLS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# Characters with which a literal word may glob into other words.
+GLOB = frozenset("*?[")
+HOME_EXPANSION = re.compile(r"\$HOME\b|\$\{HOME\}")
+MOVES = frozenset({"cd", "pushd", "popd"})
+
+
+def statement_redirects(command: Node) -> list[Node]:
+    """The redirects of the statements around ``command`` that act on it.
+
+    After ``&&``, ``;`` or ``|`` the grammar hangs a redirect on the whole list
+    or pipeline (``ls && cat 2>/dev/null x``), but the shell applies it to the
+    last command before it, so that command owns it.
+    """
+    owned: list[Node] = []
+    node = command
+    # Only these sit between a command and the statement that redirects it; a
+    # compound statement's redirect acts on the whole compound.
+    while (parent := node.parent) is not None and parent.type in {
+        "redirected_statement",
+        "list",
+        "pipeline",
+        "negated_command",
+    }:
+        body = parent.child_by_field_name("body")
+        if parent.type == "redirected_statement" and body is not None:
+            if body.id != node.id:
+                break
+            owned.extend(
+                redirect
+                for redirect in parent.children_by_field_name("redirect")
+                if _last_command_id_before(body, redirect.start_byte) == command.id
+            )
+        node = parent
+    return owned
+
+
+def _last_command_id_before(body: Node, end: int) -> int | None:
+    commands = [
+        node for node in walk(body) if node.type == "command" and node.end_byte <= end
+    ]
+    return max(commands, key=lambda node: node.end_byte).id if commands else None
+
+
+def opens_for_reading(redirect: Node) -> bool:
+    operators = {child.type for child in redirect.children if not child.is_named}
+    return operators <= READ_OPERATORS
+
+
+def stdin_heredocs(command: Node) -> list[Node]:
+    return [
+        redirect
+        for redirect in statement_redirects(command)
+        if redirect.type == "heredoc_redirect"
+    ]
+
+
+def literal_heredoc(redirect: Node) -> bool:
+    """Whether the heredoc's delimiter is quoted, so its body is not expanded."""
+    start = next(
+        (child for child in redirect.children if child.type == "heredoc_start"), None
+    )
+    return start is not None and node_text(start)[:1] in {"'", '"', "\\"}
+
+
+def heredoc_body(redirect: Node) -> Node | None:
+    return next(
+        (child for child in redirect.children if child.type == "heredoc_body"), None
+    )
+
+
+def redirect_operands(redirect: Node) -> list[Node]:
+    """The words the grammar hangs on a redirect that are operands of the
+    command it acts on: after a file redirect's target (``cmd 2>/dev/null a b``
+    opens only ``/dev/null``), or after a heredoc's start, with those of a file
+    redirect nested in the heredoc.
+    """
+    if redirect.type == "heredoc_redirect":
+        return [
+            *redirect.children_by_field_name("argument"),
+            *(
+                word
+                for child in redirect.children
+                if child.type == "file_redirect"
+                for word in redirect_operands(child)
+            ),
+        ]
+    target = redirect_target(redirect) if redirect.type == "file_redirect" else None
+    if target is None:
+        return []
+    return [
+        child
+        for child in redirect.children
+        if child.is_named
+        and child.type not in {"file_descriptor", "ERROR"}
+        and child.start_byte > target.start_byte
+    ]
+
+
+def hung_operands(command: Node) -> list[Node]:
+    """The operands of ``command`` the grammar hangs on its redirects."""
+    redirects = [
+        *(child for child in command.children if child.type == "file_redirect"),
+        *statement_redirects(command),
+    ]
+    return [word for redirect in redirects for word in redirect_operands(redirect)]
+
+
+def command_arguments(command: Node) -> list[Node]:
+    """A command's arguments in source order, with the operands the grammar
+    hangs on its redirects.
+    """
+    return sorted(
+        [*command.children_by_field_name("argument"), *hung_operands(command)],
+        key=lambda node: node.start_byte,
+    )
+
+
+def shell_move(command: Node) -> tuple[str, list[Node]] | None:
+    """The directory change a command makes and its arguments: ``cd``,
+    ``pushd`` or ``popd``, also escaped, quoted, or run through ``builtin`` or
+    ``command``.
+    """
+    name_node = command.child_by_field_name("name")
+    arguments = command_arguments(command)
+    if name_node is None:
+        return None
+    name = _unquoted(node_text(name_node))
+    while name in {"builtin", "command"} and arguments:
+        allowed_flags = {"-p"} if name == "command" else set()
+        while arguments:
+            arg = _unquoted(node_text(arguments[0]))
+            if arg == "--":
+                arguments = arguments[1:]
+                break
+            if arg in allowed_flags:
+                arguments = arguments[1:]
+                continue
+            break
+        if not arguments:
+            return None
+        name, arguments = _unquoted(node_text(arguments[0])), arguments[1:]
+    return (name, arguments) if name in MOVES else None
+
+
+def _unquoted(word: str) -> str:
+    return word.replace("\\", "").replace("'", "").replace('"', "")
+
+
+def continues_code_line(source: bytes, root: Node) -> bool:
     data = [
         (node.start_byte, node.end_byte)
         for node in walk(root)
@@ -325,7 +476,7 @@ def _continues_code_line(source: bytes, root: Node) -> bool:
     )
 
 
-def _redirect_target(node: Node) -> Node | None:
+def redirect_target(node: Node) -> Node | None:
     """The word after the operator. The grammar hangs any later words of the
     command on the redirect too (``> out a b``), but only the first is opened.
     """
@@ -342,23 +493,21 @@ def _redirect_target(node: Node) -> Node | None:
 def _writes_a_file(node: Node, target: Node | None) -> bool:
     operators = {child.type for child in node.children if not child.is_named}
     has_error = any(child.type == "ERROR" for child in node.children)
-    if (
-        operators <= _READ_OPERATORS or operators <= _CLOSE_OPERATORS
-    ) and not has_error:
+    if (operators <= READ_OPERATORS or operators <= _CLOSE_OPERATORS) and not has_error:
         return False
     if target is None:
         return True
     # ``>&2`` renumbers a descriptor and ``>&-`` closes one; ``>&file`` writes.
     if operators <= _DUPLICATION_OPERATORS and (
-        target.type == "number" or _text(target) == "-"
+        target.type == "number" or node_text(target) == "-"
     ):
         return False
-    return _plain_text(target) not in _STREAM_TARGETS
+    return plain_text(target) not in _STREAM_TARGETS
 
 
-def _plain_text(node: Node) -> str | None:
+def plain_text(node: Node) -> str | None:
     """``node`` as the shell opens it, or ``None`` unless it is spelled plainly."""
-    text = _text(node)
+    text = node_text(node)
     match node.type:
         case "word" | "number":
             return text if _PLAIN_WORD.fullmatch(text) else None
@@ -561,7 +710,8 @@ def _read_command(node: Node) -> _CommandRead:
     invalidates_scope = False
     first_unreadable: int | None = None
 
-    for child in node.children:
+    hung = hung_operands(node)
+    for child in sorted([*node.children, *hung], key=lambda child: child.start_byte):
         # A prefix assignment takes no argument position, so it shifts no index.
         # The enclosing walk judges that it is also unpatternable.
         if child.type == "variable_assignment":
@@ -597,9 +747,10 @@ def _read_command(node: Node) -> _CommandRead:
     if first_unreadable is not None and not _identity_survives(parts, first_unreadable):
         invalidates_scope = True
 
-    # A redirect is a sibling of the command under redirected_statement. Keep the
-    # marker so standalone-command denylist behavior stays intact.
-    if parts and node.parent and node.parent.type == "redirected_statement":
+    # A redirect is a sibling of the command under redirected_statement, or of
+    # the list it ends. Keep the marker so standalone-command denylist behavior
+    # stays intact.
+    if parts and statement_redirects(node):
         parts.append("<redirect>")
     return _CommandRead(
         text=" ".join(parts),
@@ -610,7 +761,7 @@ def _read_command(node: Node) -> _CommandRead:
 
 def analyze_shell_command(command: str) -> ShellPermissionAnalysis:
     """Extract commands and fail closed on syntax the policy cannot model."""
-    tree = bash_parser().parse(command.encode("utf-8"))
+    tree = parse_bash(command.encode("utf-8"))
     commands: list[str] = []
     approval_reasons: set[str] = set()
     invalidates_scope = False

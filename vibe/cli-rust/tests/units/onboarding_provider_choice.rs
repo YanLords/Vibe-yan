@@ -1,6 +1,7 @@
 //! `--setup` with a non-Mistral active provider offers both its API key and the Mistral setup.
 
 use vibe_rs::setup::auth::rpc::{ProviderView, SetupStatus};
+use vibe_rs::setup::wizard::context::matches_launch_snapshot;
 use vibe_rs::setup::wizard::{self, screens, Action, OnboardingState, Screen};
 
 use super::onboarding_screens::keys::{down, enter, esc, type_into};
@@ -110,6 +111,29 @@ fn a_key_typed_for_mistral_is_not_submitted_for_the_other_provider() {
     assert!(screens::handle_key(&mut state, enter()).is_none());
 }
 
+#[test]
+fn choosing_mistral_on_a_configured_console_still_resolves_the_tenant() {
+    let mut state = OnboardingState {
+        offers_provider_choice: true,
+        ..OnboardingState::default()
+    };
+    let status = SetupStatus {
+        mistral_sign_in_urls_derived: true,
+        ..litellm_status()
+    };
+    wizard::seed(&mut state, &status);
+    state.screen = Screen::ProviderChoice;
+    screens::handle_key(&mut state, enter());
+    assert_eq!(state.context.provider.name, "mistral");
+    assert!(!matches_launch_snapshot(&state.context, &state.config));
+
+    screens::handle_key(&mut state, esc());
+    screens::handle_key(&mut state, down());
+    screens::handle_key(&mut state, enter());
+    assert_eq!(state.context.provider.name, "litellm");
+    assert!(matches_launch_snapshot(&state.context, &state.config));
+}
+
 fn shell_key_status(active: Option<&str>, mistral: Option<&str>) -> SetupStatus {
     SetupStatus {
         active_credential_source: active.map(str::to_owned),
@@ -153,31 +177,41 @@ fn choosing_the_active_provider_warns_for_its_own_shell_key() {
 
 #[test]
 fn backing_out_of_mistral_restores_the_active_providers_warning() {
-    let mut state = shell_key_seeded(Some("process_env"), Some("process_env"));
-    screens::handle_key(&mut state, enter());
-    assert_eq!(
-        state.context.shell_key_override.as_deref(),
-        Some("MISTRAL_API_KEY")
-    );
-    screens::handle_key(&mut state, esc());
-    screens::handle_key(&mut state, down());
-    screens::handle_key(&mut state, enter());
-    assert_eq!(
-        state.context.shell_key_override.as_deref(),
-        Some("LITELLM_API_KEY")
-    );
+    for (case, mistral, mistral_warning) in [
+        (
+            "mistral shell key",
+            Some("process_env"),
+            Some("MISTRAL_API_KEY"),
+        ),
+        ("no mistral shell key", None, None),
+    ] {
+        let mut state = shell_key_seeded(Some("process_env"), mistral);
+        screens::handle_key(&mut state, enter());
+        let warning = state.context.shell_key_override.as_deref();
+        assert_eq!(warning, mistral_warning, "{case}");
+        screens::handle_key(&mut state, esc());
+        screens::handle_key(&mut state, down());
+        screens::handle_key(&mut state, enter());
+        let warning = state.context.shell_key_override.as_deref();
+        assert_eq!(warning, Some("LITELLM_API_KEY"), "{case}");
+    }
 }
 
 #[test]
-fn a_choice_without_any_shell_key_warns_on_neither_provider() {
-    let mut state = shell_key_seeded(Some("process_env"), None);
+fn choosing_mistral_on_a_configured_console_preselects_other() {
+    let mut status = litellm_status();
+    if let Some(mistral) = status.mistral_provider.as_mut() {
+        mistral.browser_auth_base_url = Some("https://console.acme.internal".into());
+        mistral.browser_auth_api_base_url = Some("https://console.acme.internal/api".into());
+    }
+    let mut state = OnboardingState {
+        offers_provider_choice: true,
+        ..OnboardingState::default()
+    };
+    wizard::seed(&mut state, &status);
+    state.screen = Screen::ProviderChoice;
     screens::handle_key(&mut state, enter());
-    assert_eq!(state.context.shell_key_override, None);
-    screens::handle_key(&mut state, esc());
-    screens::handle_key(&mut state, down());
     screens::handle_key(&mut state, enter());
-    assert_eq!(
-        state.context.shell_key_override.as_deref(),
-        Some("LITELLM_API_KEY")
-    );
+    assert_eq!(state.screen, Screen::SignInTarget);
+    assert_eq!(state.sign_in_target_selected, 1);
 }

@@ -26,6 +26,7 @@ from vibe.app_server._model import ProtocolModel
 from vibe.app_server._storage_usage import cleanup, deletion, files, live
 from vibe.app_server._storage_usage.compat import parse_snapshot
 from vibe.app_server._storage_usage.removal import finished_worktrees, wait_until_gone
+from vibe.app_server._storage_usage.rules import persisted_trust
 from vibe.app_server._storage_usage.scan import (
     CACHE_VERSION,
     SCAN_JOB,
@@ -39,6 +40,7 @@ from vibe.app_server._storage_usage.telemetry import (
     TelemetryFactory,
 )
 from vibe.app_server._time import now_ms
+from vibe.app_server._worktree_deletion import DeletedSessionsWorktrees
 from vibe.app_server.protocol import (
     STORAGE_USAGE_UPDATED,
     StorageLeftoverCleanup,
@@ -52,6 +54,7 @@ from vibe.app_server.protocol import (
     StorageUsageSnapshot,
     StorageUsageStatus,
     StorageUsageUpdatedParams,
+    StorageWorktreeUsage,
 )
 from vibe.core.paths import SESSION_LOG_DIR, VIBE_HOME, WORKTREES_DIR
 from vibe.core.trusted_folders import TrustedFoldersManager
@@ -98,7 +101,9 @@ class _Finished:
 @dataclass(slots=True)
 class _Cached:
     document: dict[str, Any]
-    mtime_ns: int | None
+    # None: adopted without knowing which write it was, so the next read
+    # loads the file.
+    version: files.CacheVersion | None
     snapshot: StorageUsageSnapshot
     never_suggested: set[str] = field(default_factory=set)
 
@@ -111,6 +116,7 @@ class StorageUsageService:
         home: Callable[[], Path] = lambda: VIBE_HOME.path,
         worktrees_root: Callable[[], Path] = lambda: WORKTREES_DIR.path,
         default_session_root: Callable[[], Path] = lambda: SESSION_LOG_DIR.path,
+        trust_store: Callable[[], TrustedFoldersManager] = persisted_trust,
         clock_ms: Callable[[], int] = now_ms,
         time_limit_s: float = TIME_LIMIT_S,
         scan_margin_s: float = SCAN_MARGIN_S,
@@ -121,6 +127,7 @@ class StorageUsageService:
         self._home = home
         self._worktrees_root = worktrees_root
         self._default_session_root = default_session_root
+        self._trust_store = trust_store
         self._clock_ms = clock_ms
         self._time_limit_s = time_limit_s
         self._scan_margin_s = scan_margin_s
@@ -130,7 +137,8 @@ class StorageUsageService:
         self._extra_roots: frozenset[Path] = frozenset()
         self._cached: _Cached | None = None
         # Unknown folders a cleanup could not verify, with their top folder's
-        # mtime then: not offered again until it changes or this process ends.
+        # mtime then: listed as unverified, out of the reclaimable total,
+        # until it changes or this process ends.
         # Replaced whole, never mutated: reads use it from worker threads.
         self._unverified: dict[str, int] = {}
         # Written from the event loop and from read threads.
@@ -228,7 +236,9 @@ class StorageUsageService:
         snapshot = cached.snapshot.model_copy(
             update={
                 "sessions": sessions,
-                "leftover_cleanup": self._offer(cached.snapshot.leftover_cleanup),
+                "leftover_cleanup": self._offer(
+                    cached.snapshot.leftover_cleanup, cached.snapshot.worktrees
+                ),
                 "archive_suggestion": live.archive_suggestion(
                     cached.snapshot, open_ids, cached.never_suggested, now
                 ),
@@ -244,25 +254,40 @@ class StorageUsageService:
             stale=files.stale_marker_ms(home) > snapshot.scan_started_at,
         )
 
-    def _offer(self, offer: StorageLeftoverCleanup) -> StorageLeftoverCleanup:
-        """``offer`` without the folders a cleanup could not verify, while
-        their top folder's mtime is unchanged; a changed one is forgotten.
+    def _offer(
+        self, offer: StorageLeftoverCleanup, worktrees: list[StorageWorktreeUsage]
+    ) -> StorageLeftoverCleanup:
+        """``offer`` with each folder or unmanaged worktree a cleanup could not
+        verify marked unverified and left out of ``reclaimable_bytes``, while
+        its top folder's mtime is unchanged; a changed one is forgotten.
         """
         unverified = self._unverified
         if not unverified:
             return offer
         folders: list[StorageLeftoverFolder] = []
-        withheld: list[StorageLeftoverFolder] = []
+        unverified_worktrees: list[str] = []
+        marked = 0
         changed: set[str] = set()
         for folder in offer.unknown_folders:
             mtime = unverified.get(folder.id)
-            if mtime is None:
-                folders.append(folder)
-            elif _mtime_ns(Path(folder.path)) == mtime:
-                withheld.append(folder)
-            else:
+            if mtime is not None and _mtime_ns(Path(folder.path)) == mtime:
+                folders.append(folder.model_copy(update={"unverified": True}))
+                marked += folder.bytes
+                continue
+            if mtime is not None:
                 changed.add(folder.id)
-                folders.append(folder)
+            folders.append(folder)
+        worktrees_by_id = {row.id: row for row in worktrees}
+        for worktree_id in offer.worktree_ids:
+            mtime = unverified.get(worktree_id)
+            if mtime is None:
+                continue
+            row = worktrees_by_id.get(worktree_id)
+            if row is not None and _mtime_ns(Path(row.path)) == mtime:
+                unverified_worktrees.append(worktree_id)
+                marked += row.bytes or 0
+            else:
+                changed.add(worktree_id)
         if changed:
             with self._unverified_lock:
                 self._unverified = {
@@ -270,13 +295,17 @@ class StorageUsageService:
                     for key, value in self._unverified.items()
                     if key not in changed
                 }
-        if not withheld:
+        if (
+            not marked
+            and folders == offer.unknown_folders
+            and unverified_worktrees == offer.unverified_worktree_ids
+        ):
             return offer
         return offer.model_copy(
             update={
+                "unverified_worktree_ids": unverified_worktrees,
                 "unknown_folders": folders,
-                "reclaimable_bytes": offer.reclaimable_bytes
-                - sum(folder.bytes for folder in withheld),
+                "reclaimable_bytes": max(offer.reclaimable_bytes - marked, 0),
             }
         )
 
@@ -297,25 +326,48 @@ class StorageUsageService:
         return "partial" if status == "partial" else "up_to_date"
 
     def _reload_if_newer(self, home: Path) -> None:
+        """Reload the cache when another write replaced the one held: a
+        different stat, or the same stat but different content while that
+        stat is too recent to tell writes apart. A cache proven unchanged by
+        its stat alone is not read.
+        """
         with self._cache_lock:
-            mtime = files.cache_mtime_ns(home)
+            seen_at = time.time_ns()
+            fingerprint = files.cache_fingerprint(home)
+            if fingerprint is None:
+                return
             cached = self._cached
-            if mtime is None or (
-                cached is not None
-                and cached.mtime_ns is not None
-                and mtime <= cached.mtime_ns
+            held = None if cached is None else cached.version
+            if (
+                held is not None
+                and held.fingerprint == fingerprint
+                and not held.ambiguous()
             ):
                 return
-            document = files.read_cache(home, CACHE_VERSION)
-            if document is not None and self._adopt_locked(document, mtime):
+            data = files.read_cache_bytes(home)
+            if data is None:
+                return
+            version = files.CacheVersion(fingerprint, files.cache_digest(data), seen_at)
+            if held is not None and held.digest == version.digest:
+                if cached is not None:
+                    # Same write: remember when it was seen, which ends the
+                    # ambiguity once far enough from its modification time.
+                    cached.version = version
+                return
+            document = files.parse_cache(data, CACHE_VERSION)
+            if document is not None and self._adopt_locked(document, version):
                 # A scan finished after the one that failed here.
                 self._failed = False
 
-    def _adopt(self, document: dict[str, Any], mtime_ns: int | None) -> None:
+    def _adopt(
+        self, document: dict[str, Any], version: files.CacheVersion | None
+    ) -> None:
         with self._cache_lock:
-            self._adopt_locked(document, mtime_ns)
+            self._adopt_locked(document, version)
 
-    def _adopt_locked(self, document: dict[str, Any], mtime_ns: int | None) -> bool:
+    def _adopt_locked(
+        self, document: dict[str, Any], version: files.CacheVersion | None
+    ) -> bool:
         try:
             snapshot = parse_snapshot(document.get("snapshot"))
         except ValueError:
@@ -324,7 +376,7 @@ class StorageUsageService:
         never = document.get("neverSuggested")
         self._cached = _Cached(
             document,
-            mtime_ns,
+            version,
             snapshot,
             {item for item in never if isinstance(item, str)}
             if isinstance(never, list)
@@ -345,14 +397,20 @@ class StorageUsageService:
         paths = self._paths()
         progress = cleanup.CleanProgress()
         try:
+            effective_trust = (
+                trust_store
+                if trust_store is not None
+                else await asyncio.to_thread(self._trust_store)
+            )
             response = await asyncio.to_thread(
                 cleanup.clean,
                 cleanup.CleanRequest(
                     worktrees_root=paths.worktrees_root,
                     session_roots=paths.session_roots,
                     worktree_ids=tuple(params.worktree_ids),
+                    broken_worktree_ids=tuple(params.broken_worktree_ids),
                     folder_ids=tuple(params.folder_ids),
-                    trust_store=trust_store,
+                    trust_store=effective_trust,
                 ),
                 progress,
             )
@@ -395,32 +453,16 @@ class StorageUsageService:
         """Sessions a live process holds, by their lease, read now; with
         ``only``, just those of them.
         """
-        held = live.open_sessions(self._paths().session_roots)
-        return held if only is None else held & only
+        return live.open_sessions(self._paths().session_roots, only=only)
 
     async def finish_deletes(
-        self, deleted: list[str], trust_store: TrustedFoldersManager | None = None
+        self, deleted: list[str], worktrees: DeletedSessionsWorktrees
     ) -> deletion.Freed:
-        """Removes the worktrees the deleted sessions left with no session,
-        through the plain worktree release, then refreshes, even when the
-        removal failed. What it freed is sized from the last measurement.
+        """Sizes the worktrees the deletes removed from the last measurement,
+        then refreshes.
         """
-        paths = self._paths()
         snapshot = None if self._cached is None else self._cached.snapshot
-        try:
-            freed = await asyncio.to_thread(
-                deletion.remove_orphaned_worktrees,
-                deleted,
-                paths.worktrees_root,
-                snapshot,
-                trust_store,
-            )
-        # Broad: the sessions are already deleted; the answer must still come.
-        except Exception:
-            logger.warning(
-                "Failed to remove the deleted sessions' worktrees", exc_info=True
-            )
-            freed = deletion.Freed()
+        freed = deletion.size_freed(worktrees, snapshot)
         if deleted:
             await self._refresh_after_change()
         return freed
@@ -455,7 +497,7 @@ class StorageUsageService:
             return StorageUsageRefreshResponse(started=False, reason="fresh")
         if not ask.waits:
             # Read before the marker: a result landing after it is the other scan's.
-            cache_before = await asyncio.to_thread(_cache_version, home)
+            cache_before = await asyncio.to_thread(files.cache_fingerprint, home)
             if await asyncio.to_thread(self._scan_runs_elsewhere, home):
                 return StorageUsageRefreshResponse(
                     started=False,
@@ -561,7 +603,7 @@ class StorageUsageService:
     async def _run_scan(self, ask: _Ask, scan_id: int) -> None:
         home = self._paths().home
         await self._publish(await self.read(), scan_id=scan_id)
-        cache_before = await asyncio.to_thread(_cache_version, home)
+        cache_before = await asyncio.to_thread(files.cache_fingerprint, home)
         lock = files.ScanLock(home, self._owner)
         # A plain refresh still rides out a momentary holder (a refresh
         # checking a stale marker) before following a scan elsewhere.
@@ -605,6 +647,9 @@ class StorageUsageService:
             None if self._cached is None else self._cached.document
         )
         paths = self._paths()
+        trusted_folders = await asyncio.to_thread(
+            lambda: self._trust_store().persisted_decisions()
+        )
         request = ScanRequest(
             home=paths.home,
             worktrees_root=paths.worktrees_root,
@@ -615,6 +660,7 @@ class StorageUsageService:
             allow_daily_full=not ask.wait_for,
             previous=previous,
             submitted_at=time.time(),
+            trusted_folders=trusted_folders,
         )
         try:
             # Bounds the lock's hold: the budget starts when the worker picks
@@ -630,13 +676,13 @@ class StorageUsageService:
             await self._fail("error", scan_id)
             return None
         try:
-            await asyncio.to_thread(files.write_cache, home, document)
+            written = await asyncio.to_thread(files.write_cache, home, document)
         except OSError as exc:
             logger.warning("Storage usage scan failed", exc_info=exc)
             await self._fail("error", scan_id)
             return None
         self._failed = False
-        self._adopt(document, await asyncio.to_thread(files.cache_mtime_ns, home))
+        self._adopt(document, written)
         response = await self.read()
         if response.status == "refreshing":
             response = response.model_copy(update={"status": document["status"]})
@@ -660,7 +706,7 @@ class StorageUsageService:
         self._telemetry.scan_failed(response)
 
     def _follow_elsewhere(
-        self, cache_before: _CacheVersion | None, scan_id: int | None = None
+        self, cache_before: files.CacheFingerprint | None, scan_id: int | None = None
     ) -> int:
         """Forward the other process's result once its lock is released; the
         id that result carries. One follower at a time: a caller arriving
@@ -762,30 +808,20 @@ def _partial_clean(
     removed = list(dict.fromkeys(progress.removed))
     kept = list(progress.kept)
     decided = set(removed) | {item.id for item in kept}
-    for item in dict.fromkeys([*params.worktree_ids, *params.folder_ids]):
+    for item in dict.fromkeys([
+        *params.worktree_ids,
+        *params.broken_worktree_ids,
+        *params.folder_ids,
+    ]):
         if item not in decided:
             kept.append(StorageLeftoverKept(id=item, reason="error"))
     return StorageLeftoversCleanResponse(removed=removed, kept=kept)
 
 
-type _CacheVersion = tuple[int, int]
-
-
-def _cache_version(home: Path) -> _CacheVersion | None:
-    """The cache file's modification time and inode: a write replaces the
-    file, so the inode changes even within one tick of a coarse clock.
-    """
-    try:
-        stat = (home / files.CACHE_FILENAME).stat()
-    except OSError:
-        return None
-    return stat.st_mtime_ns, stat.st_ino
-
-
-def _cache_landed(home: Path, before: _CacheVersion | None) -> bool:
+def _cache_landed(home: Path, before: files.CacheFingerprint | None) -> bool:
     """Whether a cache other than ``before`` is there."""
-    version = _cache_version(home)
-    return version is not None and version != before
+    fingerprint = files.cache_fingerprint(home)
+    return fingerprint is not None and fingerprint != before
 
 
 @dataclass(frozen=True, slots=True)

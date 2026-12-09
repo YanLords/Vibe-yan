@@ -180,9 +180,6 @@ pub fn switching(app: &App) -> bool {
 /// not the active one; after a refused switch, the press cycles from the
 /// refused target so the cycle can pass it.
 pub fn cycle(app: &mut App, client: &Arc<Client>) {
-    if app.agents.installing {
-        return;
-    }
     let refused = app.agents.refused.take();
     let base = app
         .agents
@@ -193,6 +190,11 @@ pub fn cycle(app: &mut App, client: &Arc<Client>) {
     let Some(target) = next_policy(app, &base) else {
         return;
     };
+    request(app, client, target);
+}
+
+/// Paint `target` at once and ask the server to switch, coalescing with a switch in flight.
+pub(crate) fn request(app: &mut App, client: &Arc<Client>, target: String) {
     app.agents.desired = Some(target);
     app.agents.switching_indicator = false;
     // Before the session is ready there is nothing to switch yet: the label
@@ -265,6 +267,7 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: Event) {
     app.agents.switch_active = false;
     app.agents.spinner_at = None;
     app.agents.switching_indicator = false;
+    crate::mode_picker::switched(app, client, &event.target, event.runtime.is_ok());
     match &event.runtime {
         Ok(runtime) => {
             app.agents.refused = None;

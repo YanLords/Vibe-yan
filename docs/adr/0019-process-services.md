@@ -13,6 +13,19 @@ never in a module global and never on `HarnessProcess`.
 - The parameter is required: no class builds its own services as a fallback.
   A component takes the one service it uses, not the whole container
   (ADR 0018).
+- A pure function of its arguments, or of what is fixed for the process (the
+  OS version, the files shipped with Vibe, the roots resolved at start such as
+  the Vibe home), may be memoized in its module with a bounded `lru_cache`.
+  What a link points to below those roots can change while the process runs,
+  so it is resolved on each use.
+
+A read that must never be served old (the account, the caller's identity, the
+registry skills listing) is not a remote value: no copy on disk, no background
+refresh, and no backoff, since the next caller asks again after a failure. A
+service shares it through a `KeyedCache` (`vibe/core/utils/keyed_cache.py`):
+one fetch per key, kept a few seconds or, for the identity, as long as the
+credential revision it was read with, run in a context of its own, and each
+caller raises its own copy of a failure, as with a `RemoteCache`.
 
 A remote value refreshed for everyone (the org config, the connector catalog,
 experiments and the model catalog) follows one path:
@@ -24,7 +37,9 @@ experiments and the model catalog) follows one path:
    none holds (a session start for the org config, a first turn or a model
    pick for the eval and the catalog) finds a failed fetch over until its
    retry is due, then waits for the retry within its own cap, and joins a
-   fetch still running past another session's cap.
+   fetch still running past another session's cap. Within a session, every
+   wait on one eval or catalog fetch ends at that fetch's cap, counted from
+   when it started (`BackgroundFetch`, `vibe/core/utils/fetch_wait.py`).
 2. **Followed by each session** with a `RemoteFollower`
    (`_remote_follower.py`). It only tells whether the value held differs from
    the one the session's config was last built from. It applies nothing.
@@ -47,7 +62,9 @@ experiments and the model catalog) follows one path:
    before a reserved turn is promoted. A failure there leaves them due.
 
 A running turn keeps the config it started with. `/reload` reloads the local
-files, refreshes the remote values, then converges at once.
+files, refreshes the remote values, then converges at once. An org config the
+session refuses is reported as a notice, as at a session start, and the other
+values still load.
 
 A session's mode is chosen when it is built. A `default_agent` that arrives
 later (an eval that lands after the session opened, an org config refreshed
@@ -68,9 +85,12 @@ The model catalog (`ModelCatalogService`) takes steps 1 to 3, one catalog per
 account and endpoint with its own copy on disk (`model_catalog_cache.json`).
 A session opens on the catalog held, from memory or disk with no request,
 and waits, within its cap, only for an account never fetched on this machine.
-A catalog turned on after the session opened, by the eval or by an org
-config, is followed from then: the turn that opens next in a session on the
-default model, a model pick, and a `/reload` wait for it within the same cap.
+A catalog that arrives after the session opened (a retry after a failure, an
+account known only later, the eval or an org config turning it on) follows
+steps 1 to 3 like the org config: the session's next boundary or `config/read`
+starts its fetch, and the first one after it lands loads it. As for a late
+eval, neither a turn nor a model pick waits for it: only the fetch the session
+opened with holds them. A `/reload` waits for it, within its cap.
 A session whose model is pinned keeps it: a refreshed catalog that retires the
 pinned model is refused for that session, which says so once (one that renames
 it, keeping the old name as an alias, is loaded). A session pins the model it
@@ -128,15 +148,36 @@ installing it only once Core runs it leaves nothing to roll back.
 - Add a process-wide service as a field of `ProcessServices` and in
   `create()`/`close()`; reach it through the context or the component that
   needs it.
-- Add a remote value as: a service holding a `RemoteCache`, a
-  `RemoteFollower` on the session, and a loader called from
-  `_load_remote_values` that builds the value into a copy of the session's
-  config and commits it through `DeferredConfiguration.commit`
-  (`_commit_org_config` is the model). Never write the shared config before
-  the push lands, and keep nothing to restore. Record decided and refused
-  values on the context, not on the session, so `/clear` and rewind share
-  them. Do not reconfigure MCP or connectors from the loader:
-  `_converge_integrations` does.
+- Add a remote value as: a service built on `RemoteValueService`
+  (`_remote_value_service.py`, which holds the `RemoteCache` and the copy on
+  disk, and drops a value fetched across a sign-in to another account; the
+  connector catalog, whose key may name no account yet, keeps its own), a
+  `RemoteFollower` on the session, and these pieces, modelled on the org
+  config's:
+  - one method that answers the follower the session follows now, the only
+    place it is read (`_org_config_follower`; the catalog's,
+    `_model_catalog_following`, answers its key too);
+  - a `_due_x` that answers the follower when a value is due;
+  - a `_commit_x` that builds the value into a copy of the session's config,
+    on that value's layer alone (`_candidate_on_layer`), and commits it
+    through `_commit_value` (which calls `DeferredConfiguration.commit`);
+  - a loader called from `_load_remote_values` that passes `_due_x` and a
+    commit step (`_runs_already`, then `_commit_x`) to `_load_due_value`.
+
+  Then follow these rules:
+  - Never write the shared config before the push lands, and keep nothing to
+    restore.
+  - A session records the remote values it runs only from the derivation it
+    handed to Core (`RemoteValuesRun`), never from the shared config, which
+    other sessions change meanwhile. While an install rebuilds the shared
+    config, `_installing_remote_value` (which `_install_layer_value` wraps)
+    holds the values the shared config was built from.
+  - Record a value the config cannot be built from on the context
+    (`RefusedValueSlot`), so `/clear` and rewind skip it. It stays due until
+    a session runs it and clears it. A refusal Core makes for one session's
+    own state stays on that session.
+  - Do not reconfigure MCP or connectors from the loader:
+    `_converge_integrations` does.
 - Background work that runs Python for long (a walk over every worktree or
   session on disk, PR discovery) is a job of the `background` worker process
   (`_background_worker.py`), not a thread: a thread holds the GIL every

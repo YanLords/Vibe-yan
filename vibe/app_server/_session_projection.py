@@ -12,9 +12,12 @@ import base64
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http import HTTPStatus
+import json
 import os
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast, get_args
+
+from pydantic import TypeAdapter
 
 from mistralai_vibe_local_harness.session_protocol import (
     PublicSession as HarnessPublicSession,
@@ -23,14 +26,21 @@ from mistralai_vibe_local_harness.session_protocol import (
     SessionSnapshot as HarnessSessionSnapshot,
     TokenUsage as HarnessTokenUsage,
 )
-from vibe.app_server._connector_mcp_apps import SessionMcpApps
+from mistralai_vibe_local_harness.vibe._history import history_entry_id, history_window
 from vibe.app_server._error_message_cap import bounded_error_message
 from vibe.app_server._goal_notice_store import with_goal_notices
 from vibe.app_server._harness_errors import raise_unsupported
+from vibe.app_server._local_projects import LocalProject
 from vibe.app_server._loop_prompt import project_loop_preview, project_loop_queue
+from vibe.app_server._mcp_apps import SessionMcpApps
 from vibe.app_server._model import ProtocolModel, validate_backend_wire
+from vibe.app_server._plugin_mention import plugin_hint_indices, public_user_preview
+from vibe.app_server._plugin_owners import SessionPluginOwners
 from vibe.app_server._projector import EventProjector, ProjectedUpdate
-from vibe.app_server._session_backend_port import SessionBackendEvent
+from vibe.app_server._session_backend_port import (
+    SessionBackendError,
+    SessionBackendEvent,
+)
 from vibe.app_server._session_lease_poll import LeaseHolder
 from vibe.app_server._session_message import (
     is_session_message,
@@ -40,7 +50,7 @@ from vibe.app_server._session_message import (
 from vibe.app_server._session_seen_state import SessionSeenState
 from vibe.app_server._skill_invocation import (
     invoked_skill_payloads,
-    public_session_preview,
+    selected_skill_display_names,
     skill_invocation_display_names,
     without_skill_invocation_display,
 )
@@ -86,21 +96,29 @@ from vibe.app_server.models import (
     PublicSession,
     PublicSessionProject,
     PublicSessionState,
+    PublicSessionStatus as VibePublicSessionStatus,
     PublicSessionWorktree,
     PublicTurn,
     PublicTurnQueue,
     PublicTurnStatus,
+    ReadOnlyReason,
     RunningSessionStatus as VibeRunningSessionStatus,
     ScheduledLoop,
     TokenUsage as VibeTokenUsage,
     TurnErrorCode,
 )
 from vibe.app_server.protocol import (
+    SESSION_LIST_CURSOR_INVALID,
+    SESSION_LIST_CURSOR_MISMATCH,
     HistoryEntryAddedParams,
     HistoryEntryUpdatedParams,
+    LocalProjectCloudOwner,
+    ProtocolErrorCode,
     SessionHistoryListParams,
     SessionHistoryListResponse,
     SessionLeaseHolder,
+    SessionListCursorRefusal,
+    SessionListOrder,
     SessionListParams,
     SessionReadParams,
     SessionReadResponse,
@@ -148,6 +166,15 @@ _HARNESS_ERROR_CODES: Final[dict[str, TurnErrorCode]] = {
     "model_unauthorized": TurnErrorCode.INVALID_API_KEY,
     "model_credential_unavailable": TurnErrorCode.CREDENTIAL_UNAVAILABLE,
     "pricing_unavailable": TurnErrorCode.PRICING_UNAVAILABLE,
+    # Target runtime codes. Permanent failures (``completion_rejected``,
+    # ``completion_failed_permanently``) stay unmapped so no retry is offered.
+    "completion_unavailable": TurnErrorCode.BACKEND_ERROR,
+    "completion_failed": TurnErrorCode.BACKEND_ERROR,
+    "completion_timed_out": TurnErrorCode.BACKEND_ERROR,
+    "completion_rate_limited": TurnErrorCode.RATE_LIMIT,
+    "completion_unauthorized": TurnErrorCode.INVALID_API_KEY,
+    "completion_billing_denied": TurnErrorCode.USAGE_LIMIT,
+    "completion_context_too_large": TurnErrorCode.CONTEXT_TOO_LONG,
 }
 
 
@@ -183,11 +210,14 @@ def harness_probe_read_params(params: SessionReadParams) -> HarnessSessionReadPa
 
 
 def _window_and_older(
-    entries: list[dict[str, Any]], history_limit: int
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Split history into the shown window and the entries above it."""
-    window = entries[-history_limit:] if history_limit else []
-    return window, entries[: len(entries) - len(window)]
+    entries: Sequence[dict[str, Any]], history_limit: int
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """The shown window, the id of the entry just above it, and whether any
+    entry is above it; a lazily loaded history reads no older chunk.
+    """
+    window = history_window(entries, history_limit)
+    older = len(entries) - len(window)
+    return window, history_entry_id(entries, older - 1) if older else None, older > 0
 
 
 def without_probe(
@@ -201,11 +231,11 @@ def without_probe(
     history = snapshot.state.history
     if len(history.entries) <= history_limit:
         return snapshot
-    kept, older = _window_and_older(history.entries, history_limit)
+    kept, before, _older = _window_and_older(history.entries, history_limit)
     page = history.model_copy(
         update={
             "entries": kept,
-            "cursor": history.cursor.model_copy(update={"before": older[-1]["id"]}),
+            "cursor": history.cursor.model_copy(update={"before": before}),
         }
     )
     return snapshot.model_copy(
@@ -385,7 +415,7 @@ class ProjectedHistory:
     entries: list[PublicHistoryEntry]
     has_older: bool
     apps_linked: bool = False
-    """Whether ``entries`` already link their MCP app routes."""
+    """Whether ``entries`` already link their MCP app routes and plugin owners."""
 
 
 def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-only
@@ -408,8 +438,12 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
     # Required for the same reason: None means the session runs no connector
     # routes here (a subagent, or a session that is not open).
     mcp_apps: SessionMcpApps | None,
+    # Required for the same reason: None means the session names no plugin
+    # owners here (a subagent, or a session that is not open).
+    plugin_owners: SessionPluginOwners | None,
     started_by_session_id: str | None,
     projected_history: ProjectedHistory | None = None,
+    read_only_reason: ReadOnlyReason | None = None,
 ) -> SessionReadResponse:
     display_roots = display_roots_for(cwd, workspace_roots)
     if projected_history is not None:
@@ -418,11 +452,12 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
         has_older = projected_history.has_older
         if projected_history.apps_linked:
             mcp_apps = None
+            plugin_owners = None
     else:
         entries = snapshot.state.history.entries
         history_limit = getattr(snapshot, "history_limit", len(entries))
-        window, older = _window_and_older(entries, history_limit)
-        has_older = bool(older) or snapshot.state.history.cursor.before is not None
+        window, _before, older = _window_and_older(entries, history_limit)
+        has_older = older or snapshot.state.history.cursor.before is not None
         history = (
             [
                 entry
@@ -433,7 +468,11 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             else projections.project(window, display_roots)
         )
     history = with_app_server_entries(
-        history, has_older=has_older, goal_notices=goal_notices, mcp_apps=mcp_apps
+        history,
+        has_older=has_older,
+        goal_notices=goal_notices,
+        mcp_apps=mcp_apps,
+        plugin_owners=plugin_owners,
     )
     last_event_id = snapshot.watermark if event_id is None else event_id
     harness_retrying = getattr(snapshot.state, "retrying", None)
@@ -448,6 +487,7 @@ def read_response(  # noqa: PLR0913 - one read input per keyword, all keyword-on
             scheduled_loops=scheduled_loops,
             goal=goal,
             started_by_session_id=started_by_session_id,
+            read_only_reason=read_only_reason,
         ),
         history_before_cursor=history[0].id if history and has_older else None,
         turns=(
@@ -491,15 +531,19 @@ def with_app_server_entries(
     has_older: bool,
     goal_notices: Sequence[PublicNoticeEntry],
     mcp_apps: SessionMcpApps | None,
+    plugin_owners: SessionPluginOwners | None,
 ) -> list[PublicHistoryEntry]:
     """A window of the Runtime's history with what the app server adds to it.
 
-    The app server keeps goal notices itself and links MCP app routes to their
-    tool effects; ``has_older`` says whether older history exists.
+    The app server keeps goal notices itself, links MCP app routes to their
+    tool effects and names the plugin of each plugin tool call and skill load;
+    ``has_older`` says whether older history exists.
     """
     history = with_goal_notices(history, goal_notices, complete=not has_older)
     if mcp_apps is not None:
         history = mcp_apps.apply(history)
+    if plugin_owners is not None:
+        history = plugin_owners.apply(history)
     return history
 
 
@@ -581,6 +625,30 @@ def _vibe_token_usage(usage: HarnessTokenUsage | None) -> VibeTokenUsage | None:
     )
 
 
+def public_preview(preview: str) -> str:
+    return project_session_message_preview(
+        project_loop_preview(public_user_preview(preview))
+    )
+
+
+def public_session_status(status: object) -> VibePublicSessionStatus:
+    raw = cast(Any, status)
+    status_type = getattr(raw, "type", None)
+    if status_type == "running":
+        return VibeRunningSessionStatus(active_turn_id=raw.active_turn_id)
+    if status_type == "blocked":
+        return VibeBlockedSessionStatus(
+            active_turn_id=raw.active_turn_id,
+            callback_id=raw.callback_id,
+            reason=raw.callback_kind,
+        )
+    if status_type == "failed":
+        return VibeFailedSessionStatus(message=bounded_error_message(raw.message))
+    if status_type == "archived":
+        return VibeArchivedSessionStatus()
+    return VibeIdleSessionStatus()
+
+
 def public_session(
     session: HarnessPublicSession,
     cwd: str | None,
@@ -592,35 +660,16 @@ def public_session(
     scheduled_loops: Sequence[ScheduledPrompt] = (),
     goal: PublicGoal | None = None,
     started_by_session_id: str | None,
+    read_only_reason: ReadOnlyReason | None = None,
 ) -> PublicSession:
-    status = cast(Any, session.status)
-    status_type = getattr(status, "type", None)
-    if status_type == "running":
-        public_status = VibeRunningSessionStatus(active_turn_id=status.active_turn_id)
-    elif status_type == "blocked":
-        public_status = VibeBlockedSessionStatus(
-            active_turn_id=status.active_turn_id,
-            callback_id=status.callback_id,
-            reason=status.callback_kind,
-        )
-    elif status_type == "failed":
-        public_status = VibeFailedSessionStatus(
-            message=bounded_error_message(status.message)
-        )
-    elif status_type == "archived":
-        public_status = VibeArchivedSessionStatus()
-    else:
-        public_status = VibeIdleSessionStatus()
     return PublicSession(
         id=session.id,
         root_session_id=session.root_session_id,
         parent_session_id=session.parent_session_id,
         started_by_session_id=started_by_session_id,
         title=session.title,
-        preview=project_session_message_preview(
-            project_loop_preview(public_session_preview(session.preview))
-        ),
-        status=public_status,
+        preview=public_preview(session.preview),
+        status=public_session_status(session.status),
         created_at=session.created_at,
         updated_at=session.updated_at,
         bumped_at=metadata_bumped_at_ms(metadata),
@@ -643,9 +692,21 @@ def public_session(
             if metadata is not None and metadata.project is not None
             else None
         ),
-        owes_reply=metadata is not None and bool(metadata.owed_replies),
+        # A session this server only reads cannot send the reply it owes.
+        owes_reply=read_only_reason is None
+        and metadata is not None
+        and bool(metadata.owed_replies),
+        retried_turn_ids=(
+            list(metadata.retried_turn_ids) if metadata is not None else []
+        ),
+        awaiting_answer=metadata is not None
+        and metadata.awaiting_answer_from is not None,
+        spawned_by_session_id=(
+            metadata.spawned_by_session_id if metadata is not None else None
+        ),
         repository_root=metadata.repository_root if metadata is not None else None,
         checkout_root=metadata.checkout_root if metadata is not None else None,
+        read_only_reason=read_only_reason,
     )
 
 
@@ -676,30 +737,423 @@ def merge_listed_sessions(
     return merged
 
 
-def encode_merged_cursor(session: PublicSession) -> str:
-    """Encode a cursor for the merged list from (updated_at, session_id)."""
-    return base64.b64encode(f"{session.updated_at}:{session.id}".encode()).decode()
-
-
-def merged_cursor_index(merged: list[PublicSession], cursor: str | None) -> int:
-    """Where the page after ``cursor`` starts in the merged list.
-
-    The list is sorted by ``(updated_at, id)`` descending and the cursor names
-    the previous page's last item. No cursor, or a malformed one, starts at 0.
+def claimed_project_stamps(
+    projects: Sequence[LocalProject], account: LocalProjectCloudOwner | None
+) -> frozenset[tuple[str, str | None]]:
+    """The stamps a local project claims its sessions by: its own id, and its
+    cloud backing unless another account made it. Without an account, every
+    backing claims. A merged project's id needs none: the listing restamps its
+    sessions to the project it went into before selecting.
     """
-    if cursor is None:
-        return 0
+    claimed: set[tuple[str, str | None]] = set()
+    for project in projects:
+        claimed.add(("local", project.id))
+        cloud = project.cloud
+        if cloud is None or cloud.state != "backed":
+            continue
+        owner = cloud.owner
+        if (
+            account is None
+            or owner is None
+            or (owner.organization_id, owner.workspace_id, owner.user_id)
+            == (account.organization_id, account.workspace_id, account.user_id)
+        ):
+            claimed.add(("cloud", cloud.project_id))
+    return frozenset(claimed)
+
+
+def select_listed_sessions(
+    merged: Sequence[PublicSession],
+    params: SessionListParams,
+    claimed_projects: frozenset[tuple[str, str | None]] = frozenset(),
+) -> list[PublicSession]:
+    """What a listing keeps of ``merged``, in its order. ``claimed_projects``
+    holds the stamps of the local projects, for ``projectless``.
+    """
+    projects = _project_keys(params.projects)
+    excluded_ids = frozenset(params.exclude_session_ids or ())
+    starters = None if params.started_by is None else frozenset(params.started_by)
+    selected = [
+        session
+        for session in merged
+        if session.id not in excluded_ids
+        and (params.pinned is None or (session.pinned_at is not None) is params.pinned)
+        and (params.unseen is None or session.is_unseen is params.unseen)
+        and (not params.has_cwd or bool(session.cwd))
+        and (starters is None or session.started_by_session_id in starters)
+        and (projects is None or _project_key(session.project) in projects)
+        and not (
+            params.projectless and _project_key(session.project) in claimed_projects
+        )
+    ]
+    if params.order != "updated":
+        selected.sort(
+            key=lambda session: listed_order_key(session, params.order), reverse=True
+        )
+    return selected
+
+
+def sessions_using_folders(
+    sessions: Sequence[PublicSession], folders: Sequence[str]
+) -> list[PublicSession]:
+    """The sessions whose folder is one of ``folders`` or inside one, with links
+    resolved on both sides. Reads the disk: one resolution per distinct folder,
+    about 40-50 ms for 575 distinct folders. Matching paths as written first
+    would not be safe, since a link in any part of a folder can lead inside.
+    """
+    roots = [_resolved_or_as_written(folder) for folder in folders]
+    resolved: dict[str, Path] = {}
+
+    def uses_one(cwd: str) -> bool:
+        if cwd not in resolved:
+            resolved[cwd] = _resolved_or_as_written(cwd)
+        return any(resolved[cwd].is_relative_to(root) for root in roots)
+
+    return [session for session in sessions if session.cwd and uses_one(session.cwd)]
+
+
+def _resolved_or_as_written(folder: str) -> Path:
+    """One folder that cannot be resolved, such as a link loop, one this user
+    cannot read or an unknown user's home, is compared as written rather than
+    failing the listing.
+    """
     try:
-        updated_str, _, cursor_id = base64.b64decode(cursor).decode().partition(":")
-        cursor_updated_at = int(updated_str)
-    except (ValueError, UnicodeDecodeError):
+        return Path(folder).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return Path(folder)
+
+
+def listed_order_key(
+    session: PublicSession, order: SessionListOrder
+) -> tuple[int, int, str]:
+    """A listing is sorted by this, descending."""
+    if order == "bumped":
+        bumped_at = session.bumped_at if session.bumped_at is not None else 0
+        return (bumped_at, session.created_at, session.id)
+    if order == "pinned":
+        pinned_at = session.pinned_at if session.pinned_at is not None else -1
+        return (pinned_at, 0, session.id)
+    return (session.updated_at, 0, session.id)
+
+
+@dataclass(frozen=True, slots=True)
+class ListedSessionPage:
+    items: list[PublicSession]
+    next_cursor: str | None
+    total: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ListedSessionGroup:
+    visible_members: list[PublicSession]
+    sort_key: tuple[int, int, str]
+    sort_session: PublicSession
+
+
+def _matches_scope(
+    session: PublicSession,
+    params: SessionListParams,
+    projects: frozenset[tuple[str, str | None]] | None,
+    claimed_projects: frozenset[tuple[str, str | None]],
+) -> bool:
+    return (
+        (not params.has_cwd or bool(session.cwd))
+        and (projects is None or _project_key(session.project) in projects)
+        and not (
+            params.projectless and _project_key(session.project) in claimed_projects
+        )
+    )
+
+
+def _tree_preorder(
+    root: PublicSession,
+    children_of: Mapping[str, list[PublicSession]],
+    child_order: SessionListOrder,
+) -> list[PublicSession]:
+    ordered: list[PublicSession] = []
+    visited: set[str] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current.id in visited:
+            continue
+        visited.add(current.id)
+        ordered.append(current)
+        children = sorted(
+            children_of.get(current.id, ()),
+            key=lambda session: listed_order_key(session, child_order),
+        )
+        stack.extend(children)
+    return ordered
+
+
+def _resolve_root_id(
+    session: PublicSession,
+    by_id: Mapping[str, PublicSession],
+    order: SessionListOrder,
+    starters: frozenset[str] | None = None,
+) -> str:
+    if session.archived_at is not None:
+        return session.id
+    path: list[PublicSession] = [session]
+    seen_at: dict[str, int] = {session.id: 0}
+    current = session
+    while current.started_by_session_id is not None:
+        if starters is not None and current.started_by_session_id in starters:
+            return current.id
+        starter = by_id.get(current.started_by_session_id)
+        if starter is None or starter.archived_at is not None:
+            return current.id
+        if starter.id in seen_at:
+            cycle = path[seen_at[starter.id] :]
+            return max(cycle, key=lambda item: listed_order_key(item, order)).id
+        seen_at[starter.id] = len(path)
+        path.append(starter)
+        current = starter
+    return current.id
+
+
+def _matches_root_filters(
+    session: PublicSession, params: SessionListParams, starters: frozenset[str] | None
+) -> bool:
+    return (params.unseen is None or session.is_unseen is params.unseen) and (
+        starters is None or session.started_by_session_id in starters
+    )
+
+
+def _pinned_groups(
+    all_visible: Sequence[PublicSession],
+    params: SessionListParams,
+    starters: frozenset[str] | None,
+    projects: frozenset[tuple[str, str | None]] | None,
+    claimed_projects: frozenset[tuple[str, str | None]],
+    child_order: SessionListOrder,
+) -> list[list[PublicSession]]:
+    children_of: dict[str, list[PublicSession]] = {}
+    for session in all_visible:
+        if (
+            session.archived_at is None
+            and session.pinned_at is None
+            and session.started_by_session_id is not None
+            and _matches_scope(session, params, projects, claimed_projects)
+        ):
+            children_of.setdefault(session.started_by_session_id, []).append(session)
+    return [
+        [session]
+        if session.archived_at is not None
+        else _tree_preorder(session, children_of, child_order)
+        for session in all_visible
+        if session.pinned_at is not None
+        and _matches_scope(session, params, projects, claimed_projects)
+        and _matches_root_filters(session, params, starters)
+    ]
+
+
+def _unpinned_groups(
+    all_visible: Sequence[PublicSession],
+    params: SessionListParams,
+    starters: frozenset[str] | None,
+    projects: frozenset[tuple[str, str | None]] | None,
+    claimed_projects: frozenset[tuple[str, str | None]],
+    child_order: SessionListOrder,
+) -> list[list[PublicSession]]:
+    eligible = [
+        session
+        for session in all_visible
+        if (params.pinned is None or session.pinned_at is None)
+        and _matches_scope(session, params, projects, claimed_projects)
+    ]
+    eligible_by_id = {session.id: session for session in eligible}
+    root_ids: dict[str, str] = {}
+    members_by_root: dict[str, list[PublicSession]] = {}
+    for session in eligible:
+        root_id = _resolve_root_id(session, eligible_by_id, params.order, starters)
+        root_ids[session.id] = root_id
+        members_by_root.setdefault(root_id, []).append(session)
+    raw_groups: list[list[PublicSession]] = []
+    for root_id, members in members_by_root.items():
+        root = eligible_by_id[root_id]
+        if not _matches_root_filters(root, params, starters):
+            continue
+        if root.archived_at is not None:
+            raw_groups.append([root])
+            continue
+        children_of: dict[str, list[PublicSession]] = {}
+        for member in members:
+            if member.id == root_id or member.archived_at is not None:
+                continue
+            parent_id = member.started_by_session_id
+            if parent_id is not None and root_ids.get(parent_id) == root_id:
+                children_of.setdefault(parent_id, []).append(member)
+        raw_groups.append(_tree_preorder(root, children_of, child_order))
+    return raw_groups
+
+
+def _select_listed_groups(
+    merged: Sequence[PublicSession],
+    params: SessionListParams,
+    claimed_projects: frozenset[tuple[str, str | None]] = frozenset(),
+) -> list[_ListedSessionGroup]:
+    projects = _project_keys(params.projects)
+    excluded_ids = frozenset(params.exclude_session_ids or ())
+    starters = None if params.started_by is None else frozenset(params.started_by)
+    all_visible = [
+        session for session in merged if not params.has_cwd or bool(session.cwd)
+    ]
+    child_order: SessionListOrder = (
+        "bumped" if params.order == "pinned" else params.order
+    )
+    raw_groups = (
+        _pinned_groups(
+            all_visible, params, starters, projects, claimed_projects, child_order
+        )
+        if params.pinned is True
+        else _unpinned_groups(
+            all_visible, params, starters, projects, claimed_projects, child_order
+        )
+    )
+    groups: list[_ListedSessionGroup] = []
+    for members in raw_groups:
+        visible = [member for member in members if member.id not in excluded_ids]
+        if not visible:
+            continue
+        sort_session = max(
+            members, key=lambda session: listed_order_key(session, params.order)
+        )
+        groups.append(
+            _ListedSessionGroup(
+                visible_members=visible,
+                sort_key=listed_order_key(sort_session, params.order),
+                sort_session=sort_session,
+            )
+        )
+    groups.sort(key=lambda group: group.sort_key, reverse=True)
+    return groups
+
+
+def encode_listed_cursor(session: PublicSession, params: SessionListParams) -> str:
+    """A cursor naming ``session``'s place in a listing sorted by ``params.order``.
+
+    It holds the order alone: its key places a page in any selection sorted by
+    it, so a selection that changed between pages, such as a project that got
+    a cloud backing, goes on where it was.
+    """
+    payload: dict[str, object] = {
+        "order": params.order,
+        "after": listed_order_key(session, params.order),
+    }
+    if params.include_started_sessions:
+        payload["grouped"] = True
+    return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode()
+
+
+def _decode_listed_cursor(params: SessionListParams) -> tuple[int, int, str] | None:
+    if params.cursor is None:
+        return None
+    try:
+        cursor = json.loads(base64.urlsafe_b64decode(params.cursor))
+        first, second, session_id = cursor["after"]
+        after = (int(first), int(second), str(session_id))
+        order = _LISTING_ORDER.validate_python(cursor["order"])
+        raw_grouped = cursor.get("grouped", False)
+        if not isinstance(raw_grouped, bool):
+            raise TypeError("grouped must be a bool")
+    except (ValueError, TypeError, KeyError, UnicodeDecodeError) as exc:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_INVALID, "That cursor cannot be read."
+        ) from exc
+    if order != params.order:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_MISMATCH,
+            f"That cursor walks the {order} order, not {params.order}; list again without it.",
+        )
+    if raw_grouped != params.include_started_sessions:
+        raise _cursor_refused(
+            SESSION_LIST_CURSOR_MISMATCH,
+            "That cursor walks a different grouping; list again without it.",
+        )
+    return after
+
+
+def listed_cursor_index(
+    selected: Sequence[PublicSession], params: SessionListParams
+) -> int:
+    """Where the page after ``params.cursor`` starts in ``selected``.
+
+    The cursor names the previous page's last item by its sort key, so the walk
+    goes on past it even when that item has left the listing since. A cursor
+    of another order is refused, and so is one this server cannot read.
+    """
+    after = _decode_listed_cursor(params)
+    if after is None:
         return 0
-    for i, session in enumerate(merged):
-        if session.updated_at < cursor_updated_at:
-            return i
-        if session.updated_at == cursor_updated_at and session.id < cursor_id:
-            return i
-    return len(merged)
+    for index, session in enumerate(selected):
+        if listed_order_key(session, params.order) < after:
+            return index
+    return len(selected)
+
+
+def paginate_listed_sessions(
+    merged: Sequence[PublicSession],
+    params: SessionListParams,
+    claimed_projects: frozenset[tuple[str, str | None]] = frozenset(),
+) -> ListedSessionPage:
+    if not params.include_started_sessions:
+        selected = select_listed_sessions(merged, params, claimed_projects)
+        start = listed_cursor_index(selected, params)
+        page = selected[start : start + params.limit]
+        return ListedSessionPage(
+            items=page,
+            next_cursor=(
+                encode_listed_cursor(page[-1], params)
+                if start + len(page) < len(selected) and page
+                else None
+            ),
+            total=len(selected),
+        )
+
+    groups = _select_listed_groups(merged, params, claimed_projects)
+    after = _decode_listed_cursor(params)
+    start = 0
+    if after is not None:
+        start = next(
+            (index for index, group in enumerate(groups) if group.sort_key < after),
+            len(groups),
+        )
+    page_groups = groups[start : start + params.limit]
+    items = [session for group in page_groups for session in group.visible_members]
+    return ListedSessionPage(
+        items=items,
+        next_cursor=(
+            encode_listed_cursor(page_groups[-1].sort_session, params)
+            if start + len(page_groups) < len(groups) and page_groups
+            else None
+        ),
+        total=sum(len(group.visible_members) for group in groups),
+    )
+
+
+_LISTING_ORDER: Final = TypeAdapter(SessionListOrder)
+
+
+def _cursor_refused(
+    reason: SessionListCursorRefusal, message: str
+) -> SessionBackendError:
+    return SessionBackendError(
+        ProtocolErrorCode.INVALID_PARAMS, message, {"reason": reason}
+    )
+
+
+def _project_keys(
+    projects: Sequence[PublicSessionProject] | None,
+) -> frozenset[tuple[str, str | None]] | None:
+    if projects is None:
+        return None
+    return frozenset((project.kind, project.id) for project in projects)
+
+
+def _project_key(project: PublicSessionProject | None) -> tuple[str, str | None] | None:
+    return None if project is None else (project.kind, project.id)
 
 
 def project_scheduled_loop(loop: ScheduledPrompt) -> ScheduledLoop:
@@ -713,6 +1167,17 @@ def project_scheduled_loop(loop: ScheduledPrompt) -> ScheduledLoop:
 
 
 _BUDGET_STOP_REASONS: Final = frozenset(get_args(BudgetStopReason))
+# The runtime's reason for an interrupt a client asked for.
+CLIENT_INTERRUPT: Final = "client interrupt"
+USER_STOP_INTERRUPT: Final = "Stopped by user"
+# The reason of the interrupt that carries out a "cancel the Turn" approval answer.
+APPROVAL_CANCEL_TURN_REASON: Final = "approval cancel_turn"
+# Interrupts the user asked for. A restart or a disconnect is not one.
+USER_INTERRUPT_REASONS: Final = frozenset({
+    CLIENT_INTERRUPT,
+    USER_STOP_INTERRUPT,
+    APPROVAL_CANCEL_TURN_REASON,
+})
 
 
 def public_turn(turn: object) -> PublicTurn:
@@ -732,6 +1197,15 @@ def public_turn(turn: object) -> PublicTurn:
         input_entry_id=getattr(raw, "input_entry_id", None),
         skip_reason=getattr(raw, "skip_reason", None),
         reject_reason=getattr(raw, "reject_reason", None),
+    )
+
+
+def interrupted_by_user(turn: object) -> bool:
+    """Whether a Runtime-format Turn ended on an interrupt the user asked for."""
+    raw = cast(Any, turn)
+    return (
+        str(getattr(raw, "status", "")) == "interrupted"
+        and getattr(raw, "reason", None) in USER_INTERRUPT_REASONS
     )
 
 
@@ -781,14 +1255,15 @@ def _project_queued_entry(
             )
         }
     )
+    texts = [
+        block.text if isinstance(block, SessionTextContentBlock) else None
+        for block in entry.content
+    ]
+    display = entry.annotations.vibe_user_display_content
     payloads = invoked_skill_payloads(
-        [
-            block.text if isinstance(block, SessionTextContentBlock) else None
-            for block in entry.content
-        ],
-        display_names,
+        texts, display_names, selected_skill_display_names(display)
     )
-    indices = {index for index, _name in payloads}
+    indices = {index for index, _name in payloads} | plugin_hint_indices(texts, display)
     return entry.model_copy(
         update={
             "content": [
@@ -1072,30 +1547,37 @@ __all__ = [
     "HISTORY_PAGE_WINDOW",
     "HistoryProjections",
     "HistoryWindows",
+    "ListedSessionPage",
     "ManualShellEffect",
     "ProjectedHistory",
     "SessionPins",
+    "claimed_project_stamps",
     "display_roots_for",
-    "encode_merged_cursor",
+    "encode_listed_cursor",
     "event_envelope",
     "harness_event_watermark",
     "harness_probe_read_params",
     "is_legacy_stop",
     "lease_holder",
+    "listed_cursor_index",
     "merge_listed_sessions",
-    "merged_cursor_index",
     "metadata_archived_at_ms",
     "metadata_bumped_at_ms",
     "metadata_pinned_at_ms",
+    "paginate_listed_sessions",
     "project_scheduled_loop",
+    "public_preview",
     "public_session",
     "public_session_project",
+    "public_session_status",
     "public_turn",
     "public_turn_queue",
     "published_harness_state",
     "read_response",
     "read_widening_window",
     "retrying_event",
+    "select_listed_sessions",
+    "sessions_using_folders",
     "snapshot_event",
     "stored_session_project",
     "turn_queue_event_envelope",

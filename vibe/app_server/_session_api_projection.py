@@ -10,7 +10,13 @@ so the app server's later steps can skip what they saw already.
 An API entry feeds Vibe entries through the runtime's own record format, which
 ``_raw_entry`` rebuilds from the entry and its ``vibe.*`` annotations: a tool
 call and its result become one effect, and a user message that invokes skills
-becomes a message plus one effect per skill.
+becomes a message plus one effect per skill. A settled question to the user
+(``ui.ask_user_question``) also becomes the settled callback the client was
+asked, under the same ID (``question_callback_id``), so a reopened Session
+shows it as the direct path does.
+
+A message's source comes from ``_message_source``, which needs the input that
+started the message's Turn: the projection keeps it for each Turn.
 """
 
 from __future__ import annotations
@@ -21,7 +27,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from pydantic import JsonValue
+
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    AgentContextMessageHistoryEntry,
+    AgentResultContextMessageHistoryEntry,
     CheckpointHistoryEntry,
     EmbeddedResourceContentBlock,
     HistoryEntry,
@@ -31,6 +41,7 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     HistoryEntryCompletedEvent,
     HistoryEntryPatchedEvent,
     ImageContentBlock,
+    InputContextMessageHistoryEntry,
     JsonPatchOperation as ApiJsonPatchOperation,
     MessageHistoryEntry,
     NoticeHistoryEntry,
@@ -41,17 +52,87 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     ToolResultHistoryEntry,
     UnknownHistoryEntry,
 )
+from mistralai_vibe_local_harness.session_api.session_values import (
+    CancelledTermination,
+    CompletedTermination,
+    FailedTermination,
+)
 from mistralai_vibe_local_harness.session_protocol import JsonObject
-from mistralai_vibe_local_harness.vibe._session_api_entries import CALLBACK_ENTRY_FIELDS
+from mistralai_vibe_local_harness.vibe._session_api_entries import (
+    AGENT_RESULT_ENTRY_FIELDS,
+    TOOL_CALL_SUFFIX,
+)
+from vibe.app_server._message_source import (
+    TurnOpener,
+    already_started_before,
+    is_user_message,
+    message_source,
+    turn_opener,
+)
 from vibe.app_server._patch import apply_json_patch
-from vibe.app_server._unified_history_projection import project_raw_history_entry
-from vibe.app_server.models import JsonPatchOperation, PublicHistoryEntry
+from vibe.app_server._provided_tools import USER_QUESTION
+from vibe.app_server._unified_history_projection import (
+    approval_call_display,
+    project_raw_history_entry,
+)
+from vibe.app_server._vibe_annotations import (
+    CHECKPOINT_KIND,
+    EFFECT,
+    INPUT_ENTRY_ID,
+    NOTICE_DETAILS_KEY,
+    OUTCOME,
+    RELATED_ENTRY_ID,
+    SOURCE,
+    USER_DISPLAY_CONTENT,
+    annotation,
+    vibe_fields,
+)
+from vibe.app_server.models import (
+    JsonPatchOperation,
+    PublicHistoryEntry,
+    PublicMessageSource,
+    ShellEffectOutput,
+)
 
-VIBE_PREFIX = "vibe."
+INJECTED = "vibe.injected"
+"""``meta`` key marking a Turn's input as the host's, not the user's."""
 
 type HistoryEvent = (
     HistoryEntryAddedEvent | HistoryEntryPatchedEvent | HistoryEntryCompletedEvent
 )
+
+USER_QUESTION_TITLE = "User input required"
+
+_SETTLED_QUESTIONS_KEPT = 100
+"""How many questions' resolutions a projection keeps until their results come."""
+
+
+_QUESTION_ID_PREFIX = "user-input-"
+
+
+def question_callback_id(turn_id: str | None, tool_call_id: str) -> str:
+    """The ID a client knows the question of the model's call ``tool_call_id``
+    in Turn ``turn_id`` by.
+
+    It derives from the call, not from the API callback, so the settled question
+    that history gives back keeps the ID the client was asked under. The Turn
+    keeps apart the questions of a provider that reuses its tool call IDs from
+    one Turn to the next (``call_0``, or none, which becomes ``tool_call_0``);
+    two questions of one Turn under one reused ID still share it.
+    """
+    if turn_id is None:
+        return f"{_QUESTION_ID_PREFIX}{tool_call_id}"
+    return f"{_QUESTION_ID_PREFIX}{turn_id}-{tool_call_id}"
+
+
+def may_be_question(callback_id: str) -> bool:
+    """Whether ``callback_id`` has the form ``question_callback_id`` gives."""
+    return callback_id.startswith(_QUESTION_ID_PREFIX)
+
+
+def question_output(output: JsonValue) -> JsonObject:
+    """The client's callback output for the answer ``output`` the tool returned."""
+    return {"type": "user_input", "result": output}
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,26 +145,92 @@ class EntryChange:
     """The public entry as it is now."""
 
 
-@dataclass(slots=True)
-class _Slot:
-    """The Vibe entries one API entry feeds, with the record they came from."""
+@dataclass(frozen=True, slots=True)
+class _KeptProjection:
+    """Inputs and projected public entries of one API entry across resets."""
 
-    raw: JsonObject | None
-    history: list[PublicHistoryEntry]
+    entry: HistoryEntry
+    result: ToolResultHistoryEntry | None
+    source: PublicMessageSource | None
+    history: tuple[PublicHistoryEntry, ...]
+
+
+class ReadProjections:
+    """The projections of a Session's last full reset, for its next one to reuse.
+
+    Every full ``reset`` built with it, a read's or the followed state's, looks
+    entries up and then replaces the whole mapping. Resets can run in worker
+    threads at the same time, so the key and entries are kept as one tuple.
+    The cached public entries are shared and never mutated.
+    """
+
+    def __init__(self) -> None:
+        self._kept: tuple[str, tuple[Path, ...], dict[str, _KeptProjection]] = (
+            "",
+            (),
+            {},
+        )
+
+    def get(
+        self,
+        entry_id: str,
+        session_id: str,
+        entry: HistoryEntry,
+        result: ToolResultHistoryEntry | None,
+        source: PublicMessageSource | None,
+        display_roots: tuple[Path, ...],
+    ) -> _KeptProjection | None:
+        kept_session_id, roots, slots = self._kept
+        if session_id != kept_session_id or display_roots != roots:
+            return None
+        kept = slots.get(entry_id)
+        if (
+            kept is None
+            or kept.entry != entry
+            or kept.result != result
+            or kept.source != source
+        ):
+            return None
+        return kept
+
+    def keep(
+        self,
+        session_id: str,
+        slots: dict[str, _KeptProjection],
+        display_roots: tuple[Path, ...],
+    ) -> None:
+        self._kept = (session_id, display_roots, slots)
 
 
 class ApiHistoryProjection:
     """Vibe public entries kept in step with Session API history events."""
 
-    def __init__(self, session_id: str, display_roots: Sequence[Path]) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        display_roots: Sequence[Path],
+        *,
+        root: bool = True,
+        read_projections: ReadProjections | None = None,
+    ) -> None:
+        """``root`` says whether the Session has a user to ask: a subagent's
+        question is refused, so it settles no callback.
+        """
         self._session_id = session_id
         self._display_roots = tuple(display_roots)
+        self._root = root
+        self._read_projections = read_projections
+        # The settled callback of each question its resolution gave, by the
+        # question's ID: shown from the resolution on, before the result.
+        self._settled: dict[str, JsonObject] = {}
         self._entries: dict[str, HistoryEntry] = {}
         # (API index, API entry ID) of every entry that feeds a slot, in order.
         self._order: list[tuple[int, str]] = []
-        self._slots: dict[str, _Slot] = {}
+        self._slots: dict[str, list[PublicHistoryEntry]] = {}
         self._results: dict[str, ToolResultHistoryEntry] = {}
         self._calls: dict[str, str] = {}
+        # The input that started each Turn the page holds, by Turn ID.
+        self._openers: dict[str, TurnOpener] = {}
         # Every slot's entries, in order: what ``history`` returns.
         self._history: list[PublicHistoryEntry] = []
         # How many leading entries of ``_history`` no event replaced since
@@ -93,11 +240,12 @@ class ApiHistoryProjection:
     @property
     def raw_entries(self) -> list[JsonObject]:
         """The runtime-format records of the page, in order."""
-        return [
-            raw
-            for _, entry_id in self._order
-            if (raw := self._slots[entry_id].raw) is not None
-        ]
+        entries: list[JsonObject] = []
+        for _, entry_id in self._order:
+            raw = self._raw_for(self._entries[entry_id])
+            if raw is not None:
+                entries.append(raw)
+        return entries
 
     @property
     def history(self) -> list[PublicHistoryEntry]:
@@ -119,18 +267,30 @@ class ApiHistoryProjection:
         self._slots = {}
         self._results = {}
         self._calls = {}
+        self._openers = {}
         ordered = sorted(entries, key=lambda entry: entry.index)
         for entry in ordered:
             self._entries[entry.id] = entry
+            self._record_opener(entry)
             if isinstance(entry, ToolResultHistoryEntry):
                 self._results[entry.tool_call_id] = entry
+        kept_slots: dict[str, _KeptProjection] | None = (
+            {} if self._read_projections is not None else None
+        )
         for entry in ordered:
             if isinstance(entry, ToolResultHistoryEntry):
                 continue
             if isinstance(entry, ToolCallHistoryEntry):
                 self._calls[entry.tool_call_id] = entry.id
             self._order.append((entry.index, entry.id))
-            self._slots[entry.id] = self._project(entry)
+            _, history, kept = self._project(entry, reuse=True)
+            self._slots[entry.id] = history
+            if kept_slots is not None and kept is not None:
+                kept_slots[entry.id] = kept
+        if self._read_projections is not None and kept_slots is not None:
+            self._read_projections.keep(
+                self._session_id, kept_slots, self._display_roots
+            )
         self._history = self._flattened()
         self._unchanged = 0
         return self.history
@@ -147,15 +307,34 @@ class ApiHistoryProjection:
                     return []
                 entry = _patched(known, payload.patches)
         self._entries[entry.id] = entry
+        replaced = self._record_opener(entry)
         if isinstance(entry, ToolResultHistoryEntry):
             self._results[entry.tool_call_id] = entry
             call_id = self._calls.get(entry.tool_call_id)
-            return [] if call_id is None else self._reproject(self._entries[call_id])
+            changes = [] if call_id is None else self._reproject(self._entries[call_id])
+            if replaced is not None and entry.turn_id is not None:
+                changes.extend(self._reproject_turn_messages(entry.turn_id, replaced))
+            return changes
         if isinstance(entry, ToolCallHistoryEntry):
             self._calls[entry.tool_call_id] = entry.id
         if entry.id not in self._slots:
             insort(self._order, (entry.index, entry.id))
-        return self._reproject(entry)
+        changes = self._reproject(entry)
+        if replaced is not None and entry.turn_id is not None:
+            changes.extend(self._reproject_turn_messages(entry.turn_id, replaced))
+        return changes
+
+    def settle_question(
+        self, turn_id: str | None, tool_call_id: str, callback: JsonObject
+    ) -> list[EntryChange]:
+        """Show the settled ``callback`` of the question of ``tool_call_id`` in
+        Turn ``turn_id`` after its call; return the public entries that changed.
+        """
+        self._settled[question_callback_id(turn_id, tool_call_id)] = callback
+        if len(self._settled) > _SETTLED_QUESTIONS_KEPT:
+            del self._settled[next(iter(self._settled))]
+        call_id = self._calls.get(tool_call_id)
+        return [] if call_id is None else self._reproject(self._entries[call_id])
 
     def set_display_roots(self, display_roots: Sequence[Path]) -> list[EntryChange]:
         """Re-project every entry for moved roots; return what changed."""
@@ -165,20 +344,14 @@ class ApiHistoryProjection:
         self._display_roots = roots
         changes: list[EntryChange] = []
         for _, entry_id in self._order:
-            slot = self._slots[entry_id]
-            changes.extend(
-                self._replace(entry_id, _Slot(slot.raw, self._public(slot.raw)))
-            )
+            raw, history, _ = self._project(self._entries[entry_id])
+            changes.extend(self._replace(entry_id, raw, history))
         self._history = self._flattened()
         self._unchanged = 0
         return changes
 
     def _flattened(self) -> list[PublicHistoryEntry]:
-        return [
-            entry
-            for _, entry_id in self._order
-            for entry in self._slots[entry_id].history
-        ]
+        return [entry for _, entry_id in self._order for entry in self._slots[entry_id]]
 
     def _span(self, entry_id: str) -> tuple[int, int]:
         """Where ``entry_id``'s slot is in ``history``; empty for a new slot.
@@ -190,47 +363,146 @@ class ApiHistoryProjection:
         for _, other_id in reversed(self._order):
             if other_id == entry_id:
                 break
-            end -= len(self._slots[other_id].history)
+            end -= len(self._slots[other_id])
         slot = self._slots.get(entry_id)
-        return end - (len(slot.history) if slot is not None else 0), end
+        return end - (len(slot) if slot is not None else 0), end
 
     def _reproject(self, entry: HistoryEntry) -> list[EntryChange]:
         start, end = self._span(entry.id)
-        changes = self._replace(entry.id, self._project(entry))
-        self._history[start:end] = self._slots[entry.id].history
+        raw, history, _ = self._project(entry)
+        changes = self._replace(entry.id, raw, history)
+        self._history[start:end] = self._slots[entry.id]
         self._unchanged = min(self._unchanged, start)
         return changes
 
-    def _project(self, entry: HistoryEntry) -> _Slot:
+    def _record_opener(self, entry: HistoryEntry) -> TurnOpener | None:
+        """Record ``entry`` as its Turn's first input when none before it is known.
+
+        A Turn whose first observed entry is not an opener already started
+        before that entry, so a non-start placeholder is recorded just below
+        its index. Returns the opener it replaced, if any: the Turn's user
+        messages were projected with that one. A real opener at the same index
+        as a placeholder also replaces it (for example, an entry at
+        ``index - 1`` arriving right before a page that started at ``index``).
+        """
+        if entry.turn_id is None:
+            return None
+        opener = turn_opener(entry) or already_started_before(entry.index)
+        known = self._openers.get(entry.turn_id)
+        if known is not None and (
+            known.index < opener.index
+            or (
+                known.index == opener.index
+                and (known.entry_id is not None or opener.entry_id is None)
+            )
+        ):
+            return None
+        self._openers[entry.turn_id] = opener
+        return known
+
+    def _reproject_turn_messages(
+        self, turn_id: str, replaced: TurnOpener
+    ) -> list[EntryChange]:
+        """Project again the user messages of ``turn_id``, whose first input moved earlier.
+
+        A real user message is itself an opener and a mid-page placeholder sits
+        before the Turn's first entry in the page, so none of the Turn's user
+        messages comes before ``replaced``: the scan stops there.
+        """
+        changes: list[EntryChange] = []
+        for index, entry_id in reversed(self._order):
+            if index < replaced.index:
+                break
+            entry = self._entries[entry_id]
+            if entry.turn_id == turn_id and is_user_message(entry):
+                changes.extend(self._reproject(entry))
+        return changes
+
+    def _raw_for(self, entry: HistoryEntry) -> JsonObject | None:
+        result = None
+        if isinstance(entry, ToolCallHistoryEntry):
+            result = self._results.get(entry.tool_call_id)
+            if result is None:
+                return None
+        opener = self._openers.get(entry.turn_id) if entry.turn_id else None
+        return _raw_entry(
+            entry, self._session_id, result, message_source(entry, opener)
+        )
+
+    def _project(
+        self, entry: HistoryEntry, *, reuse: bool = False
+    ) -> tuple[JsonObject | None, list[PublicHistoryEntry], _KeptProjection | None]:
         result = None
         if isinstance(entry, ToolCallHistoryEntry):
             result = self._results.get(entry.tool_call_id)
             # The effect's display rides on the result, so a call alone has no
             # valid public entry yet.
             if result is None:
-                return _Slot(None, [])
-        raw = _raw_entry(entry, self._session_id, result)
-        return _Slot(raw, self._public(raw))
+                return None, self._public(self._settled_question(entry, None)), None
+        opener = self._openers.get(entry.turn_id) if entry.turn_id else None
+        source = message_source(entry, opener)
+        # A question's slot also holds its settled callback, which the raw
+        # record does not carry, so it is never taken from an earlier read.
+        asks_user = (
+            isinstance(entry, ToolCallHistoryEntry) and entry.name == USER_QUESTION
+        )
+        if reuse and not asks_user and self._read_projections is not None:
+            kept = self._read_projections.get(
+                entry.id, self._session_id, entry, result, source, self._display_roots
+            )
+            if kept is not None:
+                return None, list(kept.history), kept
+        raw = _raw_entry(entry, self._session_id, result, source)
+        history = self._public(raw)
+        if isinstance(entry, ToolCallHistoryEntry):
+            history.extend(self._public(self._settled_question(entry, result)))
+        kept_projection = (
+            None
+            if not reuse or asks_user or self._read_projections is None
+            else _KeptProjection(
+                entry=entry, result=result, source=source, history=tuple(history)
+            )
+        )
+        return raw, history, kept_projection
+
+    def _settled_question(
+        self, call: ToolCallHistoryEntry, result: ToolResultHistoryEntry | None
+    ) -> JsonObject | None:
+        """The settled callback of ``call``'s question to the user, if it settled:
+        as its resolution gave it, else as its result gives it.
+        """
+        if not self._root or call.name != USER_QUESTION:
+            return None
+        settled = self._settled.get(
+            question_callback_id(call.turn_id, call.tool_call_id)
+        )
+        if settled is not None:
+            return settled
+        if result is None or result.generation_status == "generating":
+            return None
+        return _raw_settled_question(call, result, self._session_id)
 
     def _public(self, raw: JsonObject | None) -> list[PublicHistoryEntry]:
         return (
             [] if raw is None else project_raw_history_entry(raw, self._display_roots)
         )
 
-    def _replace(self, entry_id: str, slot: _Slot) -> list[EntryChange]:
+    def _replace(
+        self, entry_id: str, raw: JsonObject | None, projected: list[PublicHistoryEntry]
+    ) -> list[EntryChange]:
         previous = self._slots.get(entry_id)
-        prior = {entry.id: entry for entry in previous.history} if previous else {}
+        prior = {entry.id: entry for entry in previous} if previous else {}
         changes: list[EntryChange] = []
         history: list[PublicHistoryEntry] = []
-        for entry in slot.history:
+        for entry in projected:
             old = prior.get(entry.id)
             if old is not None and old == entry:
                 # Keep the old object so callers can skip it by identity.
                 history.append(old)
                 continue
-            changes.append(EntryChange(slot.raw, entry))
+            changes.append(EntryChange(raw, entry))
             history.append(entry)
-        self._slots[entry_id] = _Slot(slot.raw, history)
+        self._slots[entry_id] = history
         return changes
 
 
@@ -251,32 +523,55 @@ def _patched(
 
 
 def _raw_entry(  # noqa: PLR0911 - one return per entry type
-    entry: HistoryEntry, session_id: str, result: ToolResultHistoryEntry | None
+    entry: HistoryEntry,
+    session_id: str,
+    result: ToolResultHistoryEntry | None,
+    source: PublicMessageSource | None,
 ) -> JsonObject | None:
     match entry:
         case ToolCallHistoryEntry():
             return _raw_effect(entry, session_id, result)
+        case AgentResultContextMessageHistoryEntry():
+            return _raw_agent_result(entry, session_id)
         case MessageHistoryEntry():
-            return _raw_message(entry, session_id)
+            if entry.role == "user" and _injected(entry):
+                return None
+            return _raw_message(entry, session_id, source)
+        case InputContextMessageHistoryEntry():
+            return {
+                **_base(entry, session_id),
+                "type": "message",
+                "role": "context",
+                "kind": "input",
+                "content": [_raw_block(block) for block in entry.content],
+                **vibe_fields(entry.annotations, (SOURCE, USER_DISPLAY_CONTENT)),
+            }
+        case AgentContextMessageHistoryEntry() if is_user_message(entry):
+            # The task a subagent got shows as its first user message, as on
+            # the local runtime.
+            return _raw_message(entry, session_id, source)
         case ReasoningHistoryEntry():
             return {
                 **_base(entry, session_id),
                 "type": "reasoning",
                 "text": entry.text,
                 "summary": list(entry.summary),
-                **_vibe_fields(entry, ("outcome",)),
+                **vibe_fields(entry.annotations, (OUTCOME,)),
             }
         case CheckpointHistoryEntry():
-            kind = entry.annotations.get(VIBE_PREFIX + "checkpointKind")
+            kind = annotation(entry.annotations, CHECKPOINT_KIND)
             return {
                 **_base(entry, session_id),
                 "type": "checkpoint",
                 "kind": kind if isinstance(kind, str) else str(entry.checkpoint_kind),
-                "message": entry.message,
-                "details": entry.details,
+                **_checkpoint_body(entry),
             }
         case NoticeHistoryEntry():
-            key = entry.annotations.get(VIBE_PREFIX + "noticeDetailsKey", "detail")
+            # A runtime's own notice, such as a tool search, a background
+            # process's end or a runtime warning, has no Vibe detail to show.
+            if not isinstance(entry.details, dict) or "kind" not in entry.details:
+                return None
+            key = annotation(entry.annotations, NOTICE_DETAILS_KEY) or "detail"
             return {
                 **_base(entry, session_id),
                 "type": "notice",
@@ -285,20 +580,153 @@ def _raw_entry(  # noqa: PLR0911 - one return per entry type
                 str(key): entry.details,
             }
         case UnknownHistoryEntry(original_type="callback"):
-            # A settled question kept in history: its fields came as they are.
+            # A settled question an earlier build kept in history: its call
+            # gives it again (``_raw_settled_question``), so this copy is left
+            # out rather than shown twice.
+            return None
+        case UnknownHistoryEntry(original_type="agent_result"):
+            # A local subagent's result: its fields came as they are.
             extra = entry.model_extra or {}
-            raw = {key: extra.get(key) for key in CALLBACK_ENTRY_FIELDS}
-            return {**_base(entry, session_id), "type": "callback", **raw}
+            raw = {key: extra.get(key) for key in AGENT_RESULT_ENTRY_FIELDS}
+            return {**_base(entry, session_id), "type": "agent_result", **raw}
     return None
 
 
-def _raw_message(entry: MessageHistoryEntry, session_id: str) -> JsonObject:
+def _checkpoint_body(entry: CheckpointHistoryEntry) -> JsonObject:
+    """``entry``'s message and details. A compaction the target runtime recorded
+    gets the local runtime's: its text instead of the summary or error, its
+    ``trigger``, and an ``error`` when it failed or was cancelled. A move's
+    details take the local runtime's names. Clients and telemetry read them.
+
+    Core compacts between Turns only for ``/compact``, within one only
+    automatically.
+    """
+    details = entry.details
+    if (
+        entry.checkpoint_kind != "compaction"
+        or not isinstance(details, dict | None)
+        or (details is not None and "trigger" in details)
+    ):
+        return {"message": entry.message, "details": _vibe_checkpoint_details(entry)}
+    details = {
+        **(details or {}),
+        "trigger": "manual" if entry.turn_id is None else "automatic",
+    }
+    match details.get("outcome"):
+        case "compacted":
+            message = "Context compacted"
+        case "failed":
+            message = "Context compaction failed"
+            details["error"] = {"code": details.get("code")}
+        case "cancelled":
+            message = "Context compaction interrupted"
+            details["error"] = {"code": "interrupted"}
+        case _:
+            message = "Compacting context"
+    return {"message": message, "details": details}
+
+
+def _raw_agent_result(
+    entry: AgentResultContextMessageHistoryEntry, session_id: str
+) -> JsonObject | None:
+    termination = entry.termination
+    match termination:
+        case CompletedTermination():
+            outcome, message = "completed", None
+        case FailedTermination():
+            outcome, message = "failed", termination.error.message
+        case CancelledTermination():
+            outcome, message = "cancelled", termination.reason
+        case _:
+            # An outcome added after this build has nothing to show.
+            return None
+    output = getattr(termination, "output", None)
+    return {
+        **_base(entry, session_id),
+        "type": "agent_result",
+        "agentPath": entry.source.agent_path,
+        "childSessionId": str(entry.source.session_id),
+        "outcome": outcome,
+        "message": message,
+        "output": _output_text(output),
+    }
+
+
+def _output_text(output: object) -> str | None:
+    """The text of a subagent's output: a string, or its text content blocks."""
+    if isinstance(output, str):
+        return output or None
+    if not isinstance(output, list):
+        return None
+    texts = [
+        text
+        for block in output
+        if isinstance(block, dict)
+        and block.get("type") == "text"
+        and isinstance(text := block.get("text"), str)
+        and text.strip()
+    ]
+    return "\n\n".join(texts) or None
+
+
+def _raw_settled_question(
+    call: ToolCallHistoryEntry, result: ToolResultHistoryEntry, session_id: str
+) -> JsonObject:
+    """The settled callback that asked the user ``call``'s question."""
+    callback_id = question_callback_id(call.turn_id, call.tool_call_id)
+    related = call.id.removesuffix(TOOL_CALL_SUFFIX)
+    state: JsonObject = (
+        {"status": "cancelled", "reason": result.error.message}
+        if result.error is not None
+        else {
+            "status": "answered",
+            "output": question_output(_structured_output(result.result)),
+        }
+    )
+    return {
+        "type": "callback",
+        "id": callback_id,
+        "callbackId": callback_id,
+        "sessionId": session_id,
+        "turnId": call.turn_id,
+        "createdAt": call.created_at,
+        "updatedAt": result.updated_at,
+        "generationStatus": "completed",
+        "relatedEntryId": related,
+        "inputEntryId": None,
+        "title": USER_QUESTION_TITLE,
+        "detail": {
+            "kind": "user_input",
+            "request": call.arguments,
+            "relatedEntryId": related,
+        },
+        "state": state,
+    }
+
+
+def _structured_output(result: JsonValue) -> JsonValue:
+    """A tool result's structured output: the local runtime keeps it inside its
+    result envelope, next to the content the model read.
+    """
+    if isinstance(result, dict) and "structured_content" in result:
+        return result["structured_content"]
+    return result
+
+
+def _raw_message(
+    entry: MessageHistoryEntry | AgentContextMessageHistoryEntry,
+    session_id: str,
+    source: PublicMessageSource | None,
+) -> JsonObject:
     return {
         **_base(entry, session_id),
         "type": "message",
-        "role": entry.role,
+        "role": entry.role if isinstance(entry, MessageHistoryEntry) else "user",
         "content": [_raw_block(block) for block in entry.content],
-        **_vibe_fields(entry, ("source", "userDisplayContent", "outcome")),
+        **({"source": source} if source is not None else {}),
+        # The local runtime still names the source it set; it wins until that
+        # runtime is replaced.
+        **vibe_fields(entry.annotations, (SOURCE, USER_DISPLAY_CONTENT, OUTCOME)),
     }
 
 
@@ -306,23 +734,28 @@ def _raw_effect(
     call: ToolCallHistoryEntry, session_id: str, result: ToolResultHistoryEntry | None
 ) -> JsonObject:
     entry_id = call.id.removesuffix(":call")
-    display = result.annotations.get(VIBE_PREFIX + "effect") if result else None
+    display = annotation(result.annotations, EFFECT) if result else None
     display = display if isinstance(display, dict) else {}
     detail = display.get("detail")
     detail = dict(detail) if isinstance(detail, dict) else {}
     detail.setdefault("kind", "tool")
     detail.setdefault("toolName", call.name)
     detail.setdefault("input", call.arguments)
+    # The target runtime sends no display: use Vibe's generic tool wording.
+    if "display" not in detail:
+        detail["display"] = approval_call_display(call.name).model_dump(mode="json")
     raw_state = display.get("state")
-    state: JsonObject = (
-        dict(raw_state) if isinstance(raw_state, dict) else {"status": "running"}
+    state = (
+        dict(raw_state)
+        if isinstance(raw_state, dict)
+        else _unannotated_state(call.name, result)
     )
-    # Only a completed tool has an output field; while it runs, the API
-    # result holds the streamed text, which the state keeps as outputText.
+    # Only a settled tool has an output field; while it runs, the API result
+    # holds the streamed text, which the state keeps as outputText.
     if (
         result is not None
         and result.result is not None
-        and state.get("status") == "completed"
+        and state.get("status") in {"completed", "failed"}
     ):
         state["output"] = result.result
     # As in _base: only "generating" runs, so a status a newer host added reads
@@ -350,9 +783,63 @@ def _raw_effect(
     }
 
 
+def _unannotated_state(
+    tool_name: str, result: ToolResultHistoryEntry | None
+) -> JsonObject:
+    """A call's state read from a result without Vibe state (target runtime)."""
+    if result is None or result.generation_status == "generating":
+        return {"status": "running"}
+    settled: JsonObject = {"durationMs": result.duration_ms or 0}
+    if (text := _shell_output_text(result.result)) is not None:
+        settled["outputText"] = text
+    if result.error is None:
+        display = {"success": True, "verb": "Ran", "message": tool_name}
+        return {"status": "completed", "display": display, **settled}
+    message = result.error.message
+    if result.error.code != "permission_denied":
+        error = {"code": result.error.code, "message": message}
+        display = {"success": False, "message": message}
+        return {"status": "failed", "error": error, "display": display, **settled}
+    # Usually the user's approval answer; the target also uses it for OS refusals.
+    message = "Tool execution denied by approval callback"
+    return {
+        "status": "failed",
+        "error": {"code": "tool_denied", "message": message},
+        "display": {"success": False, "message": message},
+        "decision": "skip",
+        "approvalType": "ask",
+        "approvalSource": "user",
+        **settled,
+    }
+
+
+_VIBE_RELOCATION_DETAILS = {"workdir": "cwd", "previousWorkdir": "previousCwd"}
+"""The target runtime's move details, by the names the local runtime gives them."""
+
+
+def _vibe_checkpoint_details(entry: CheckpointHistoryEntry) -> Any:
+    """The checkpoint's details, a move's under the names Vibe clients read."""
+    details = entry.details
+    if entry.checkpoint_kind != "relocation" or not isinstance(details, dict):
+        return details
+    return {
+        _VIBE_RELOCATION_DETAILS.get(key, key): value for key, value in details.items()
+    }
+
+
+def _shell_output_text(output: JsonValue) -> str | None:
+    """A bash result's text, stdout then stderr: the target sends it no content."""
+    if not isinstance(output, dict):
+        return None
+    stdout, stderr = output.get("stdout"), output.get("stderr")
+    if not isinstance(stdout, str) or not isinstance(stderr, str):
+        return None
+    return ShellEffectOutput(stdout=stdout, stderr=stderr).transcript
+
+
 def _base(entry: HistoryEntryBase, session_id: str) -> JsonObject:
-    related = entry.annotations.get(VIBE_PREFIX + "relatedEntryId")
-    input_entry = entry.annotations.get(VIBE_PREFIX + "inputEntryId")
+    related = annotation(entry.annotations, RELATED_ENTRY_ID)
+    input_entry = annotation(entry.annotations, INPUT_ENTRY_ID)
     return {
         "id": entry.id,
         "sessionId": session_id,
@@ -367,12 +854,12 @@ def _base(entry: HistoryEntryBase, session_id: str) -> JsonObject:
     }
 
 
-def _vibe_fields(entry: HistoryEntryBase, keys: Sequence[str]) -> JsonObject:
-    return {
-        key: entry.annotations[VIBE_PREFIX + key]
-        for key in keys
-        if VIBE_PREFIX + key in entry.annotations
-    }
+def _injected(entry: MessageHistoryEntry) -> bool:
+    """Whether the host sent this input (marked in ``meta``); it is not shown."""
+    return any(
+        isinstance(block, TextContentBlock) and (block.meta or {}).get(INJECTED) is True
+        for block in entry.content
+    )
 
 
 def _raw_block(block: object) -> JsonObject:
@@ -426,4 +913,12 @@ def _raw_block(block: object) -> JsonObject:
     return {"type": "text", "text": ""}
 
 
-__all__ = ["ApiHistoryProjection", "EntryChange"]
+__all__ = [
+    "USER_QUESTION_TITLE",
+    "ApiHistoryProjection",
+    "EntryChange",
+    "ReadProjections",
+    "may_be_question",
+    "question_callback_id",
+    "question_output",
+]

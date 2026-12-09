@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, MutableSequence, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dataclass_replace
 from datetime import UTC, datetime
 from enum import StrEnum
 import hashlib
@@ -14,14 +14,14 @@ import io
 from itertools import compress, count, filterfalse, repeat
 import json
 import logging
-from operator import indexOf, is_not
+from operator import is_not
 import os
 from pathlib import Path
 import re
 import secrets
 import shutil
 from stat import S_ISREG
-from threading import RLock
+from threading import Lock, RLock
 import time
 from typing import Annotated, Any, Literal, Self, assert_never, cast
 import zlib
@@ -88,12 +88,32 @@ from mistralai_vibe_local_harness.session_protocol import (
     PublicSessionState,
     TurnQueue,
 )
+from mistralai_vibe_local_harness.vibe import _session_log
 from mistralai_vibe_local_harness.vibe._errors import (
     HarnessCommandConflictError,
     HarnessInvalidSessionStoreError,
     HarnessReplayDivergenceError,
     HarnessSessionBusyError,
     HarnessStoreRequiresNewerReaderError,
+    HarnessStoreRequiresNewerWriterError,
+)
+from mistralai_vibe_local_harness.vibe._history import (
+    EntrySkeleton,
+    HistoryEntries,
+    Scope,
+    StoredHistoryChunk,
+    entry_index,
+    entry_skeleton,
+    filter_entries,
+    has_stored_prefix,
+    history_copy,
+    history_entry_id,
+    history_skeletons,
+    history_window,
+    materialized_history,
+    prefix_facts,
+    same_history,
+    split_at_shared_chunks,
 )
 from mistralai_vibe_local_harness.vibe._paths import PRIVATE_DIRECTORY_MODE
 from mistralai_vibe_local_harness.vibe._process_actions import (
@@ -144,7 +164,10 @@ STORE_FORMAT_MINOR = 10
 # this build writes 11 exactly while its generation names such a chunk and 10
 # once none is left; a reader-breaking change other than gzip chunks takes 12.
 _GZIP_CHUNKS_MINOR = 11
-READABLE_STORE_FORMAT_MINOR = _GZIP_CHUNKS_MINOR
+# 12: the session may be an append-only log, which ``CURRENT`` says
+# with ``layout: "log"``. This build reads one and never writes to it.
+_LOG_LAYOUT_MINOR = 12
+READABLE_STORE_FORMAT_MINOR = _LOG_LAYOUT_MINOR
 # A reader before this minor replays a missing baseline under its own configuration.
 _GENERATION_BASELINE_MINOR = 10
 # Sealing a chunk once its contents pass this size makes a chunk's identity a
@@ -152,14 +175,65 @@ _GENERATION_BASELINE_MINOR = 10
 # byte-identical and only the open tail is rewritten.
 _CHUNK_TARGET_BYTES = 64 * 1024
 _CHUNKS_DIRNAME = "chunks"
+_DOCUMENTS_DIRNAME = "documents"
 _QUARANTINE_DIRNAME = "quarantine"
 logger = logging.getLogger(__name__)
+_read_caller: ContextVar[str | None] = ContextVar("store_read_caller", default=None)
+
+
+@contextmanager
+def store_read_caller(caller: str) -> Iterator[None]:
+    """Names, in the DEBUG line of each store read from disk, the work behind it.
+
+    Tasks started inside inherit the name, so a read a long-lived task makes
+    later names the request that started that task.
+    """
+    token = _read_caller.set(caller)
+    try:
+        yield
+    finally:
+        _read_caller.reset(token)
+
+
+def _log_disk_read(
+    session_id: str,
+    kind: Literal["full", "lazy", "tail", "chunk"],
+    size: int,
+    outcome: BaseException | Literal["declined"] | None = None,
+) -> None:
+    """``size`` counts the documents read in full, so a failed read can report
+    fewer bytes than it took from disk.
+    """
+    logger.debug(
+        "Session store read session=%s kind=%s bytes=%d caller=%s%s",
+        session_id,
+        kind,
+        size,
+        _read_caller.get() or "unknown",
+        ""
+        if outcome is None
+        else " declined"
+        if outcome == "declined"
+        else f" failed={type(outcome).__name__}",
+    )
+
+
+class _ReadBytes:
+    __slots__ = ("count", "lazy")
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.lazy = False
+
+
 # A chunk is named by the digest of its uncompressed canonical bytes whatever its
 # codec: a pooled chunk is either plain ``<digest>.json`` or gzip-compressed
 # ``<digest>.json.gz``, so reuse and collection never depend on the codec and a
 # store holding both still reads.
 _CHUNK_FILE_PATTERN = re.compile(r"^([0-9a-f]{64})\.json(?:\.gz)?$")
 _COMPRESSED_CHUNK_SUFFIX = ".json.gz"
+_SKELETON_FIELDS = 7
+_SKELETON_FILE_PATTERN = re.compile(r"^([0-9a-f]{64})\.json$")
 _PLAIN_CHUNK_SUFFIX = ".json"
 _GZIP_WBITS = 31
 # A chunk is unbounded by the document cap: it holds one item past the seal
@@ -174,6 +248,11 @@ _CHUNK_CACHE_BYTES = 16 * 1024 * 1024
 _CHECKPOINT_MESSAGES_PATH = ("context", "messages")
 _CAPABILITY_CATALOG_KEY = "core_capabilities"
 _PROJECTION_HISTORY_PATH = ("snapshot", "history", "entries")
+# One skeleton document per sealed history chunk, named by the chunk's digest:
+# it never changes, so any generation naming that chunk can use it, whichever
+# build wrote the generation. Builds that predate it neither read nor collect it.
+_HISTORY_INDEX_DIRNAME = "history-index"
+_HISTORY_INDEX_VERSION = 1
 _GENERATION_PATTERN = re.compile(r"^[0-9]{16}$")
 _MAX_GENERATION = 9_999_999_999_999_999
 _RUNTIME_STATE_VERSION = 3
@@ -1002,13 +1081,24 @@ class _RuntimeStateBase(_StoredModel):
     def quiescent(self) -> bool:
         return next(self._iter_unsettled_work(), None) is None
 
-    def unsettled_work(self) -> tuple[str, ...]:
+    def unsettled_work(
+        self, *, besides_running_processes: bool = False
+    ) -> tuple[str, ...]:
         """Describe, for a user, each piece of work that keeps the session from
         being quiescent; the session is quiescent when there is none.
-        """
-        return tuple(dict.fromkeys(self._iter_unsettled_work()))
 
-    def _iter_unsettled_work(self) -> Iterator[str]:
+        ``besides_running_processes`` leaves out the background processes that
+        still run, which a caller can stop.
+        """
+        return tuple(
+            dict.fromkeys(
+                self._iter_unsettled_work(
+                    running_processes=not besides_running_processes
+                )
+            )
+        )
+
+    def _iter_unsettled_work(self, *, running_processes: bool = True) -> Iterator[str]:
         # Lazy, so `quiescent` stops at the first piece of work it finds.
         for receipt in self.command_receipts:
             if receipt.state == "reserved":
@@ -1023,7 +1113,7 @@ class _RuntimeStateBase(_StoredModel):
             if operation.state in {"pending", "running"}:
                 yield "a model call is still running"
         for process in self.processes:
-            if process.status == "running":
+            if running_processes and process.status == "running":
                 yield (
                     f"the background process {_quoted_command(process.command)} "
                     "is still running"
@@ -1045,6 +1135,31 @@ class _RuntimeStateBase(_StoredModel):
         actions = {action.action_id: action for action in self.actions}
         for child in running_children:
             yield _describe_running_child(actions.get(child.session_id))
+
+
+class IdleStartsV1(_StoredModel):
+    """Whether a Session started its latest Turn on its own, and whether the
+    user's stop holds the Turns it would start on its own next.
+    """
+
+    # A stop that names the Turn before such a Turn raced its start, and holds
+    # the Turns after it.
+    last_turn_automatic: bool = False
+    # Only under the experimental ``ExperimentalIdleStarts.hold_after_stop``.
+    held_by_interrupt: bool = False
+
+
+class ChildStopV1(_StoredModel):
+    """A stop this Session sent the running Turn ``generation`` of its child
+    ``agent_name``, named by its operation key ``stop_id``.
+
+    The child's interrupted result for that Turn is the stop's own output, so it
+    starts no Turn of this Session, whatever its idle-start flags say.
+    """
+
+    agent_name: str = Field(min_length=1)
+    generation: int = Field(ge=1, le=_MAX_SAFE_JSON_INTEGER)
+    stop_id: str = Field(min_length=1)
 
 
 class RuntimeStateV3(_RuntimeStateBase):
@@ -1089,6 +1204,17 @@ class RuntimeStateV3(_RuntimeStateBase):
     parent_command_receipts: dict[str, ParentOriginatedChildCommandReceipt] = Field(
         default_factory=dict
     )
+    idle_starts: IdleStartsV1 = Field(
+        default_factory=IdleStartsV1, exclude_if=lambda value: value == IdleStartsV1()
+    )
+    """Written with each generation; omitted while nothing is held and the latest
+    Turn is no Turn the Session started on its own, so a Session without such
+    Turns keeps the shape earlier releases wrote."""
+    child_stops: list[ChildStopV1] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    """The stops this Session sent its children's running Turns, until the
+    child's result for each Turn is delivered. Omitted when empty."""
 
     @model_validator(mode="after")
     def validate_identity_and_ownership(self) -> Self:
@@ -1135,10 +1261,10 @@ class RuntimeStateV3(_RuntimeStateBase):
                 receipt.validate_child_ownership(self.identity)
         return self
 
-    def _iter_unsettled_work(self) -> Iterator[str]:
+    def _iter_unsettled_work(self, *, running_processes: bool = True) -> Iterator[str]:
         if self.pending_transition is not None:
             yield "the agent's last step is still being saved"
-        yield from super()._iter_unsettled_work()
+        yield from super()._iter_unsettled_work(running_processes=running_processes)
 
 
 def _load_stored_public_state(value: object) -> object:
@@ -1152,6 +1278,11 @@ def _load_stored_public_state(value: object) -> object:
                 items=[], paused=False, max_items=TURN_QUEUE_MAX_ITEMS
             ),
         }
+    if isinstance(value, dict) and "retrying" in value:
+        # A provider retry is live state and means nothing after a reload: the
+        # running Session sets it on its live state. Dropping it also lets a
+        # retry saved in an older shape load.
+        value = {key: item for key, item in value.items() if key != "retrying"}
     if isinstance(value, dict):
         value = _with_public_imported_blocks(value)
     return PublicSessionState.model_validate(value, extra="allow")
@@ -1468,15 +1599,15 @@ def _sparse_positions(
     the Session API never showed.
     """
     from mistralai_vibe_local_harness.vibe._session_api_entries import (
-        history_position_ids,
+        skeleton_position_ids,
     )
 
     positions = facts.history_positions
     kept: dict[str, int] = {}
     walked: list[str] = []
     expected = 0
-    for raw in entries or ():
-        for api_id in history_position_ids(raw):
+    for entry_id, entry_type, *_rest in history_skeletons(entries or ()):
+        for api_id in skeleton_position_ids(entry_id, entry_type):
             position = positions.get(api_id)
             if position is None:
                 return None
@@ -1500,14 +1631,14 @@ def _dense_positions(
 ) -> dict[str, int] | None:
     """Every position ``sparse`` saved beside ``entries``, or None if they are stale."""
     from mistralai_vibe_local_harness.vibe._session_api_entries import (
-        history_position_ids,
+        skeleton_position_ids,
     )
 
     positions = dict(sparse.positions)
     walked: list[str] = []
     expected = 0
-    for raw in entries or ():
-        for api_id in history_position_ids(raw):
+    for entry_id, entry_type, *_rest in history_skeletons(entries or ()):
+        for api_id in skeleton_position_ids(entry_id, entry_type):
             position = sparse.positions.get(api_id, expected)
             positions.setdefault(api_id, position)
             expected = position + 1
@@ -1536,22 +1667,27 @@ def _restored_turn_outcomes(snapshot: PublicSessionState) -> dict[str, JsonObjec
         CompletedTermination,
     )
     from mistralai_vibe_local_harness.vibe._session_api_entries import (
-        history_position_ids,
+        skeleton_position_ids,
     )
 
     latest = snapshot.latest_turn
     latest_id = latest.id if latest is not None else None
     times: dict[str, tuple[int, int]] = {}
-    for raw in snapshot.history.entries:
-        turn_id = raw.get("turnId")
+    for (
+        entry_id,
+        entry_type,
+        _kind,
+        turn_id,
+        created,
+        updated,
+        _status,
+    ) in history_skeletons(snapshot.history.entries):
         if (
-            not isinstance(turn_id, str)
+            turn_id is None
             or turn_id == latest_id
-            or not history_position_ids(raw)
+            or not skeleton_position_ids(entry_id, entry_type)
         ):
             continue
-        created = _int_or(raw.get("createdAt"), 0)
-        updated = _int_or(raw.get("updatedAt"), created)
         first, last = times.get(turn_id, (created, updated))
         times[turn_id] = (min(first, created), max(last, updated))
     completed = cast(
@@ -1561,10 +1697,6 @@ def _restored_turn_outcomes(snapshot: PublicSessionState) -> dict[str, JsonObjec
         turn_id: {"startedAt": first, "completedAt": last, "termination": completed}
         for turn_id, (first, last) in times.items()
     }
-
-
-def _int_or(value: object, default: int) -> int:
-    return value if isinstance(value, int) else default
 
 
 def _walk_sha256(api_ids: Sequence[str]) -> str:
@@ -1701,6 +1833,15 @@ def compute_projection_delta(
     """
     prior_entries = prior.history.entries
     new_entries = new.history.entries
+    tail_delta = _tail_projection_delta(prior, new)
+    if tail_delta is not None:
+        return tail_delta
+    if has_stored_prefix(prior_entries) or has_stored_prefix(new_entries):
+        # No stored chunk in common: the whole histories differ.
+        return compute_projection_delta(
+            _with_history(prior, materialized_history(prior_entries)),
+            _with_history(new, materialized_history(new_entries)),
+        )
     # The usual passes over a whole history run in C: builders replace what
     # they change, so most entries are the very objects prior holds, and only
     # the others take a Python step. A removal and the fallbacks below still
@@ -1725,8 +1866,8 @@ def compute_projection_delta(
             entry_ops.append(ReplaceEntryOp(id=entry_id, entry=entry))
     # Duplicate IDs can emit repeated removes for one ID.
     try:
-        reconstructs = apply_projection_delta(prior, entry_ops).history.entries == list(
-            new_entries
+        reconstructs = same_history(
+            apply_projection_delta(prior, entry_ops).history.entries, new_entries
         )
     except ValueError:
         reconstructs = False
@@ -1747,8 +1888,8 @@ def compute_projection_delta(
         entry_ops.extend(
             AppendEntryOp(entry=entry) for entry in new_entries[common_prefix:]
         )
-        reconstructs = apply_projection_delta(prior, entry_ops).history.entries == list(
-            new_entries
+        reconstructs = same_history(
+            apply_projection_delta(prior, entry_ops).history.entries, new_entries
         )
     if not reconstructs:
         entry_ops = [SetHistoryEntriesOp(entries=list(new_entries))]
@@ -1767,7 +1908,7 @@ def apply_projection_delta(
     delta reconstructs the same state online and on restore. A missing entry
     reference is a hard :class:`ValueError`, matching strict replay.
     """
-    entries: list[JsonObject] = list(prior.history.entries)
+    entries: list[JsonObject] | HistoryEntries = history_copy(prior.history.entries)
     envelope = prior
     for op in delta:
         match op:
@@ -1777,7 +1918,11 @@ def apply_projection_delta(
                 if not replace_projection_entry(entries, entry_id, entry):
                     raise ValueError("projection delta replaces an absent entry")
             case RemoveEntryOp(id=entry_id):
-                remaining = [item for item in entries if item.get("id") != entry_id]
+                remaining = filter_entries(
+                    entries,
+                    lambda item, entry_id=entry_id: item.get("id") != entry_id,
+                    Scope(entry_ids=frozenset({entry_id})),
+                )
                 if len(remaining) == len(entries):
                     raise ValueError("projection delta removes an absent entry")
                 entries = remaining
@@ -1791,14 +1936,58 @@ def apply_projection_delta(
 
 
 def replace_projection_entry(
-    entries: list[JsonObject], entry_id: str, replacement: JsonObject
+    entries: MutableSequence[JsonObject], entry_id: str, replacement: JsonObject
 ) -> bool:
-    """Replace the first entry with entry_id, found in C."""
-    try:
-        index = indexOf(projection_entry_ids(entries), entry_id)
-    except ValueError:
+    """Replace the first entry with entry_id."""
+    index = entry_index(entries, entry_id)
+    if index is None:
         return False
     entries[index] = replacement
+    return True
+
+
+def _tail_projection_delta(
+    prior: PublicSessionState, new: PublicSessionState
+) -> ProjectionDelta | None:
+    """The delta between two histories from what follows their shared stored chunks.
+
+    None when they share none, or when that delta names an entry the shared
+    chunks also hold.
+    """
+    split = split_at_shared_chunks(prior.history.entries, new.history.entries)
+    if split is None:
+        return None
+    tail_delta = compute_projection_delta(
+        _with_history(prior, split.left), _with_history(new, split.right)
+    )
+    # An envelope op carries the state without its history, the same either way.
+    return tail_delta if _delta_stays_in_tail(tail_delta, split.shared) else None
+
+
+def _with_history(
+    state: PublicSessionState, entries: Sequence[JsonObject]
+) -> PublicSessionState:
+    return state.model_copy(
+        update={"history": state.history.model_copy(update={"entries": entries})}
+    )
+
+
+def _delta_stays_in_tail(delta: ProjectionDelta, history: HistoryEntries) -> bool:
+    """Whether ``delta``, computed on the tails, means the same on the whole history.
+
+    Its ops find entries by id, so it does unless one names an id the stored
+    prefix also holds; replacing the whole list never does.
+    """
+    prefix_ids = prefix_facts(history).first_index
+    for op in delta:
+        match op:
+            case SetHistoryEntriesOp():
+                return False
+            case ReplaceEntryOp(id=entry_id) | RemoveEntryOp(id=entry_id):
+                if entry_id in prefix_ids:
+                    return False
+            case _:
+                pass
     return True
 
 
@@ -2211,6 +2400,130 @@ _PAYLOAD_TYPES: dict[str, type[_StoredModel]] = {
 }
 
 
+class LogPointerV1(_StoredModel):
+    """``CURRENT`` of a log session: written once, when the log starts."""
+
+    store_format: Literal["mistral.vibe.unified-session-store/v1"] = STORE_FORMAT
+    store_format_minor: int = Field(ge=_LOG_LAYOUT_MINOR)
+    session_id: str
+    layout: Literal["log"]
+
+    @classmethod
+    def describes(cls, document: JsonValue) -> bool:
+        return isinstance(document, dict) and document.get("layout") == "log"
+
+
+class LogParentV1(_StoredModel):
+    session_id: str
+    log_id: str
+    end_sequence: int = Field(ge=1)
+    end_offset: int = Field(ge=0)
+    kind: Literal["fork", "continuation"]
+
+
+class LegacyBaseV1(_StoredModel):
+    generation: Generation
+    manifest_sha256: Sha256
+
+
+class LogHeaderPayloadV1(_StoredModel):
+    log_id: str
+    session_id: str
+    created_at: Timestamp
+    parent: LogParentV1 | None = None
+    legacy_base: LegacyBaseV1 | None = None
+
+
+class LogCheckpointPayloadV1(_StoredModel):
+    """A generation published by appending: its documents live in the
+    content-addressed ``documents/`` and its sequence is the record's own.
+    """
+
+    kind: str
+    created_at: Timestamp
+    execution_state: Literal["quiescent", "recoverable"]
+    checkpoint: StoredCheckpointV1
+    runtime_state: StoredFileV1
+    projection_state: StoredFileV1
+    # A rewind is the checkpoint of the rewound state: its records after this
+    # cutoff stay in the log but no longer count.
+    cutoff_sequence: int | None = Field(default=None, ge=1)
+
+
+class LogTurnPayloadV1(_StoredModel):
+    turn_id: str
+    status: str
+
+
+class LogHeaderRecordV1(_JournalRecordBase):
+    type: Literal["log_header"] = "log_header"
+    payload: LogHeaderPayloadV1
+
+
+class LogCheckpointRecordV1(_JournalRecordBase):
+    type: Literal["checkpoint"] = "checkpoint"
+    payload: LogCheckpointPayloadV1
+
+
+class LogTurnRecordV1(_JournalRecordBase):
+    type: Literal["turn"] = "turn"
+    payload: LogTurnPayloadV1
+
+
+type _LogRecord = (
+    JournalRecordV1 | LogHeaderRecordV1 | LogCheckpointRecordV1 | LogTurnRecordV1
+)
+
+
+_LOG_RECORD_ADAPTER: TypeAdapter[_LogRecord] = TypeAdapter(
+    Annotated[
+        CommandReservedRecordV1
+        | CoreInputRecordV1
+        | ActionIntentRecordV1
+        | ActionResultRecordV1
+        | ProcessOperationDispatchedRecordV1
+        | ProcessStateChangedRecordV1
+        | ProcessNotificationSubmittedRecordV1
+        | CallbackRegisteredRecordV1
+        | CallbackResolvedRecordV1
+        | ReceiptSucceededRecordV1
+        | ReceiptFailedRecordV1
+        | ProjectionAdvancedRecordV1
+        | ProjectionDeltaRecordV1
+        | SessionRelocatedRecordV1
+        | LogHeaderRecordV1
+        | LogCheckpointRecordV1
+        | LogTurnRecordV1,
+        Field(discriminator="type"),
+    ]
+)
+_LOG_RECORD_TYPES = frozenset({*_PAYLOAD_TYPES, "log_header", "checkpoint", "turn"})
+
+
+def _log_checkpoint_manifest(
+    session_id: str, record: LogCheckpointRecordV1
+) -> GenerationManifestV1:
+    """The generation a checkpoint publishes, as the rest of the store sees one.
+
+    Its journal is the log after it, so the segment it names exists nowhere.
+    """
+    payload = record.payload
+    return GenerationManifestV1(
+        session_id=session_id,
+        generation=f"{record.sequence:016d}",
+        created_at=payload.created_at,
+        snapshot_sequence=record.sequence,
+        execution_state=payload.execution_state,
+        checkpoint=payload.checkpoint,
+        runtime_state=payload.runtime_state,
+        projection_state=payload.projection_state,
+        recovery_journal_segment=RecoveryJournalSegmentV1(
+            path=f"journal/{record.sequence + 1:016d}.jsonl",
+            first_sequence=record.sequence + 1,
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CommandReservation:
     newly_reserved: bool
@@ -2253,7 +2566,9 @@ def restore_core_from_checkpoint(
 
     `moved_from` is the configuration the checkpoint was taken under, when it differs
     from `config`: Core then moves the context onto `config` by the rule a
-    reconfiguration applies.
+    reconfiguration applies. The move reads only its context settings, so only those
+    are sent, leaving unset fields out: Core reads a missing field as its default,
+    where a `null` would be refused by a field that is not optional.
     """
     return HarnessSession.restore(
         config.model_dump_json(by_alias=True, exclude_none=False),
@@ -2261,7 +2576,9 @@ def restore_core_from_checkpoint(
         resume_input_id,
         None
         if moved_from is None
-        else moved_from.model_dump_json(by_alias=True, exclude_none=False),
+        else moved_from.settings.context.model_dump_json(
+            by_alias=True, exclude_none=True
+        ),
     )
 
 
@@ -2286,6 +2603,39 @@ class StoredSession:
     published_projection_state: ProjectionStateV1 | None = None
     """The generation's own projection, before its journal was folded in."""
 
+    is_log: bool = False
+    """A newer build keeps this session as a log: read-only here."""
+
+    def with_history(self, entries: list[JsonObject]) -> StoredSession:
+        """This session with ``entries`` as its history, in effect and as published."""
+
+        def replaced(projection: ProjectionStateV1) -> ProjectionStateV1:
+            snapshot = projection.snapshot
+            return projection.model_copy(
+                update={
+                    "snapshot": snapshot.model_copy(
+                        update={
+                            "history": snapshot.history.model_copy(
+                                update={"entries": entries}
+                            )
+                        }
+                    )
+                }
+            )
+
+        published = self.published_projection_state
+        return _dataclass_replace(
+            self,
+            projection_state=replaced(self.projection_state),
+            published_projection_state=(
+                None
+                if published is None
+                else replaced(published)
+                if published is self.projection_state or not self.journal
+                else published
+            ),
+        )
+
     @property
     def interop_export(self) -> CommittedHistoryV1 | None:
         """The cross-harness view of this generation, for the rare reader that wants one.
@@ -2305,6 +2655,13 @@ class StoredSession:
             ),
             self.checkpoint,
         )
+
+    @property
+    def interop_history(self) -> list[InteropHistoryMessageV1] | None:
+        """`interop_export`'s history, without the fingerprint that digests it all."""
+        if self.manifest.execution_state != "quiescent":
+            return None
+        return history_from_checkpoint(self.checkpoint)
 
     def restore_core(self, config: RustHarnessConfig) -> HarnessSession:
         core, _transitions = self.restore_core_with_transitions(config)
@@ -2458,7 +2815,34 @@ class StoredSession:
             store_format_minor=self.store_format_minor,
             published_runtime_state=base_runtime,
             published_projection_state=base_projection,
+            is_log=self.is_log,
         )
+
+    def settled_prefix(self) -> StoredSession | None:
+        """This generation cut at the last record after which no turn or
+        action was left, or None when even the generation itself left one.
+
+        For a session no process can carry on: the unsettled tail is dropped,
+        and everything that settled before it is kept. Running background
+        processes do not count: they keep no turn open.
+        """
+        if not self.runtime_state.unsettled_work(besides_running_processes=True):
+            return self
+        base_runtime = self.published_runtime_state
+        base_projection = self.published_projection_state
+        if base_runtime is None or base_projection is None:
+            return None
+        runtime, projection = base_runtime, base_projection
+        settled = (
+            None if base_runtime.unsettled_work(besides_running_processes=True) else 0
+        )
+        for index, record in enumerate(self.journal):
+            runtime, projection = _apply_journal(runtime, projection, (record,))
+            if not runtime.unsettled_work(besides_running_processes=True):
+                settled = index + 1
+        if settled is None:
+            return None
+        return self.truncated_at(self.journal[settled].sequence)
 
     def restore_core_with_transitions(
         self, config: RustHarnessConfig
@@ -2533,9 +2917,9 @@ class StoredSession:
 
 
 class SessionLease:
-    # The on-disk lease format (seed byte, {id}.lock.json, .registry) is
-    # shared with the twin in vibe/core/session/session_lease.py; change
-    # both.
+    # The on-disk lease format (active/, {id}.lock, the .registry lock) is
+    # public: the Vibe app server reads it to tell which sessions a live
+    # process holds. Keep it stable, or change that reader with it.
 
     def __init__(self, root: Path, session_id: str) -> None:
         _validate_session_id(session_id)
@@ -2571,7 +2955,10 @@ class SessionLease:
                 _acquire_file_lock(file)
             except BlockingIOError as exc:
                 file.close()
-                raise HarnessSessionBusyError(self._session_id) from exc
+                raise HarnessSessionBusyError(
+                    self._session_id,
+                    process_id=_lease_holder_process_id(self._diagnostic_path),
+                ) from exc
             try:
                 diagnostic = {
                     "lease_version": 1,
@@ -2636,9 +3023,9 @@ def session_is_live(root: Path, session_id: str) -> bool:
 
     Lets a passive reader tell a crashed session (whose file lock the OS
     dropped on exit) from one that another app-server or CLI instance is
-    driving. Takes the lease non-blockingly and never removes the lock file —
-    at most it seeds an empty one — so it cannot disturb the owner; a missing
-    or unheld lock reports the session not live.
+    driving. Takes the lease non-blockingly and never writes or removes the
+    lock file, so it cannot disturb the owner; a missing or unheld lock
+    reports the session not live.
     """
     _validate_session_id(session_id)
     directory = root / "active"
@@ -2750,6 +3137,7 @@ class ProjectionTail:
     session_metadata: SessionMetadataV1
     before: str | None
     """Id of the newest entry older than the tail, or None when the tail is all of it."""
+    is_log: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -2774,6 +3162,8 @@ class _GenerationCacheKey:
     journal_path: Path
     journal_size: int
     journal_mtime_ns: int
+    log_names: tuple[str, ...] = ()
+    """A log session's logs: a new one makes the cached load stale."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -2796,6 +3186,13 @@ class _Chunk:
     sealed: bool
     body: bytes | None
     """Encoded contents, or none when the chunk was reused and never re-encoded."""
+    stored: StoredHistoryChunk | None = None
+    """The history chunk a lazy load left on disk; ``items`` is then empty."""
+
+    def contents(self) -> list[JsonValue]:
+        if self.stored is not None:
+            return cast(list[JsonValue], self.stored.items())
+        return self.items
 
 
 @dataclass(frozen=True, slots=True)
@@ -2867,10 +3264,32 @@ class _ChunkCache:
             self._size -= len(self._bodies.popitem(last=False)[1])
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryLoadPolicy:
+    # A load keeps at least this many of the newest entries in memory: the page
+    # clients read first, and where a turn adds its own. The older entries stay
+    # on disk, so this sets the memory a resumed session holds. Below the page
+    # clients read (500 entries), each page read rereads stored chunks.
+    loaded_tail_entries: int = 500
+
+    def __post_init__(self) -> None:
+        if self.loaded_tail_entries < 1:
+            raise ValueError("loaded_tail_entries must be at least 1")
+
+
 class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
     def __init__(
-        self, root: Path, session_id: str, *, lease: SessionLease | None = None
+        self,
+        root: Path,
+        session_id: str,
+        *,
+        lease: SessionLease | None = None,
+        on_cached: Callable[[HeldGeneration], None] | None = None,
+        history_policy: HistoryLoadPolicy | None = None,
     ) -> None:
+        """``on_cached`` is told each generation this store's writes leave in
+        its cache while it holds the lease, on the writing thread.
+        """
         _validate_session_id(session_id)
         if lease is not None and lease.path != SessionLease(root, session_id).path:
             raise ValueError("session lease belongs to another session")
@@ -2880,6 +3299,11 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         # Every writer holds the lease, so while this store holds it nothing else
         # can move the generation or journal its cache was read from.
         self._lease = lease
+        self._on_cached = on_cached
+        self._history_policy = history_policy or HistoryLoadPolicy()
+        self._announce_lock = Lock()
+        # Taken before ``_journal_capacity_lock`` wherever both are held.
+        self._publication_lock = RLock()
         self._journal_capacity_lock = RLock()
         self._journal_capacity_reservations: dict[str, int] = {}
         self._journal_reservation_owner: ContextVar[str | None] = ContextVar(
@@ -2896,6 +3320,9 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             None
         )
         self._chunk_cache = _ChunkCache()
+        self._history_index_enabled = True
+        self._indexed_chunks: set[str] = set()
+        self._tail_plan: tuple[tuple[str, ...], _ChunkPlan] | None = None
         self.last_publication = ChunkPublicationStats()
         self.last_load_bytes = 0
 
@@ -2910,7 +3337,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         if self.session_root.exists():
             shutil.rmtree(self.session_root)
 
-    def write_generation(  # noqa: PLR0914, PLR0915 - one cohesive generation write
+    def write_generation(
         self,
         *,
         checkpoint: dict[str, JsonValue],
@@ -2919,6 +3346,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         core_action_ids: frozenset[str] | None = None,
     ) -> GenerationManifestV1:
         _reject_symlink_components(self.root, self.session_root)
+        self._refuse_log_write()
         sequence = runtime_state.snapshot_sequence
         if runtime_state.session_id != self.session_id:
             raise ValueError("runtime state belongs to another session")
@@ -2946,7 +3374,37 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         _reject_symlink_components(self.session_root, journal_root)
         generation = _next_generation(generation_root, sequence)
         final_dir = generation_root / generation
-        self._invalidate_cache()
+        # Reads keep the warm generation until the new one replaces it: under the
+        # lease, a read without it is a full load from disk on the event loop.
+        # Appends wait instead, so none lands in the journal this supersedes.
+        with self._publication_lock:
+            try:
+                return self._publish_generation(
+                    checkpoint=checkpoint,
+                    runtime_state=runtime_state,
+                    projection_state=projection_state,
+                    sequence=sequence,
+                    generation=generation,
+                    generation_root=generation_root,
+                    journal_root=journal_root,
+                    final_dir=final_dir,
+                )
+            except BaseException:
+                self._invalidate_cache()
+                raise
+
+    def _publish_generation(  # noqa: PLR0914 - one cohesive generation write
+        self,
+        *,
+        checkpoint: dict[str, JsonValue],
+        runtime_state: RuntimeStateV3,
+        projection_state: ProjectionStateV1,
+        sequence: int,
+        generation: str,
+        generation_root: Path,
+        journal_root: Path,
+        final_dir: Path,
+    ) -> GenerationManifestV1:
         self.session_root.mkdir(
             mode=PRIVATE_DIRECTORY_MODE, parents=True, exist_ok=True
         )
@@ -2979,7 +3437,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 runtime_state
             )
             checkpoint_plan = self._plan_transcript("checkpoint", checkpoint_transcript)
-            projection_plan = self._plan_transcript("projection", projection_transcript)
+            projection_plan = self._plan_projection(projection_transcript)
             capability_plan = self._plan_transcript("capabilities", capability_catalog)
             chunk_stats = sum(
                 (
@@ -2989,6 +3447,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 ChunkPublicationStats(),
             )
             _fsync_directory(chunk_root)
+            self._index_sealed_chunks(projection_plan)
 
             checkpoint_record = _write_generation_record(
                 staging,
@@ -3077,12 +3536,6 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             if plan is not None:
                 self._chunk_plans[key] = plan
         self.last_publication = chunk_stats
-        _discard_superseded(generation_root, journal_root)
-        if chunk_stats.sealed:
-            # Sweeping every publication would cost the pool's size per turn.
-            # Sealing happens once per chunk of transcript growth, and between
-            # sweeps the garbage is one superseded open tail per publication.
-            _collect_chunks(self.session_root, generation_root)
         self._prime_cache(
             manifest=manifest,
             checkpoint=checkpoint,
@@ -3105,6 +3558,17 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             journal_path=journal_path,
             store_format_minor=written_minor,
         )
+        # After priming: a held lazy generation still names the chunks this sweeps.
+        _discard_superseded(generation_root, journal_root)
+        if chunk_stats.sealed:
+            # Sweeping every publication would cost the pool's size per turn.
+            # Sealing happens once per chunk of transcript growth, and between
+            # sweeps the garbage is one superseded open tail per publication.
+            _collect_chunks(
+                self.session_root,
+                generation_root,
+                skeletons=self._history_index_enabled,
+            )
         return manifest
 
     def _detach_capability_catalog(
@@ -3139,6 +3603,177 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             self._serialized_catalog = serialized
         return serialized[1]
 
+    def _plan_projection(self, history: list[JsonValue] | HistoryEntries) -> _ChunkPlan:
+        """Chunk the history, keeping a lazily loaded prefix as the chunks it is."""
+        if not isinstance(history, HistoryEntries) or not history.prefix:
+            plan = self._plan_transcript(
+                "projection", cast(list[JsonValue], list(history))
+            )
+            assert plan is not None
+            return plan
+        prefix = history.prefix
+        digests = tuple(chunk.sha256 for chunk in prefix)
+        previous = self._tail_plan
+        tail_plan = _plan_chunks(
+            cast(list[JsonValue], history.tail),
+            previous[1] if previous is not None and previous[0] == digests else None,
+        )
+        self._tail_plan = (digests, tail_plan)
+        return _ChunkPlan(
+            chunks=tuple(
+                _Chunk(
+                    items=[], sha256=chunk.sha256, sealed=True, body=None, stored=chunk
+                )
+                for chunk in prefix
+            )
+            + tail_plan.chunks
+        )
+
+    def _index_sealed_chunks(self, plan: _ChunkPlan | None) -> None:
+        """Save the skeleton of each sealed history chunk that has none yet."""
+        if plan is None or not self._history_index_enabled:
+            return
+        index_root = self.session_root / _HISTORY_INDEX_DIRNAME
+        for chunk in plan.chunks:
+            if not chunk.sealed or chunk.sha256 in self._indexed_chunks:
+                continue
+            skeleton = (
+                chunk.stored.skeleton
+                if chunk.stored is not None
+                else tuple(
+                    entry_skeleton(cast(JsonObject, item)) for item in chunk.items
+                )
+            )
+            try:
+                _write_chunk_skeleton(index_root, chunk.sha256, skeleton)
+            except OSError:
+                # The index only saves reads; a later publication retries.
+                logger.debug("History index chunk write failed", exc_info=True)
+                continue
+            self._indexed_chunks.add(chunk.sha256)
+
+    def _history_split(
+        self,
+        generation_dir: Path,
+        manifest: GenerationManifestV1,
+        read: _ReadBytes,
+        *,
+        journal_empty: bool | None = None,
+    ) -> tuple[tuple[StoredHistoryChunk, ...], tuple[str, ...]] | None:
+        """The leading history chunks a load can leave on disk, and the rest.
+
+        Only when the recovery journal is empty, so the folded history is the
+        published one, and only chunks whose skeleton is saved. At least
+        the history policy's ``loaded_tail_entries`` newest entries stay to be read.
+        """
+        digests = manifest.projection_state.chunks
+        if not self._history_index_enabled or not digests:
+            return None
+        if journal_empty is None:
+            journal_path = self.session_root / manifest.recovery_journal_segment.path
+            _reject_symlink_components(self.session_root, journal_path)
+            journal_empty = not os.lstat(journal_path).st_size
+        if not journal_empty:
+            return None
+        index_root = self.session_root / _HISTORY_INDEX_DIRNAME
+        skeletons: list[tuple[EntrySkeleton, ...]] = []
+        # The newest chunk is the open one, which has no skeleton.
+        for digest in digests[:-1]:
+            loaded = _read_chunk_skeleton(index_root, digest)
+            if loaded is None:
+                break
+            skeleton, size = loaded
+            read.count += size
+            skeletons.append(skeleton)
+        if not skeletons:
+            return None
+        tail_entries = 0
+        while skeletons and tail_entries < self._history_policy.loaded_tail_entries:
+            tail_entries += len(skeletons.pop())
+        if not skeletons:
+            return None
+        reader = self._stored_chunk_reader()
+
+        def on_mismatch(digest: str) -> None:
+            with suppress(OSError):
+                (index_root / f"{digest}.json").unlink()
+            self._indexed_chunks.discard(digest)
+            raise HarnessInvalidSessionStoreError(
+                self.session_id,
+                "Older session history does not match its index; reopen the session",
+            )
+
+        prefix = tuple(
+            StoredHistoryChunk(
+                sha256=digest, skeleton=skeleton, reader=reader, on_mismatch=on_mismatch
+            )
+            for digest, skeleton in zip(digests, skeletons, strict=False)
+        )
+        self._indexed_chunks.update(chunk.sha256 for chunk in prefix)
+        return prefix, digests[len(prefix) :]
+
+    def _index_read_chunk(
+        self, digest: str, body: bytes, items: list[JsonValue]
+    ) -> None:
+        """Save the skeleton of a sealed history chunk a load read whole.
+
+        A session no build with the index has written gets one as it is read,
+        so its next load can leave its older history on disk.
+        """
+        if (
+            not self._history_index_enabled
+            or digest in self._indexed_chunks
+            or not _is_sealed_chunk_body(body)
+        ):
+            return
+        try:
+            _write_chunk_skeleton(
+                self.session_root / _HISTORY_INDEX_DIRNAME,
+                digest,
+                tuple(entry_skeleton(cast(JsonObject, item)) for item in items),
+            )
+        except (OSError, ValueError):
+            logger.debug("History index chunk write failed", exc_info=True)
+            return
+        self._indexed_chunks.add(digest)
+
+    def _stored_chunk_reader(self) -> Callable[[str], list[JsonObject]]:
+        chunk_root = self.session_root / _CHUNKS_DIRNAME
+
+        def read_chunk(digest: str) -> list[JsonObject]:
+            try:
+                with self._cache_lock:
+                    body = self._chunk_cache.read(chunk_root, digest)
+            except FileNotFoundError as exc:
+                # A later generation no longer names the chunk: this history is
+                # stale, and only a new load can answer.
+                raise HarnessInvalidSessionStoreError(
+                    self.session_id,
+                    "Older session history changed since it was loaded; reopen the session",
+                ) from exc
+            _log_disk_read(self.session_id, "chunk", len(body))
+            items = json.loads(body)
+            if not isinstance(items, list) or not all(
+                isinstance(item, dict) for item in items
+            ):
+                raise ValueError(f"stored chunk is not a history run: {digest}")
+            return cast(list[JsonObject], items)
+
+        return read_chunk
+
+    def load_full_for_runtime(self) -> StoredSession:
+        """``load``, with every history entry read into memory.
+
+        For the few callers that must hand the whole history to code that
+        cannot take it lazily; every other caller uses ``load``.
+        ``test_vibe_resume_cost`` lists the callers allowed here.
+        """
+        stored = self.load()
+        entries = stored.projection_state.snapshot.history.entries
+        if not isinstance(entries, HistoryEntries):
+            return stored
+        return stored.with_history(entries.materialized())
+
     def _plan_transcript(
         self, key: str, transcript: list[JsonValue] | None
     ) -> _ChunkPlan | None:
@@ -3147,6 +3782,9 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         return _plan_chunks(transcript, self._chunk_plans.get(key))
 
     def load(self) -> StoredSession:
+        held = self.held_session_unlocked()
+        if held is not None:
+            return held
         try:
             with self._cache_lock:
                 cached = self._valid_cached_session()
@@ -3164,6 +3802,18 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 self.session_id, f"Invalid Unified session store: {exc}"
             ) from exc
 
+    def held_session_unlocked(self) -> StoredSession | None:
+        """The cached load while the lease is held, else None; ``load``'s
+        answer without taking its lock, for reads on every request. Safe
+        without the lock: ``_cache`` is only ever replaced whole, and while the
+        lease is held ``load`` returns that same object. Use ``held_generation``
+        where the load and its on-disk identity must be read together.
+        """
+        cached = self._cache
+        if cached is None or not self._lease_held():
+            return None
+        return cached.session
+
     def held_generation(self) -> HeldGeneration | None:
         """The cached load, without reading the filesystem: while the lease is
         held nothing else writes the store. Load and identity are read under one
@@ -3171,7 +3821,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         """
         with self._cache_lock:
             cached = self._cache
-            if cached is None or self._lease is None or not self._lease.held:
+            if cached is None or not self._lease_held():
                 return None
             key = cached.key
             return HeldGeneration(
@@ -3184,10 +3834,13 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 journal_mtime_ns=key.journal_mtime_ns,
             )
 
+    def _lease_held(self) -> bool:
+        return self._lease is not None and self._lease.held
+
     def _valid_cached_session(self) -> StoredSession | None:
         cached = self._cache
         if cached is not None and (
-            (self._lease is not None and self._lease.held)
+            self._lease_held()
             or self._read_cache_key(cached.key.journal_path) == cached.key
         ):
             return cached.session
@@ -3211,14 +3864,15 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                         cached.projection_state.snapshot.history.entries,
                         entries,
                         cached.runtime_state.session_metadata,
+                        is_log=cached.is_log,
                     )
                 tail = self._tail_cache
                 if (
                     tail is not None
-                    and tail.entries == entries
+                    and tail.entries >= entries
                     and self._read_cache_key(tail.key.journal_path) == tail.key
                 ):
-                    return tail.tail
+                    return _narrowed_tail(tail.tail, entries)
                 self._tail_cache = None
                 read = self._read_projection_tail(entries)
                 if read is None:
@@ -3230,7 +3884,22 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             logger.debug("Projection tail read fell back to a full load", exc_info=True)
             return None
 
-    def _read_projection_tail(self, entries: int) -> tuple[_CachedTail, int] | None:  # noqa: PLR0914 - one cohesive partial load
+    def _read_projection_tail(self, entries: int) -> tuple[_CachedTail, int] | None:
+        read = _ReadBytes()
+        try:
+            tail = self._read_tail_documents(entries, read)
+        except BaseException as exc:
+            _log_disk_read(self.session_id, "tail", read.count, exc)
+            raise
+        if tail is None:
+            _log_disk_read(self.session_id, "tail", read.count, "declined")
+            return None
+        _log_disk_read(self.session_id, "tail", tail[1])
+        return tail
+
+    def _read_tail_documents(  # noqa: PLR0914 - one cohesive partial load
+        self, entries: int, read: _ReadBytes
+    ) -> tuple[_CachedTail, int] | None:
         _reject_symlink_components(self.root, self.session_root)
         current_value, current_canonical = _read_document_bytes(
             self.session_root / "CURRENT"
@@ -3238,6 +3907,8 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         newer_minor = CurrentPointerV1.newer_minor(current_value)
         if newer_minor is not None:
             raise HarnessStoreRequiresNewerReaderError(self.session_id, newer_minor)
+        if LogPointerV1.describes(current_value):
+            return None
         current = CurrentPointerV1.model_validate(current_value)
         if current.session_id != self.session_id:
             raise ValueError("CURRENT names another session")
@@ -3264,7 +3935,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         if journal_stat.st_size:
             return None
 
-        runtime_value, loaded_bytes = _read_referenced_document(
+        runtime_value, read.count = _read_referenced_document(
             generation_dir, manifest.runtime_state
         )
         if not isinstance(runtime_value, dict):
@@ -3282,7 +3953,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         projection_value, document_bytes = _read_referenced_document(
             generation_dir, manifest.projection_state
         )
-        loaded_bytes += document_bytes
+        read.count += document_bytes
         if manifest.projection_state.chunks is not None:
             # One entry past the page names the cursor of the history before it.
             history, chunk_bytes = _read_trailing_chunks(
@@ -3292,7 +3963,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 self._chunk_cache,
             )
             _attach_transcript(projection_value, _PROJECTION_HISTORY_PATH, history)
-            loaded_bytes += chunk_bytes
+            read.count += chunk_bytes
         if isinstance(projection_value, dict):
             # The tail carries no Session API facts (``_projection_tail``): they
             # are read against the whole saved history, which a tail lacks.
@@ -3311,7 +3982,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         tail = _projection_tail(
             projection, projection.snapshot.history.entries, entries, session_metadata
         )
-        return _CachedTail(key=key, entries=entries, tail=tail), loaded_bytes
+        return _CachedTail(key=key, entries=entries, tail=tail), read.count
 
     def _load_current(self) -> tuple[StoredSession, _GenerationCacheKey, int]:
         pointer = self._current_bytes()
@@ -3347,6 +4018,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 return
             if self._read_cache_key(cached.key.journal_path) == cached.key:
                 self._cache = cached
+                self.last_load_bytes = source.last_load_bytes
 
     def _prime_cache(
         self,
@@ -3375,6 +4047,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             key = self._read_cache_key(journal_path)
         except (OSError, ValueError):
             # Anything found here, `load` finds too, and reports it the usual way.
+            self._invalidate_cache()
             return
         if (
             not settled
@@ -3382,8 +4055,10 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             or key.current != current
             or key.journal_size != 0
         ):
+            self._invalidate_cache()
             return
         with self._cache_lock:
+            self._tail_cache = None
             self._cache = _CachedGeneration(
                 key=key,
                 session=StoredSession(
@@ -3397,6 +4072,17 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                     published_projection_state=projection_state,
                 ),
             )
+        self._announce_cached()
+
+    def _announce_cached(self) -> None:
+        if self._on_cached is None:
+            return
+        # Read under the lock that orders announcements, so the last one
+        # always carries the newest cached generation.
+        with self._announce_lock:
+            held = self.held_generation()
+            if held is not None:
+                self._on_cached(held)
 
     def _read_cache_key(self, journal_path: Path) -> _GenerationCacheKey | None:
         # A hit skips the checks a full load runs, so a store directory swapped for a
@@ -3414,20 +4100,44 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             journal_path=journal_path,
             journal_size=stat.st_size,
             journal_mtime_ns=stat.st_mtime_ns,
+            log_names=(
+                self._log_names()
+                if journal_path.parent.name == _session_log.LOGS_DIRNAME
+                else ()
+            ),
         )
+
+    def _log_names(self) -> tuple[str, ...]:
+        return tuple(log.path.name for log in _session_log.log_files(self.session_root))
 
     def _reject_linked_store(self, journal_path: Path) -> None:
         _reject_symlink_components(self.root, self.session_root)
         _reject_symlink(self.session_root / "generations")
         _reject_symlink_components(self.session_root, journal_path)
 
-    def _load(self) -> tuple[StoredSession, _GenerationCacheKey, int]:  # noqa: PLR0914, PLR0915 - one cohesive generation load
+    def _load(self) -> tuple[StoredSession, _GenerationCacheKey, int]:
+        read = _ReadBytes()
+        try:
+            loaded = self._read_generation(read)
+        except BaseException as exc:
+            _log_disk_read(
+                self.session_id, "lazy" if read.lazy else "full", read.count, exc
+            )
+            raise
+        _log_disk_read(self.session_id, "lazy" if read.lazy else "full", loaded[2])
+        return loaded
+
+    def _read_generation(  # noqa: PLR0914 - one cohesive generation load
+        self, read: _ReadBytes
+    ) -> tuple[StoredSession, _GenerationCacheKey, int]:
         _reject_symlink_components(self.root, self.session_root)
         current_path = self.session_root / "CURRENT"
         current_value, current_canonical = _read_document_bytes(current_path)
         newer_minor = CurrentPointerV1.newer_minor(current_value)
         if newer_minor is not None:
             raise HarnessStoreRequiresNewerReaderError(self.session_id, newer_minor)
+        if LogPointerV1.describes(current_value):
+            return self._read_log(read, current_value, current_canonical)
         current = CurrentPointerV1.model_validate(current_value)
         if current.session_id != self.session_id:
             raise ValueError("CURRENT names another session")
@@ -3445,62 +4155,9 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         ):
             raise ValueError("CURRENT and manifest disagree")
 
-        chunk_root = self.session_root / _CHUNKS_DIRNAME
-        checkpoint_value, loaded_bytes = _read_referenced_document(
-            generation_dir, manifest.checkpoint
+        checkpoint, runtime_state, projection_state, unreadable_sparse_history = (
+            self._read_published(generation_dir, manifest, read)
         )
-        checkpoint = cast(dict[str, JsonValue], checkpoint_value)
-        if (
-            checkpoint.get("checkpoint_version")
-            != manifest.checkpoint.checkpoint_version
-        ):
-            raise ValueError("Core checkpoint version mismatch")
-        if manifest.checkpoint.chunks is not None:
-            messages, chunk_bytes = _read_chunked_transcript(
-                chunk_root, manifest.checkpoint.chunks, self._chunk_cache
-            )
-            _attach_transcript(checkpoint, _CHECKPOINT_MESSAGES_PATH, messages)
-            loaded_bytes += chunk_bytes
-        runtime_state_value, document_bytes = _read_referenced_document(
-            generation_dir, manifest.runtime_state
-        )
-        loaded_bytes += document_bytes
-        if manifest.runtime_state.chunks is not None:
-            catalog, chunk_bytes = _read_chunked_transcript(
-                chunk_root, manifest.runtime_state.chunks, self._chunk_cache
-            )
-            _attach_pooled_value(runtime_state_value, _CAPABILITY_CATALOG_KEY, catalog)
-            loaded_bytes += chunk_bytes
-        projection_value, document_bytes = _read_referenced_document(
-            generation_dir, manifest.projection_state
-        )
-        loaded_bytes += document_bytes
-        if manifest.projection_state.chunks is not None:
-            history, chunk_bytes = _read_chunked_transcript(
-                chunk_root, manifest.projection_state.chunks, self._chunk_cache
-            )
-            _attach_transcript(projection_value, _PROJECTION_HISTORY_PATH, history)
-            loaded_bytes += chunk_bytes
-        # One warning per load, however many records dropped their positions.
-        unreadable_sparse_history: set[str] = set()
-        projection_state = ProjectionStateV1.model_validate(
-            projection_value,
-            context={_UNREADABLE_SPARSE_HISTORY_KEY: unreadable_sparse_history},
-        )
-        runtime_state = _load_runtime_state(runtime_state_value, projection_state)
-        # No read of interop-export.json: a generation written before minor 3 still
-        # carries one, and `StoredSession.interop_export` derives the same value from
-        # the checkpoint it was written from.
-        if runtime_state.session_id != self.session_id:
-            raise ValueError("runtime state belongs to another session")
-        if projection_state.session_id != self.session_id:
-            raise ValueError("projection state belongs to another session")
-        if runtime_state.snapshot_sequence != manifest.snapshot_sequence:
-            raise ValueError("runtime state sequence does not match manifest")
-        if projection_state.snapshot_sequence != manifest.snapshot_sequence:
-            raise ValueError("projection state sequence does not match manifest")
-        if runtime_state.quiescent != (manifest.execution_state == "quiescent"):
-            raise ValueError("execution state does not match Runtime recovery state")
 
         journal_path = self.session_root / manifest.recovery_journal_segment.path
         _reject_symlink_components(self.session_root, journal_path)
@@ -3533,7 +4190,218 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             journal_size=journal_stat.st_size,
             journal_mtime_ns=journal_stat.st_mtime_ns,
         )
-        return session, key, loaded_bytes + journal_stat.st_size
+        read.count += journal_stat.st_size
+        return session, key, read.count
+
+    def _read_published(  # noqa: PLR0914 - one cohesive document load
+        self,
+        generation_dir: Path,
+        manifest: GenerationManifestV1,
+        read: _ReadBytes,
+        *,
+        journal_empty: bool | None = None,
+    ) -> tuple[dict[str, JsonValue], RuntimeStateV3, ProjectionStateV1, set[str]]:
+        chunk_root = self.session_root / _CHUNKS_DIRNAME
+        checkpoint_value, read.count = _read_referenced_document(
+            generation_dir, manifest.checkpoint
+        )
+        checkpoint = cast(dict[str, JsonValue], checkpoint_value)
+        if (
+            checkpoint.get("checkpoint_version")
+            != manifest.checkpoint.checkpoint_version
+        ):
+            raise ValueError("Core checkpoint version mismatch")
+        if manifest.checkpoint.chunks is not None:
+            messages, chunk_bytes = _read_chunked_transcript(
+                chunk_root, manifest.checkpoint.chunks, self._chunk_cache
+            )
+            _attach_transcript(checkpoint, _CHECKPOINT_MESSAGES_PATH, messages)
+            read.count += chunk_bytes
+        runtime_state_value, document_bytes = _read_referenced_document(
+            generation_dir, manifest.runtime_state
+        )
+        read.count += document_bytes
+        if manifest.runtime_state.chunks is not None:
+            catalog, chunk_bytes = _read_chunked_transcript(
+                chunk_root, manifest.runtime_state.chunks, self._chunk_cache
+            )
+            _attach_pooled_value(runtime_state_value, _CAPABILITY_CATALOG_KEY, catalog)
+            read.count += chunk_bytes
+        projection_value, document_bytes = _read_referenced_document(
+            generation_dir, manifest.projection_state
+        )
+        read.count += document_bytes
+        stored_prefix: tuple[StoredHistoryChunk, ...] = ()
+        if manifest.projection_state.chunks is not None:
+            split = self._history_split(
+                generation_dir, manifest, read, journal_empty=journal_empty
+            )
+            if split is not None:
+                stored_prefix, tail_digests = split
+                read.lazy = True
+            else:
+                tail_digests = manifest.projection_state.chunks
+            history, chunk_bytes = _read_chunked_transcript(
+                chunk_root, tail_digests, self._chunk_cache, self._index_read_chunk
+            )
+            _attach_transcript(projection_value, _PROJECTION_HISTORY_PATH, history)
+            read.count += chunk_bytes
+        # One warning per load, however many records dropped their positions.
+        unreadable_sparse_history: set[str] = set()
+        projection_state = _validated_projection(
+            projection_value, stored_prefix, unreadable_sparse_history
+        )
+        runtime_state = _load_runtime_state(runtime_state_value, projection_state)
+        # No read of interop-export.json: a generation written before minor 3 still
+        # carries one, and `StoredSession.interop_export` derives the same value from
+        # the checkpoint it was written from.
+        if runtime_state.session_id != self.session_id:
+            raise ValueError("runtime state belongs to another session")
+        if projection_state.session_id != self.session_id:
+            raise ValueError("projection state belongs to another session")
+        if runtime_state.snapshot_sequence != manifest.snapshot_sequence:
+            raise ValueError("runtime state sequence does not match manifest")
+        if projection_state.snapshot_sequence != manifest.snapshot_sequence:
+            raise ValueError("projection state sequence does not match manifest")
+        if runtime_state.quiescent != (manifest.execution_state == "quiescent"):
+            raise ValueError("execution state does not match Runtime recovery state")
+
+        return checkpoint, runtime_state, projection_state, unreadable_sparse_history
+
+    def _read_log(
+        self, read: _ReadBytes, current_value: JsonValue, current_canonical: bytes
+    ) -> tuple[StoredSession, _GenerationCacheKey, int]:
+        """Load the newest log's newest checkpoint and replay the records after it.
+
+        A writer puts a checkpoint's documents and chunks on disk before its
+        line, and publishes a log only once its first checkpoint is there, so
+        anything missing is damage, as a missing record is.
+        """
+        pointer = LogPointerV1.model_validate(current_value)
+        if pointer.session_id != self.session_id:
+            raise ValueError("CURRENT names another session")
+        logs = _session_log.log_files(self.session_root)
+        if not logs:
+            raise ValueError("session log is missing")
+        log = logs[-1]
+        session, log_stat, log_bytes = self._read_log_file(log.path, read, pointer)
+        key = _GenerationCacheKey(
+            current=current_canonical + b"\n",
+            journal_path=log.path,
+            journal_size=log_stat.st_size,
+            journal_mtime_ns=log_stat.st_mtime_ns,
+            log_names=tuple(file.path.name for file in logs),
+        )
+        read.count += log_bytes
+        return session, key, read.count
+
+    def _read_log_file(  # noqa: PLR0914 - one cohesive log load
+        self, path: Path, read: _ReadBytes, pointer: LogPointerV1
+    ) -> tuple[StoredSession, os.stat_result, int]:
+        _reject_symlink_components(self.session_root, path)
+        # Sampled first, as a journal is: an append in between only makes the
+        # cached load look stale.
+        log_stat = os.lstat(path)
+        end = _session_log.committed_length(path)
+        log_bytes = 0
+        unreadable_sparse_history: set[str] = set()
+        suffix: list[JournalRecordV1] = []
+        newer_sequence: int | None = None
+        for line in _session_log.reverse_lines(path, end):
+            log_bytes += len(line.data) + 1
+            record = self._parse_log_record(
+                line, pointer.store_format_minor, unreadable_sparse_history
+            )
+            if record is None:
+                continue
+            if newer_sequence is not None and record.sequence != newer_sequence - 1:
+                raise ValueError("session log sequence gap")
+            newer_sequence = record.sequence
+            if isinstance(record, LogHeaderRecordV1):
+                raise ValueError("session log has no checkpoint")
+            if isinstance(record, LogCheckpointRecordV1):
+                manifest = _log_checkpoint_manifest(self.session_id, record)
+                checkpoint, runtime_state, projection_state, unreadable = (
+                    self._read_published(
+                        self.session_root / _DOCUMENTS_DIRNAME,
+                        manifest,
+                        read,
+                        # Replay of the records after it works on a lazy history.
+                        journal_empty=True,
+                    )
+                )
+                break
+            if record.type in _PAYLOAD_TYPES:
+                suffix.append(cast(JournalRecordV1, record))
+        else:
+            raise ValueError("session log has no checkpoint")
+        unreadable_sparse_history |= unreadable
+        _warn_unreadable_sparse_positions(self.session_id, unreadable_sparse_history)
+        journal = tuple(reversed(suffix))
+        effective_runtime, effective_projection = _apply_journal(
+            runtime_state, projection_state, journal
+        )
+        session = StoredSession(
+            manifest=manifest,
+            checkpoint=checkpoint,
+            runtime_state=effective_runtime,
+            projection_state=effective_projection,
+            journal=journal,
+            store_format_minor=pointer.store_format_minor,
+            published_runtime_state=runtime_state,
+            published_projection_state=projection_state,
+            is_log=True,
+        )
+        return session, log_stat, log_bytes
+
+    def _parse_log_record(
+        self,
+        line: _session_log.LogLine,
+        minor: int,
+        unreadable_sparse_history: set[str],
+    ) -> _LogRecord | None:
+        raw = line.data
+        # A line without its own digest is a torn write a later writer ended:
+        # never a committed record. A record lost in between shows as a
+        # sequence gap; only the newest record can be lost unseen.
+        if _journal_record_digest(raw) is None:
+            logger.warning(
+                "Unified session log skipped an unreadable line",
+                extra={"session_id": self.session_id, "offset": line.offset},
+            )
+            return None
+        try:
+            return _LOG_RECORD_ADAPTER.validate_json(
+                raw, context={_UNREADABLE_SPARSE_HISTORY_KEY: unreadable_sparse_history}
+            )
+        except ValidationError as exc:
+            value = json.loads(raw)
+            record_type = value.get("type") if isinstance(value, dict) else None
+            if isinstance(record_type, str) and record_type not in _LOG_RECORD_TYPES:
+                raise HarnessStoreRequiresNewerReaderError(
+                    self.session_id, minor
+                ) from exc
+            raise ValueError(f"invalid session log record at {line.offset}") from exc
+
+    @property
+    def is_log(self) -> bool:
+        """Whether a newer build keeps this session as a log."""
+        try:
+            current = json.loads((self.session_root / "CURRENT").read_bytes())
+        except (OSError, ValueError):
+            return False
+        return LogPointerV1.describes(current)
+
+    def _refuse_log_write(self, stored: StoredSession | None = None) -> None:
+        # A writer starts or migrates a log only while it holds the session's
+        # lease, so while this store holds it the held load decides; without
+        # either, the pointer on disk does, since a cached load can predate
+        # that change.
+        if stored is None:
+            stored = self.held_session_unlocked()
+        is_log = stored.is_log if stored is not None else self.is_log
+        if is_log:
+            raise HarnessStoreRequiresNewerWriterError(self.session_id)
 
     def repair_diverged_generation(
         self, config: RustHarnessConfig, sequence: int
@@ -3553,6 +4421,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         generation is still the session, and it has to stay loadable.
         """
         stored = self.load()
+        self._refuse_log_write(stored)
         truncated = stored.truncated_at(sequence)
         core, transitions = truncated.restore_core_with_transitions(config)
         try:
@@ -3645,7 +4514,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             )
 
     def append_record(self, record_type: str, payload: _StoredModel) -> JournalRecordV1:
-        with self._journal_capacity_lock:
+        with self._publication_lock, self._journal_capacity_lock:
             return self._append_record_locked(record_type, payload)
 
     def _append_record_locked(
@@ -3655,6 +4524,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         if expected_type is None or not isinstance(payload, expected_type):
             raise TypeError(f"invalid payload for recovery record {record_type!r}")
         stored = self.load()
+        self._refuse_log_write(stored)
         previous = stored.journal[-1] if stored.journal else None
         sequence = (
             previous.sequence + 1
@@ -3691,7 +4561,8 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         written = _append_journal_record(
             journal_path, data, protected_bytes=protected_bytes
         )
-        self._extend_cache(stored, record, journal_path, written)
+        if self._extend_cache(stored, record, journal_path, written):
+            self._announce_cached()
         if owner is not None and owner in self._journal_capacity_reservations:
             self._journal_capacity_reservations[owner] = max(0, owner_bytes - written)
         return record
@@ -3702,7 +4573,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         record: JournalRecordV1,
         journal_path: Path,
         written: int,
-    ) -> None:
+    ) -> bool:
         """Fold a freshly appended record into the cached generation.
 
         ``_apply_journal`` is a left fold, so folding one record over the cached
@@ -3713,19 +4584,19 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         with self._cache_lock:
             cached = self._cache
             if cached is None or cached.session is not stored:
-                return
+                return False
             try:
                 stat = os.lstat(journal_path)
             except OSError:
                 self._cache = None
-                return
+                return False
             # Anything other than exactly our own bytes landing on the segment
             # means another writer raced us; fall back to a full reload.
             if cached.key.journal_path != journal_path or (
                 stat.st_size != cached.key.journal_size + written
             ):
                 self._cache = None
-                return
+                return False
             try:
                 runtime_state, projection_state = _apply_journal(
                     stored.runtime_state, stored.projection_state, (record,)
@@ -3734,7 +4605,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                 # The record is already durable; let the next full load surface
                 # whatever it rejects, exactly as it would without a cache.
                 self._cache = None
-                return
+                return False
             self._cache = _CachedGeneration(
                 key=_GenerationCacheKey(
                     current=cached.key.current,
@@ -3753,6 +4624,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
                     published_projection_state=stored.published_projection_state,
                 ),
             )
+        return True
 
     def journal_bytes(self) -> int:
         stored = self.load()
@@ -3978,6 +4850,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
         if pending is not None:
             return pending.client_command_id
         stored = self.load()
+        self._refuse_log_write(stored)
         previous = stored.journal[-1] if stored.journal else None
         sequence = (
             previous.sequence + 1
@@ -4408,7 +5281,7 @@ class UnifiedSessionStore:  # noqa: PLR0904 - cohesive session store surface
             state="failed" if failed else "resolved",
             result=result,
         )
-        with self._journal_capacity_lock:
+        with self._publication_lock, self._journal_capacity_lock:
             callback = next(
                 (
                     item
@@ -4610,6 +5483,13 @@ def committed_history_from_checkpoint(
     stored beside it. Deriving it here is what lets a generation stop carrying a
     second copy of the whole conversation.
     """
+    return committed_history(source, history_from_checkpoint(checkpoint))
+
+
+def history_from_checkpoint(
+    checkpoint: dict[str, JsonValue],
+) -> list[InteropHistoryMessageV1]:
+    """The interop history of a checkpoint, one message per context message."""
     normalized: list[JsonValue] = []
     for item in checkpoint_messages(checkpoint):
         if not isinstance(item, dict):
@@ -4632,9 +5512,7 @@ def committed_history_from_checkpoint(
                 for part in cast(list[JsonValue], raw_parts)
             ]
         normalized.append(cast(JsonValue, message))
-    return committed_history(
-        source, _INTEROP_HISTORY_ADAPTER.validate_python(normalized)
-    )
+    return _INTEROP_HISTORY_ADAPTER.validate_python(normalized)
 
 
 def canonical_json(value: JsonValue) -> bytes:
@@ -6140,7 +7018,7 @@ def _detach_transcript(
 
 def _detach_projection_history(
     projection_state: ProjectionStateV1,
-) -> tuple[dict[str, JsonValue], list[JsonValue]]:
+) -> tuple[dict[str, JsonValue], list[JsonValue] | HistoryEntries]:
     """Split the projection into its envelope and its history, without dumping the history.
 
     Dumping the whole model would re-serialise every entry on every publication, which
@@ -6159,9 +7037,10 @@ def _detach_projection_history(
     envelope = cast(
         dict[str, JsonValue], envelope_state.model_dump(mode="json", by_alias=True)
     )
-    return envelope, cast(
-        list[JsonValue], list(projection_state.snapshot.history.entries)
-    )
+    entries = projection_state.snapshot.history.entries
+    if isinstance(entries, HistoryEntries):
+        return envelope, entries
+    return envelope, cast(list[JsonValue], list(entries))
 
 
 def _attach_transcript(
@@ -6190,12 +7069,18 @@ def _plan_chunks(items: list[JsonValue], previous: _ChunkPlan | None) -> _ChunkP
         for chunk in previous.chunks:
             if not chunk.sealed:
                 break
-            end = start + len(chunk.items)
-            if end > len(items) or items[start:end] != chunk.items:
+            contents = chunk.contents()
+            end = start + len(contents)
+            if end > len(items) or items[start:end] != contents:
                 break
             reused.append(chunk)
             start = end
     return _ChunkPlan(chunks=tuple(reused) + tuple(_split_chunks(items[start:])))
+
+
+def _seals_at(size: int) -> bool:
+    """Whether a chunk whose items' encodings plus one byte each total ``size`` is sealed."""
+    return size >= _CHUNK_TARGET_BYTES
 
 
 def _split_chunks(items: list[JsonValue]) -> Iterator[_Chunk]:
@@ -6207,7 +7092,7 @@ def _split_chunks(items: list[JsonValue]) -> Iterator[_Chunk]:
         pending.append(item)
         encoded.append(body)
         size += len(body) + 1
-        if size >= _CHUNK_TARGET_BYTES:
+        if _seals_at(size):
             yield _seal_chunk(pending, encoded, sealed=True)
             pending, encoded, size = [], [], 0
     if pending:
@@ -6245,7 +7130,9 @@ def _write_chunks(chunk_root: Path, plan: _ChunkPlan | None) -> ChunkPublication
         if body is None:
             # A reused chunk whose file a concurrent collection removed. Rebuild
             # it rather than publish a manifest naming a chunk that is not there.
-            body = _encode_chunk_body([canonical_json(item) for item in chunk.items])
+            body = _encode_chunk_body([
+                canonical_json(item) for item in chunk.contents()
+            ])
             if _sha256(body) != chunk.sha256:
                 raise ValueError("rebuilt chunk does not match its digest")
         _write_pooled_chunk(path, body)
@@ -6272,6 +7159,101 @@ def _write_pooled_chunk(path: Path, body: bytes) -> None:
             temporary.unlink()
 
 
+def _is_sealed_chunk_body(body: bytes) -> bool:
+    """Whether a chunk with this encoding was sealed when it was published.
+
+    Its encoding joins the items' encodings with commas inside brackets: one
+    byte more than the size ``_split_chunks`` seals at.
+    """
+    return _seals_at(len(body) - 1)
+
+
+def _write_chunk_skeleton(
+    index_root: Path, digest: str, skeleton: tuple[EntrySkeleton, ...]
+) -> None:
+    path = index_root / f"{digest}.json"
+    if path.exists():
+        return
+    _reject_symlink(index_root)
+    index_root.mkdir(mode=PRIVATE_DIRECTORY_MODE, exist_ok=True)
+    body = json.dumps(
+        {
+            "history_index_version": _HISTORY_INDEX_VERSION,
+            "chunk": digest,
+            "entries": [list(entry) for entry in skeleton],
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode()
+    _write_pooled_chunk(path, body)
+
+
+def _read_chunk_skeleton(
+    index_root: Path, digest: str
+) -> tuple[tuple[EntrySkeleton, ...], int] | None:
+    """The saved skeleton of a history chunk and its size, or None when there is none to trust."""
+    path = index_root / f"{digest}.json"
+    try:
+        _reject_symlink(path)
+        body = path.read_bytes()
+        document = json.loads(body)
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(document, dict)
+        or document.get("history_index_version") != _HISTORY_INDEX_VERSION
+        or document.get("chunk") != digest
+        or not isinstance(rows := document.get("entries"), list)
+    ):
+        return None
+    skeleton: list[EntrySkeleton] = []
+    for row in rows:
+        if (
+            not isinstance(row, list)
+            or len(row) != _SKELETON_FIELDS
+            or not all(
+                value is None or isinstance(value, str) for value in (*row[:4], row[6])
+            )
+            or not all(isinstance(value, int) for value in row[4:6])
+        ):
+            return None
+        skeleton.append(cast(EntrySkeleton, tuple(row)))
+    return tuple(skeleton), len(body)
+
+
+def _validated_projection(
+    value: JsonValue,
+    stored_prefix: tuple[StoredHistoryChunk, ...],
+    unreadable: set[str],
+) -> ProjectionStateV1:
+    """The projection document as read, its history behind ``stored_prefix``.
+
+    Session API facts are read against the whole history; with a stored prefix
+    the chunks' skeletons stand in for the entries they hold.
+    """
+    context = {_UNREADABLE_SPARSE_HISTORY_KEY: unreadable}
+    if not stored_prefix:
+        return ProjectionStateV1.model_validate(value, context=context)
+    if not isinstance(value, dict):
+        raise ValueError("projection state must be an object")
+    document = dict(value)
+    saved_facts = document.pop("session_api", None)
+    projection = ProjectionStateV1.model_validate(document, context=context)
+    snapshot = projection.snapshot
+    history = HistoryEntries(stored_prefix, snapshot.history.entries)
+    snapshot = snapshot.model_copy(
+        update={"history": snapshot.history.model_copy(update={"entries": history})}
+    )
+    facts = (
+        None
+        if saved_facts is None
+        else SessionApiFactsV1.model_validate(
+            _loaded_session_api(saved_facts, snapshot, unreadable)
+        )
+    )
+    return projection.model_copy(update={"snapshot": snapshot, "session_api": facts})
+
+
 def _read_pooled_chunk(chunk_root: Path, digest: str) -> bytes:
     compressed = chunk_root / f"{digest}{_COMPRESSED_CHUNK_SUFFIX}"
     _reject_symlink(compressed)
@@ -6292,7 +7274,10 @@ def _read_pooled_chunk(chunk_root: Path, digest: str) -> bytes:
 
 
 def _read_chunked_transcript(
-    chunk_root: Path, digests: tuple[str, ...], cache: _ChunkCache
+    chunk_root: Path,
+    digests: tuple[str, ...],
+    cache: _ChunkCache,
+    on_chunk: Callable[[str, bytes, list[JsonValue]], None] | None = None,
 ) -> tuple[list[JsonValue], int]:
     items: list[JsonValue] = []
     size = 0
@@ -6304,6 +7289,8 @@ def _read_chunked_transcript(
         chunk = json.loads(body)
         if not isinstance(chunk, list):
             raise ValueError(f"stored chunk is not a transcript run: {digest}")
+        if on_chunk is not None:
+            on_chunk(digest, body, chunk)
         items.extend(cast(list[JsonValue], chunk))
     return items, size
 
@@ -6332,10 +7319,14 @@ def _projection_tail(
     history: list[JsonObject] | list[JsonValue],
     entries: int,
     session_metadata: SessionMetadataV1,
+    *,
+    is_log: bool = False,
 ) -> ProjectionTail:
-    kept = history[-entries:] if entries else []
-    older = history[: len(history) - len(kept)]
-    before = older[-1] if older else None
+    kept = history_window(cast(list[JsonObject], history), entries)
+    older = len(history) - len(kept)
+    before = (
+        history_entry_id(cast(list[JsonObject], history), older - 1) if older else None
+    )
     snapshot = projection.snapshot
     return ProjectionTail(
         projection_state=projection.model_copy(
@@ -6351,11 +7342,27 @@ def _projection_tail(
             }
         ),
         session_metadata=session_metadata,
-        before=cast(str, before["id"]) if isinstance(before, dict) else None,
+        before=before,
+        is_log=is_log,
     )
 
 
-def _collect_chunks(session_root: Path, generation_root: Path) -> None:
+def _narrowed_tail(tail: ProjectionTail, entries: int) -> ProjectionTail:
+    history = tail.projection_state.snapshot.history.entries
+    if len(history) <= entries:
+        return tail
+    return _projection_tail(
+        tail.projection_state,
+        history,
+        entries,
+        tail.session_metadata,
+        is_log=tail.is_log,
+    )
+
+
+def _collect_chunks(
+    session_root: Path, generation_root: Path, *, skeletons: bool = True
+) -> None:
     """Remove pooled chunks no retained manifest names.
 
     Chunks outlive the generation that introduced them, so discarding a
@@ -6397,6 +7404,24 @@ def _collect_chunks(session_root: Path, generation_root: Path) -> None:
             path.unlink()
         except OSError:
             continue
+    if skeletons:
+        _collect_chunk_skeletons(session_root / _HISTORY_INDEX_DIRNAME, referenced)
+
+
+def _collect_chunk_skeletons(index_root: Path, referenced: set[str]) -> None:
+    try:
+        skeletons = [
+            path
+            for path in index_root.iterdir()
+            if (match := _SKELETON_FILE_PATTERN.fullmatch(path.name)) is not None
+            and match.group(1) not in referenced
+        ]
+    except OSError:
+        return
+    for path in skeletons:
+        with suppress(OSError):
+            if not path.is_symlink():
+                path.unlink()
 
 
 def _write_document(path: Path, value: JsonValue) -> bytes:
@@ -6658,18 +7683,10 @@ def _acquire_file_lock(file: Any, *, blocking: bool = False) -> None:
     if _is_windows():
         msvcrt = cast(Any, __import__("msvcrt"))
 
-        # Check the size, not a read, and write through the raw descriptor:
-        # a read or buffered write of the locked byte raises a raw
-        # PermissionError that must not escape this except.
-        descriptor = file.fileno()
-        try:
-            if os.fstat(descriptor).st_size == 0:
-                os.write(descriptor, b"\0")
-        except PermissionError:
-            # Byte 0 is locked by another handle; skip the seed and let the
-            # lock call below report the contention.
-            pass
-        os.lseek(descriptor, 0, os.SEEK_SET)
+        # Byte 0, past the end of an empty file: Windows locks it all the
+        # same, so the file is never written. Raw lseek: the lock starts at
+        # the descriptor's position.
+        os.lseek(file.fileno(), 0, os.SEEK_SET)
         try:
             mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
             msvcrt.locking(file.fileno(), mode, 1)
@@ -6776,12 +7793,15 @@ __all__ = [
     "AppendEntryOp",
     "CallbackRegisteredPayloadV1",
     "CallbackResolvedPayloadV1",
+    "ChildStopV1",
     "CommandReservation",
     "CommittedHistoryV1",
     "ExternalImportMetadataV1",
     "GenerationManifestV1",
     "HarnessStoreCapacityError",
     "HeldGeneration",
+    "HistoryLoadPolicy",
+    "IdleStartsV1",
     "ImportProvenanceV1",
     "InteropAssistantContentPartV1",
     "InteropAssistantMessageV1",

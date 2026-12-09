@@ -23,14 +23,23 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) -> Option<Position> {
     let title = composer_title::title(app, area.width);
     composer_title::place_model(app, area, &title);
     let caret = draw_box(app, f, area, title.line);
-    if app
-        .view
-        .mouse_position
-        .is_some_and(|at| composer_title::model_at(app, at))
-    {
+    let hovered = app.view.mouse_position;
+    if hovered.is_some_and(|at| composer_title::model_at(app, at)) {
         super::list_hover::paint_button(f.buffer_mut(), app.view.model_area);
     }
+    if hovered.is_some_and(|at| composer_title::mode_at(app, at)) {
+        super::list_hover::paint_button(f.buffer_mut(), app.view.mode_area);
+    }
+    paint_focused(app, f);
     caret
+}
+
+/// The composer title target navigation mode is on, as a button.
+fn paint_focused(app: &App, f: &mut Frame) {
+    use crate::rail::nav::{self, Chrome};
+    if let Some(chrome @ (Chrome::Model | Chrome::Thinking | Chrome::Mode)) = nav::focused(app) {
+        super::list_hover::paint_button(f.buffer_mut(), nav::area(app, chrome));
+    }
 }
 
 fn draw_box(app: &App, f: &mut Frame, area: Rect, title: Line<'static>) -> Option<Position> {
@@ -56,7 +65,7 @@ fn draw_box(app: &App, f: &mut Frame, area: Rect, title: Line<'static>) -> Optio
         .border_style(border)
         .title(title)
         .title_bottom(vim_mode.left_aligned())
-        .title_bottom(composer_title::stash_hint(app))
+        .title_bottom(composer_title::bottom_hint(app))
         .title_alignment(Alignment::Right);
 
     // A slow agent switch, then recording, replace the prompt marker with their own glyph.
@@ -68,7 +77,12 @@ fn draw_box(app: &App, f: &mut Frame, area: Rect, title: Line<'static>) -> Optio
     };
     let body = app.chat_input.input.as_str();
     let body_off = cursor;
-    let prompt_style = theme::text(theme::ORANGE).add_modifier(Modifier::BOLD);
+    // A picker-first startup drops typed keys: a muted marker and no caret say so.
+    let ignoring = crate::startup_input::ignores_input(app);
+    let prompt_style = match ignoring {
+        true => theme::muted_style().add_modifier(Modifier::BOLD),
+        false => theme::text(theme::ORANGE).add_modifier(Modifier::BOLD),
+    };
     let input_style = if editable {
         theme::text(theme::foreground())
     } else {
@@ -77,6 +91,7 @@ fn draw_box(app: &App, f: &mut Frame, area: Rect, title: Line<'static>) -> Optio
     // While searching, the bottom bar owns the caret and the composer previews the match.
     let owns_keys = editable
         && !selecting
+        && !ignoring
         && !app.subagents.list.focused
         && !app.rail.focused
         && app.reverse_search.is_none();
@@ -139,7 +154,7 @@ fn draw_box(app: &App, f: &mut Frame, area: Rect, title: Line<'static>) -> Optio
                 mentions: row_mentions(mentions, row),
                 found: row_mentions(&found, row),
             };
-            let row_hint = hint.filter(|_| row.end() == body.len());
+            let row_hint = hint.filter(|_| row.index + 1 == usize::from(layout.height()));
             render_body_line(gutter, row, line_sel, caret_col, &styles, row_hint)
         })
         .collect();
@@ -183,7 +198,7 @@ fn caret_position(
     Some(Position::new(x.saturating_add(column as u16), y))
 }
 
-fn composer_layout(app: &App, width: u16) -> ComposerLayout<'_> {
+pub(crate) fn composer_layout(app: &App, width: u16) -> ComposerLayout<'_> {
     let cursor = crate::vim::caret(app);
     ComposerLayout::new(
         &app.chat_input.input,
@@ -209,10 +224,23 @@ pub fn page_cursor(app: &App, down: bool) -> usize {
     layout.page_cursor(rows, down)
 }
 
-/// Move vertically through visual rows, returning the input offset and whether
-/// another row existed in that direction.
+/// Move vertically through visual rows, returning `(target, column, moved)`.
+/// Normal mode passes over caret-only rows.
+pub fn vertical_move(app: &App, down: bool) -> (usize, usize, bool) {
+    let layout = composer_layout(app, app.view.input_area.width);
+    let chat = &app.chat_input;
+    let column = chat
+        .vertical_column
+        .filter(|kept| kept.cursor == chat.cursor && kept.input_len == chat.input.len())
+        .map_or_else(|| layout.column(), |kept| kept.column);
+    let (target, moved) = layout.vertical_move(down, Some(column), crate::vim::normal_caret(app));
+    (target, column, moved)
+}
+
+/// Move vertically through visual rows, returning the input offset and whether another row existed.
 pub fn vertical_cursor(app: &App, down: bool) -> (usize, bool) {
-    composer_layout(app, app.view.input_area.width).vertical_offset(down)
+    let (target, _, moved) = vertical_move(app, down);
+    (target, moved)
 }
 
 /// Base text styles for one row: plain input, and accepted mentions as row-local byte ranges.

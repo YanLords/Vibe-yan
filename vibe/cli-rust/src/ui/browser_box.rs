@@ -1,9 +1,8 @@
 //! The box `/plugins` and `/skills` share: frame, option list, lines.
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::Span;
-use ratatui::widgets::{Block, Borders, Clear};
 use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
@@ -65,22 +64,12 @@ pub(crate) fn fit<L>(width: u16, visible: usize, lay_out: impl Fn(usize) -> Vec<
 
 /// Clear the box, fill its background, and draw its border and title.
 pub(crate) fn draw_frame(f: &mut Frame, area: Rect, title: &str) {
-    f.render_widget(Clear, area);
-    let background = Style::default().bg(theme::background());
-    f.buffer_mut().set_style(area, background);
-    let border = theme::border_style().bg(theme::background());
-    f.render_widget(
-        Block::default().borders(Borders::ALL).border_style(border),
-        area,
-    );
-    let style = background.fg(theme::primary()).add_modifier(Modifier::BOLD);
-    let width = area.width.saturating_sub(4) as usize;
-    f.buffer_mut()
-        .set_stringn(area.x + 2, area.y + 1, title, width, style);
+    super::popup_box::frame(f, area, theme::on_bg::border());
+    super::popup_box::title(f, area, title);
 }
 
 /// Columns between the title and the first tab, and between tabs.
-const TAB_GAP: u16 = 2;
+pub(crate) const TAB_GAP: u16 = 2;
 
 /// Tabs after the title, each padded by a space: the open one a filled pill, the others plain, their counts dimmed; the open one alone when all do not fit. Each tab's area, for clicks.
 pub(crate) fn draw_tabs<T: Copy + PartialEq>(
@@ -110,25 +99,30 @@ pub(crate) fn draw_tabs<T: Copy + PartialEq>(
     areas
 }
 
-/// ` Name count `: the open tab on the cursor bar, as a highlighted row; another tab's name plain; each count dimmed.
 fn draw_tab(f: &mut Frame, x: u16, y: u16, label: &Label, open: bool) {
-    let (name, count) = match open {
+    let count = label.count.map(|number| number.to_string());
+    let right = f.area().right();
+    super::runs::draw(
+        f,
+        x,
+        y,
+        right,
+        &tab_spans(label.name, count.as_deref(), open),
+    );
+}
+
+/// ` name suffix `: the open tab on the cursor bar, as a highlighted row; another tab's name plain; the suffix (a count, a `✓`) dimmed.
+pub(crate) fn tab_spans(name: &str, suffix: Option<&str>, open: bool) -> Vec<(String, Style)> {
+    let (name_style, suffix_style) = match open {
         true => list_cursor::styles(true),
-        false => {
-            let plain = theme::text(theme::foreground()).bg(theme::background());
-            (plain, theme::muted_style().bg(theme::background()))
-        }
+        false => (theme::on_bg::text(), theme::on_bg::muted()),
     };
-    let buffer = f.buffer_mut();
-    let head = format!(" {}", label.name);
-    let tail = label
-        .count
-        .map(|number| format!(" {number}"))
-        .unwrap_or_default();
-    let width = |text: &str| text.width() as u16;
-    buffer.set_string(x, y, &head, name);
-    buffer.set_string(x + width(&head), y, &tail, count);
-    buffer.set_string(x + width(&head) + width(&tail), y, " ", name);
+    let mut spans = vec![(format!(" {name}"), name_style)];
+    if let Some(suffix) = suffix {
+        spans.push((format!(" {suffix}"), suffix_style));
+    }
+    spans.push((" ".to_owned(), name_style));
+    spans
 }
 
 /// One option line, clipped to the option column so wide glyphs never reach the border.
@@ -187,11 +181,8 @@ pub(crate) fn draw_lines(
         let y = pane.y + row as u16;
         draw_line(f, area, y, line.highlighted, &line.spans, overflows);
     }
-    if overflows {
-        let bar = Rect::new(area.right().saturating_sub(4), pane.y, 1, pane.height);
-        let total = lines.len() as u16;
-        scrollbar::draw(app, f, target, bar, total, pane.height, offset as u16);
-    }
+    let x = area.right().saturating_sub(4);
+    scrollbar::column(app, f, target, x, pane, lines.len(), offset);
 }
 
 #[cfg(test)]

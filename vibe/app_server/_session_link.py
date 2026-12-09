@@ -8,7 +8,8 @@ credentials all go through it, so the link alone says which client answers.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
@@ -21,12 +22,15 @@ if TYPE_CHECKING:
     from vibe.app_server.protocol import (
         ClientCapabilities,
         ClientInfo,
+        SessionBotApprovalParams,
         SessionPeerArchiveParams,
         SessionPeerArchiveResponse,
         SessionPeerListParams,
         SessionPeerListResponse,
         SessionPeerMarkSeenParams,
         SessionPeerMarkSeenResponse,
+        SessionPeerPinParams,
+        SessionPeerPinResponse,
         SessionPeerReadParams,
         SessionPeerReadResponse,
         SessionPeerRenameParams,
@@ -35,6 +39,7 @@ if TYPE_CHECKING:
         SessionPeerRestoreResponse,
         SessionPeerSendParams,
         SessionPeerSendResponse,
+        SessionPeerWaitingParams,
         SessionSpawnParams,
         SessionSpawnResponse,
     )
@@ -42,7 +47,7 @@ if TYPE_CHECKING:
     from vibe.core.platform_auth import PlatformCredentialProvider
 
 
-class SessionLink:
+class SessionLink:  # noqa: PLR0904 - forwards AppServer session services
     def __init__(self, server: AppServer) -> None:
         self.server = server
 
@@ -55,6 +60,12 @@ class SessionLink:
     def client_owner(self) -> JsonValue:
         return self.server.client_owner()
 
+    def principal_scope(self) -> str:
+        return self.server.principal_scope()
+
+    def left_turns_pending(self) -> Literal["listing"] | frozenset[str] | None:
+        return self.server.left_turns_pending()
+
     def current_session_id(self) -> str:
         return self.server.current_session_id()
 
@@ -66,6 +77,9 @@ class SessionLink:
 
     def platform_credentials(self, api_key_env_var: str) -> PlatformCredentialProvider:
         return self.server.platform_credentials(api_key_env_var)
+
+    def api_key_policy(self) -> AbstractContextManager[None]:
+        return self.server._api_key_policy()
 
     def lender_availability(self) -> LenderAvailability:
         return self.server.lender_availability()
@@ -97,6 +111,12 @@ class SessionLink:
     ) -> SessionPeerSendResponse:
         return await self.server.send_to_peer_session(params)
 
+    async def report_bot_approval(self, params: SessionBotApprovalParams) -> None:
+        await self.server.report_bot_approval(params)
+
+    async def tell_peer_session_waiting(self, params: SessionPeerWaitingParams) -> None:
+        await self.server.tell_peer_session_waiting(params)
+
     async def archive_peer_sessions(
         self, params: SessionPeerArchiveParams
     ) -> SessionPeerArchiveResponse:
@@ -116,6 +136,19 @@ class SessionLink:
         self, params: SessionPeerMarkSeenParams
     ) -> SessionPeerMarkSeenResponse:
         return await self.server.mark_peer_sessions_seen(params)
+
+    async def pin_peer_sessions(
+        self, params: SessionPeerPinParams
+    ) -> SessionPeerPinResponse:
+        return await self.server.pin_peer_sessions(params)
+
+    async def route_held_request(
+        self, session_id: str, method: str, params: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        return await self.server.route_held_request(session_id, method, params)
+
+    def notify_scheduled_loops_changed(self, session_id: str) -> None:
+        self.server.notify_scheduled_loops_changed(session_id)
 
 
 __all__ = ["SessionLink"]

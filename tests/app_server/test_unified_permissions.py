@@ -8,6 +8,7 @@ the two to the behaviour ``AgentLoop.approve_always`` already has.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import glob
 import logging
 from pathlib import Path
 import sys
@@ -22,10 +23,10 @@ from tests.conftest import build_test_vibe_config
 from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.tools.manager import ToolManager
-from vibe.core.tools.models import PermissionScope, ToolPermission
-from vibe.core.tools.permissions import PermissionStore
+from vibe.core.tools.models import ApprovedRule, PermissionScope, ToolPermission
+from vibe.core.tools.permissions import ApprovedCall, PermissionStore
 from vibe.core.trusted_folders import TrustedFoldersManager
-from vibe.permissions import RequiredPermission
+from vibe.permissions import PathGrantScope, RequiredPermission, path_grant_pattern
 
 pytest.importorskip("mistralai_vibe_local_harness.vibe")
 
@@ -33,6 +34,7 @@ pytest.importorskip("mistralai_vibe_local_harness.vibe")
 # at module scope -- it builds `PermissionOutcome`, so importing the resolver is
 # importing it. `mistralai-vibe-local-harness` is an optional extra, and an environment
 # without it must skip this module rather than fail to collect it.
+from vibe.app_server._approval_permissions import with_grant_scope
 from vibe.app_server._local_projects import LocalProjectStore
 from vibe.app_server._project_moves import (
     LIST_PROJECTS_TOOL_NAME,
@@ -53,6 +55,15 @@ from vibe.app_server._unified_permissions import (
     shell_writes,
     windows_drive_path,
 )
+from vibe.app_server._unified_scratchpad import SCRATCHPAD_TOOL_NAME
+from vibe.app_server.models import (
+    ApprovalCallbackDetail,
+    ApprovalDecisionType,
+    ApprovalGate,
+    GenericEffectDetail,
+    GrantScopeKind,
+)
+from vibe.utils.tool_presentation import EffectCallDisplay
 
 
 def _resolver(
@@ -317,7 +328,7 @@ async def test_a_permanent_grant_cannot_auto_allow_unreadable_shell_syntax(
     resolver, orchestrator = _resolver(tmp_path)
     outcome = await resolver.resolve("file_system.bash", {"command": "&&"})
     await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
-    assert "&&" in orchestrator.config.tools["bash"]["allowlist"]
+    assert "&&" in orchestrator.config.tools["bash"]["allowlist_extra"]
 
     # Do
     next_session, _ = _resolver(tmp_path, bash={"allowlist": ["&&"]})
@@ -379,7 +390,7 @@ async def test_a_permanent_grant_for_a_blank_command_persists_nothing(
     # Assert
     bash_config = orchestrator.config.tools.get("bash", {})
     assert "permission" not in bash_config
-    assert "" not in bash_config.get("allowlist", [])
+    assert "" not in bash_config.get("allowlist_extra", [])
     again = await resolver.resolve("file_system.bash", {"command": ""})
     assert again.decision == "allow"
 
@@ -603,16 +614,106 @@ async def test_a_permanent_grant_writes_the_pattern_to_the_allowlist(
     resolver, orchestrator = _resolver(tmp_path)
     outcome = await resolver.resolve("file_system.bash", {"command": "npm test"})
     assert "npm test" not in orchestrator.config.tools.get("bash", {}).get(
-        "allowlist", []
+        "allowlist_extra", []
     )
 
     # Do
     await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
 
     # Assert
-    assert "npm test" in orchestrator.config.tools["bash"]["allowlist"]
+    assert "npm test" in orchestrator.config.tools["bash"]["allowlist_extra"]
     again = await resolver.resolve("file_system.bash", {"command": "npm test"})
     assert again.decision == "allow"
+
+
+@pytest.mark.asyncio
+async def test_an_allowed_call_carries_a_scope_for_exactly_itself(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A write allowlisted onto ``.vibe/hooks.toml``, which the
+    protected-path guard still asks about.
+    *Do*: Resolve it, approve the guard's prompt permanently with the scope it
+    carries, then resolve a write to another file.
+    *Assert*: The other write still asks, and the configuration gained only a
+    pattern for that one file, not ``write_file`` set to always.
+    """
+    # Prepare
+    hooks = tmp_path / ".vibe" / "hooks.toml"
+    hooks.parent.mkdir()
+    resolver, orchestrator = _resolver(tmp_path, write_file={"allowlist": [str(hooks)]})
+    outcome = await resolver.resolve(
+        "file_system.write_file", {"path": str(hooks), "content": "x"}
+    )
+    assert outcome.decision == "allow"
+    assert outcome.required_permissions
+
+    # Do
+    await resolver.grant("file_system.write_file", _granted(outcome), permanent=True)
+    other = await resolver.resolve(
+        "file_system.write_file", {"path": str(tmp_path / "other.txt"), "content": "x"}
+    )
+
+    # Assert
+    assert other.decision == "ask"
+    config = orchestrator.config.tools["write_file"]
+    assert config.get("permission") != ToolPermission.ALWAYS.value
+    assert set(config["allowlist"]) - {str(hooks)} <= {
+        str(hooks.resolve()),
+        glob.escape(str(hooks.resolve())),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permission", ["ask", "always"])
+async def test_a_file_read_held_for_a_secret_carries_a_scope_for_that_file(
+    tmp_path: Path, permission: str
+) -> None:
+    """*Prepare*: ``read_file`` on ask or always, and a whole read of
+    ``.zshrc``, which smart approve asks about.
+    *Do*: Resolve it, approve the prompt permanently with the scope it
+    carries, then resolve a read of another file.
+    *Assert*: The scope names that one file; ``read_file`` is not set to
+    always, and on ask the other read still asks.
+    """
+    # Prepare
+    zshrc = tmp_path / ".zshrc"
+    zshrc.write_text("export KEY=x\n", encoding="utf-8")
+    resolver, orchestrator = _resolver(tmp_path, read_file={"permission": permission})
+    outcome = await resolver.resolve("file_system.read_file", {"path": str(zshrc)})
+    assert outcome.secret_dump is not None
+
+    # Do
+    await resolver.grant("file_system.read_file", _granted(outcome), permanent=True)
+    other = await resolver.resolve(
+        "file_system.read_file", {"path": str(tmp_path / "notes.md")}
+    )
+
+    # Assert
+    assert [rp["sessionPattern"] for rp in outcome.required_permissions] == [
+        glob.escape(str(zshrc.resolve()))
+    ]
+    config = orchestrator.config.tools.get("read_file", {})
+    assert config.get("permission") == permission
+    if permission == "ask":
+        assert other.decision == "ask"
+
+
+@pytest.mark.asyncio
+async def test_an_allowed_shell_call_carries_its_command_as_scope(
+    tmp_path: Path,
+) -> None:
+    """An allowed line off the read allowlist that names a protected path
+    reaches the guard, so it carries its own command as the scope of that
+    prompt.
+    """
+    command = "python3 -c 'print(1)' .vibe/hooks.toml"
+    resolver, _ = _resolver(tmp_path, bash={"permission": "always"})
+
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    assert outcome.decision == "allow"
+    assert outcome.shell_read_allowlisted is False
+    assert [rp["invocationPattern"] for rp in outcome.required_permissions] == [command]
 
 
 @pytest.mark.asyncio
@@ -624,7 +725,7 @@ async def test_a_permanent_grant_keeps_allowlist_entries_another_session_saved(
     outcome = await resolver.resolve("file_system.bash", {"command": "npm test"})
     config_file = config_dir / "config.toml"
     saved = tomllib.loads(config_file.read_text())
-    saved.setdefault("tools", {})["bash"] = {"allowlist": ["ls", "make"]}
+    saved.setdefault("tools", {})["bash"] = {"allowlist_extra": ["make"]}
     config_file.write_text(tomli_w.dumps(saved))
 
     # Do
@@ -632,7 +733,7 @@ async def test_a_permanent_grant_keeps_allowlist_entries_another_session_saved(
 
     # Assert
     persisted = tomllib.loads(config_file.read_text())
-    assert persisted["tools"]["bash"]["allowlist"] == ["ls", "make", "npm test"]
+    assert persisted["tools"]["bash"]["allowlist_extra"] == ["make", "npm test"]
 
 
 @pytest.mark.asyncio
@@ -655,7 +756,7 @@ async def test_a_permanent_grant_persists_after_the_process_cwd_is_deleted(
 
     # Assert
     persisted = tomllib.loads((config_dir / "config.toml").read_text())
-    assert "npm test" in persisted["tools"]["bash"]["allowlist"]
+    assert "npm test" in persisted["tools"]["bash"]["allowlist_extra"]
 
 
 @pytest.mark.asyncio
@@ -668,7 +769,7 @@ async def test_a_permanent_grant_rewrites_a_pattern_removed_from_the_file(
     await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
     config_file = config_dir / "config.toml"
     saved = tomllib.loads(config_file.read_text())
-    saved["tools"]["bash"]["allowlist"] = ["ls"]
+    saved["tools"]["bash"]["allowlist_extra"] = []
     config_file.write_text(tomli_w.dumps(saved))
 
     # Do
@@ -676,7 +777,7 @@ async def test_a_permanent_grant_rewrites_a_pattern_removed_from_the_file(
 
     # Assert
     persisted = tomllib.loads(config_file.read_text())
-    assert persisted["tools"]["bash"]["allowlist"] == ["ls", "npm test"]
+    assert persisted["tools"]["bash"]["allowlist_extra"] == ["npm test"]
 
 
 @pytest.mark.asyncio
@@ -688,7 +789,7 @@ async def test_a_permanent_grant_already_in_the_file_leaves_it_byte_identical(
     outcome = await resolver.resolve("file_system.bash", {"command": "npm test"})
     config_file = config_dir / "config.toml"
     saved = tomllib.loads(config_file.read_text())
-    saved.setdefault("tools", {})["bash"] = {"allowlist": ["npm test", "ls"]}
+    saved.setdefault("tools", {})["bash"] = {"allowlist_extra": ["npm test", "ls"]}
     original = "# my comment\n" + tomli_w.dumps(saved)
     config_file.write_text(original)
 
@@ -700,11 +801,18 @@ async def test_a_permanent_grant_already_in_the_file_leaves_it_byte_identical(
 
 
 @pytest.mark.asyncio
-async def test_a_permanent_grant_keeps_entries_deleted_from_the_file_deleted(
+async def test_a_permanent_grant_writes_only_its_pattern_and_never_the_defaults(
     tmp_path: Path, config_dir: Path
 ) -> None:
+    """*Prepare*: A resolver on the default bash allowlist, with no bash section
+    in the file.
+    *Do*: Grant a command permanently.
+    *Assert*: The file gains the pattern as an addition and no ``allowlist``:
+    a stored ``allowlist`` replaces the defaults, so writing them would freeze
+    today's list and hide later changes to it.
+    """
     # Prepare
-    resolver, _ = _resolver(tmp_path, bash={"allowlist": ["ls", "make"]})
+    resolver, _ = _resolver(tmp_path)
     outcome = await resolver.resolve("file_system.bash", {"command": "npm test"})
     config_file = config_dir / "config.toml"
     assert "bash" not in tomllib.loads(config_file.read_text()).get("tools", {})
@@ -713,9 +821,8 @@ async def test_a_permanent_grant_keeps_entries_deleted_from_the_file_deleted(
     await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
 
     # Assert
-    allowlist = tomllib.loads(config_file.read_text())["tools"]["bash"]["allowlist"]
-    assert "make" not in allowlist
-    assert {"npm test", "git status"} <= set(allowlist)
+    bash = tomllib.loads(config_file.read_text())["tools"]["bash"]
+    assert bash == {"allowlist_extra": ["npm test"]}
 
 
 @pytest.mark.asyncio
@@ -793,9 +900,11 @@ async def test_a_permanent_path_grant_is_written_to_the_shell_allowlist(
 
     # Assert
     bash_config = orchestrator.config.tools["bash"]
-    assert path_grant in bash_config["allowlist"]
+    assert path_grant in bash_config["allowlist_extra"]
     assert bash_config.get("permission") != ToolPermission.ALWAYS.value
-    next_session, _ = _resolver(tmp_path, bash={"allowlist": bash_config["allowlist"]})
+    next_session, _ = _resolver(
+        tmp_path, bash={"allowlist_extra": bash_config["allowlist_extra"]}
+    )
     again = await next_session.resolve("file_system.bash", {"command": command})
     assert again.decision == "allow"
 
@@ -830,10 +939,10 @@ async def test_a_permanent_grant_persists_command_and_path_scopes(
         await resolver.grant("file_system.bash", _granted(outcome), permanent=True)
 
     # Assert
-    allowlist = orchestrator.config.tools["bash"]["allowlist"]
+    allowlist = orchestrator.config.tools["bash"]["allowlist_extra"]
     assert {"grep", path_grant} <= set(allowlist)
     assert PermissionScope.OUTSIDE_DIRECTORY.value not in caplog.text
-    next_session, _ = _resolver(tmp_path, bash={"allowlist": allowlist})
+    next_session, _ = _resolver(tmp_path, bash={"allowlist_extra": allowlist})
     again = await next_session.resolve("file_system.bash", {"command": command})
     assert PermissionScope.OUTSIDE_DIRECTORY.value not in [
         permission["scope"] for permission in again.required_permissions
@@ -950,6 +1059,42 @@ async def test_a_never_configured_provided_tool_is_denied_not_asked(
     # Assert
     assert outcome.decision == "deny"
     assert outcome.reason == "Tool 'github_create-pr' is permanently disabled"
+
+
+@pytest.mark.asyncio
+async def test_a_vibe_tool_the_direct_path_pins_allowed_ignores_the_user_setting(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: The scratchpad and ``create_goal`` configured ``never``, and
+    ``todo`` configured ``never`` too.
+    *Do*: Resolve their routes, as the Session API path does for every tool
+    the app server declares.
+    *Assert*: The scratchpad and the goal tool are allowed, as the direct path
+    registers them with mode ``allow``; ``todo``, which that path asks the
+    resolver about, is denied.
+    """
+    # Prepare
+    resolver, _ = _resolver(
+        tmp_path,
+        VIBE_PROVIDED_TOOL_NAMES,
+        **{
+            f"vibe.{SCRATCHPAD_TOOL_NAME}": {"permission": "never"},
+            "create_goal": {"permission": "never"},
+            "todo": {"permission": "never"},
+        },
+    )
+
+    # Do
+    scratchpad = await resolver.resolve(f"vibe.{SCRATCHPAD_TOOL_NAME}", {})
+    goal = await resolver.resolve("vibe.create_goal", {})
+    todo = await resolver.resolve("vibe.todo", {})
+
+    # Assert
+    assert (scratchpad.decision, goal.decision, todo.decision) == (
+        "allow",
+        "allow",
+        "deny",
+    )
 
 
 @pytest.mark.asyncio
@@ -1394,7 +1539,7 @@ async def test_a_permanent_grant_for_a_background_start_lands_in_the_bash_allowl
     await resolver.grant("process.start", _granted(outcome), permanent=True)
 
     # Assert
-    assert "npm test" in orchestrator.config.tools["bash"]["allowlist"]
+    assert "npm test" in orchestrator.config.tools["bash"]["allowlist_extra"]
     again = await resolver.resolve("process.start", {"command": "npm test"})
     assert again.decision == "allow"
 
@@ -1497,7 +1642,7 @@ async def test_a_permanent_grant_for_a_process_write_stays_in_the_session(
     # Assert
     bash_config = orchestrator.config.tools.get("bash", {})
     assert "permission" not in bash_config
-    assert _STARTED_PROCESS not in bash_config.get("allowlist", [])
+    assert _STARTED_PROCESS not in bash_config.get("allowlist_extra", [])
     again = await resolver.resolve(
         "process.write", {"processId": _STARTED_PROCESS, "text": "hello\n"}
     )
@@ -1613,31 +1758,306 @@ async def test_a_shell_ask_carries_where_its_redirects_write(tmp_path: Path) -> 
     assert outcome.unplaced_shell_writes == ("/tmp/$NAME.log",)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="places a POSIX redirect target")
 @pytest.mark.asyncio
-async def test_a_settled_or_non_shell_call_carries_no_write_paths(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("environment", "allowlisted"),
+    [("unix", True), ("git_bash", True), ("powershell", False)],
+)
+async def test_a_shell_read_carries_its_allowlist_match(
+    tmp_path: Path, environment: CommandEnvironment, allowlisted: bool
 ) -> None:
-    """*Prepare*: A resolver whose shells' allowlists cover a command.
-    *Do*: Resolve that command, and a write-file call.
-    *Assert*: Neither carries shell writes: an allowed call is never
-    classified, and only a shell command has redirects.
+    """*Prepare*: A resolver for a session in one command environment.
+    *Do*: Resolve a command that greps ``~/.vibe/config.toml``.
+    *Assert*: A POSIX shell matches it to the read allowlist; PowerShell,
+    which the allowlist does not parse, never does.
     """
     # Prepare
-    allowlist = {"allowlist": ["npm test"]}
+    resolver = _shell_resolver(tmp_path, environment)
+
+    # Do
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": "grep model ~/.vibe/config.toml"}
+    )
+
+    # Assert
+    assert outcome.shell_read_allowlisted is allowlisted
+    assert outcome.powershell is (environment == "powershell")
+
+
+@pytest.mark.asyncio
+async def test_a_shell_call_off_the_read_allowlist_carries_no_match(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver for a POSIX shell.
+    *Do*: Resolve a line with a command substitution that appends to
+    ``~/.zshrc``, and a literal one that appends to it.
+    *Assert*: Neither is a read on the allowlist, so neither carries a list:
+    the guard scans both whole, as main does.
+    """
+    # Prepare
+    resolver = _shell_resolver(tmp_path, "unix")
+
+    # Do
+    substituted = await resolver.resolve(
+        "file_system.bash", {"command": "f=$(mktemp); echo x >> ~/.zshrc"}
+    )
+    literal = await resolver.resolve(
+        "file_system.bash", {"command": "grep model ~/.vibe/config.toml >> ~/.zshrc"}
+    )
+
+    # Assert
+    assert substituted.shell_read_allowlisted is False
+    assert literal.shell_read_allowlisted is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("environment", "command", "dump"),
+    [
+        ("unix", "cat ~/.zshrc", "prints all of ~/.zshrc, which often holds API keys"),
+        (
+            "git_bash",
+            "cat .git/config",
+            "prints all of .git/config, which often holds API keys",
+        ),
+        ("unix", "grep -n model ~/.zshrc", None),
+        (
+            "powershell",
+            "cat ~/.zshrc",
+            "prints all of ~/.zshrc, which often holds API keys",
+        ),
+        (
+            "powershell",
+            "Get-Content .env",
+            "prints all of .env, which often holds API keys",
+        ),
+        ("powershell", "Get-Content README.md", None),
+    ],
+)
+async def test_a_shell_call_says_which_secret_file_it_prints_whole(
+    tmp_path: Path, environment: CommandEnvironment, command: str, dump: str | None
+) -> None:
+    """*Prepare*: A resolver for a session in one command environment.
+    *Do*: Resolve a whole-file print and a filtered read.
+    *Assert*: A POSIX shell names what the whole-file print shows, allowed by the
+    default rules or not; PowerShell, which is not parsed, names any covered
+    file the line mentions.
+    """
+    # Prepare
+    resolver = _shell_resolver(tmp_path, environment)
+
+    # Do
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    # Assert
+    assert outcome.decision != "deny"
+    assert outcome.secret_dump == dump
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "held"),
+    [
+        ({"path": "{root}/.zshrc"}, True),
+        ({"path": "{root}/.zshrc", "limit": 2000}, True),
+        ({"path": "{root}/.zshrc", "offset": 10, "limit": 40}, False),
+        ({"path": ".git/config"}, True),
+        ({"path": "{root}/notes.md"}, False),
+    ],
+)
+async def test_a_file_read_says_when_it_returns_a_secret_file_whole(
+    tmp_path: Path, arguments: dict[str, Any], held: bool
+) -> None:
+    """*Prepare*: A resolver for a session in ``tmp_path``.
+    *Do*: Resolve file reads of a shell startup file, git config and a note.
+    *Assert*: A read without a small line limit says it returns the whole
+    secret file; a ranged read and an unrelated file say nothing.
+    """
+    # Prepare
+    resolver = _shell_resolver(tmp_path, "unix")
+    path = str(arguments["path"]).replace("{root}", str(tmp_path))
+
+    # Do
+    outcome = await resolver.resolve(
+        "file_system.read_file", {**arguments, "path": path}
+    )
+
+    # Assert
+    assert outcome.decision != "deny"
+    assert (outcome.secret_dump is not None) is held
+
+
+@pytest.mark.asyncio
+async def test_a_whole_print_of_a_sensitive_file_follows_the_configured_patterns(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver whose shell and file read tools list ``*.pem`` as
+        sensitive files, beside the default ``.env`` ones.
+    *Do*: Resolve whole and filtered reads of ``.env`` and a key file.
+    *Assert*: Whole reads say what they return; a filtered grep says nothing.
+    """
+    # Prepare
+    patterns = ["**/.env", "**/*.pem"]
     resolver, _ = _resolver(
-        tmp_path, bash=allowlist, powershell=allowlist, git_bash=allowlist
+        tmp_path,
+        bash={"sensitive_file_patterns": patterns},
+        read_file={"sensitive_patterns": patterns},
     )
 
     # Do
-    allowed = await resolver.resolve("file_system.bash", {"command": "npm test"})
+    cat_env = await resolver.resolve("file_system.bash", {"command": "cat .env"})
+    grep_env = await resolver.resolve(
+        "file_system.bash", {"command": "grep -n PORT .env"}
+    )
+    cat_key = await resolver.resolve(
+        "file_system.bash", {"command": "cat certs/key.pem"}
+    )
+    read_key = await resolver.resolve(
+        "file_system.read_file", {"path": str(tmp_path / "certs" / "key.pem")}
+    )
+
+    # Assert
+    assert cat_env.secret_dump == "prints all of .env, which often holds API keys"
+    assert grep_env.secret_dump is None
+    assert (
+        cat_key.secret_dump == "prints all of certs/key.pem, which often holds API keys"
+    )
+    assert read_key.secret_dump is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "held"),
+    [("cat ~/.zshrc\n", True), ("grep -n model ~/.zshrc\n", False), ("y\n", False)],
+)
+async def test_text_written_to_a_live_shell_is_checked_for_secret_prints(
+    tmp_path: Path, text: str, held: bool
+) -> None:
+    """*Prepare*: A resolver for a session in a POSIX shell.
+    *Do*: Resolve writes of a whole-file print, a filtered read and an answer
+    to a running process.
+    *Assert*: Only the whole-file print says what it prints.
+    """
+    # Prepare
+    resolver = _shell_resolver(tmp_path, "unix")
+
+    # Do
+    outcome = await resolver.resolve(
+        "process.write", {"processId": _STARTED_PROCESS, "text": text}
+    )
+
+    # Assert
+    assert (outcome.secret_dump is not None) is held
+
+
+@pytest.mark.asyncio
+async def test_a_remote_url_print_is_checked_against_the_session_repository(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session in a repository whose remote URL holds a token.
+    *Do*: Resolve ``git remote -v`` from the session's directory.
+    *Assert*: The call says it prints a URL with credentials.
+    """
+    # Prepare
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://FAKE-TOKEN@github.com/o/r.git\n',
+        encoding="utf-8",
+    )
+    resolver = _shell_resolver(tmp_path, "unix")
+
+    # Do
+    outcome = await resolver.resolve("file_system.bash", {"command": "git remote -v"})
+
+    # Assert
+    assert outcome.secret_dump == "prints a git remote URL with the credentials in it"
+
+
+@pytest.mark.asyncio
+async def test_an_allowed_read_carries_its_allowlist_match_and_a_denied_call_none(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver whose shells allow ``ls`` and deny ``tee``.
+    *Do*: Resolve an ``ls`` of ``.vibe`` and a ``tee`` onto ``~/.zshrc``.
+    *Assert*: The allowed call is an allowlisted read; the denied call, which
+    never runs, carries no match.
+    """
+    # Prepare
+    rules = {"allowlist": ["ls"], "denylist": ["tee"]}
+    resolver, _ = _resolver(tmp_path, bash=rules, powershell=rules, git_bash=rules)
+
+    # Do
+    allowed = await resolver.resolve("file_system.bash", {"command": "ls .vibe"})
+    denied = await resolver.resolve(
+        "file_system.bash", {"command": "echo x | tee -a ~/.zshrc"}
+    )
+
+    # Assert
+    assert allowed.decision == "allow"
+    assert allowed.shell_read_allowlisted
+    assert denied.decision == "deny"
+    assert denied.shell_read_allowlisted is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="places a POSIX redirect target")
+@pytest.mark.asyncio
+async def test_an_allowed_shell_call_still_says_where_it_writes(tmp_path: Path) -> None:
+    """*Prepare*: A redirected ``echo`` the user approved for the session.
+    *Do*: Resolve it again, and a write-file call.
+    *Assert*: The allowed shell call carries its write: under smart approve a
+    grant does not reach outside the writable roots. A write-file call has no
+    redirects.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path)
+    target = tmp_path / "out.txt"
+    call = {"command": f"echo x > {target.as_posix()}"}
+    asked = await resolver.resolve("file_system.bash", call)
+    await resolver.grant("file_system.bash", _granted(asked), permanent=False)
+
+    # Do
+    allowed = await resolver.resolve("file_system.bash", call)
     write = await resolver.resolve(
         "file_system.write_file", {"path": "a.txt", "content": "x"}
     )
 
     # Assert
     assert allowed.decision == "allow"
-    assert (allowed.shell_write_paths, allowed.unplaced_shell_writes) == ((), ())
+    assert allowed.shell_write_paths == (target.resolve(),)
     assert (write.shell_write_paths, write.unplaced_shell_writes) == ((), ())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "read_only"),
+    [
+        ("grep -n skill ~/.vibe/config.toml", True),
+        ("ls ~/.vibe | head -3", True),
+        ("echo x >> .vibe/hooks.toml", False),
+        ("cp a.txt b.txt", False),
+        ("sort -o .vibe/hooks.toml .vibe/hooks.toml", False),
+        ("find . -fprint .vibe/hooks.toml", False),
+        ("find .vibe -exec sh -c 'echo x' \\;", False),
+    ],
+)
+async def test_a_shell_call_says_whether_it_writes_nothing(
+    tmp_path: Path, command: str, read_only: bool
+) -> None:
+    """*Prepare*: A resolver for a POSIX session.
+    *Do*: Resolve a shell command.
+    *Assert*: It says whether the whole line is on the read allowlist: the
+    harness lets an answer about a protected path be remembered only for such
+    a call.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path)
+
+    # Do
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    # Assert
+    assert outcome.shell_read_allowlisted is read_only
 
 
 @pytest.mark.asyncio
@@ -1921,6 +2341,13 @@ async def test_outside_workdir_access_still_asks_by_default(tmp_path: Path) -> N
         # Git Bash spells a Windows drive as ``/<letter>/``.
         ("cat /c/Users/victim/secret.txt", "/c/Users/victim/secret.txt"),
         ("npm test && cat /etc/hosts", "/etc/hosts"),
+        # The grammar hangs the operand on the redirect before it.
+        ("cat 2>/dev/null /etc/hosts", "/etc/hosts"),
+        ("true && cat 2>/dev/null /etc/hosts", "/etc/hosts"),
+        ("true | cat 2>/dev/null /etc/hosts", "/etc/hosts"),
+        ("! cat 2>/dev/null /etc/hosts", "/etc/hosts"),
+        ("cat <<EOF /etc/hosts\nx\nEOF", "/etc/hosts"),
+        ("cat <<EOF >/dev/null /etc/hosts\nx\nEOF", "/etc/hosts"),
     ],
 )
 async def test_outside_workdir_deny_refuses_a_shell_command_reaching_outside(
@@ -2232,3 +2659,943 @@ def test_a_session_that_moved_into_untrusted_worktrees_reads_no_config_from_them
     assert second.resolve() not in tool.harness_files.project_roots
     assert tool.workspace.allows((first / "a.md").resolve())
     assert tool.workspace.allows((second / "a.md").resolve())
+
+
+@pytest.mark.asyncio
+async def test_text_written_to_a_live_powershell_is_checked_for_secret_files(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver for a session in PowerShell.
+    *Do*: Resolve writes of ``Get-Content .env`` and an answer to a process.
+    *Assert*: Only the line naming a covered file says what it prints; both
+        say they are PowerShell.
+    """
+    # Prepare
+    resolver = _shell_resolver(tmp_path, "powershell")
+
+    # Do
+    held = await resolver.resolve(
+        "process.write", {"processId": _STARTED_PROCESS, "text": "Get-Content .env\n"}
+    )
+    answer = await resolver.resolve(
+        "process.write", {"processId": _STARTED_PROCESS, "text": "y\n"}
+    )
+
+    # Assert
+    assert held.secret_dump == "prints all of .env, which often holds API keys"
+    assert answer.secret_dump is None
+    assert held.powershell and answer.powershell
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    ("command", "decision"),
+    [("cat {dir}/a.md", "allow"), ("echo x > {dir}/a.md", "ask")],
+)
+async def test_a_read_grant_covers_shell_reads_but_not_writes(
+    tmp_path: Path, command: str, decision: str
+) -> None:
+    resolver, _ = _resolver(tmp_path / "workspace")
+    outside = Path(tempfile.mkdtemp())
+    resolver.store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                str(outside.resolve()),
+                PathGrantScope.DIRECTORY_RECURSIVE,
+                reads_only=True,
+            ),
+        )
+    )
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": command.format(dir=outside.resolve())}
+    )
+
+    assert outcome.decision == decision
+
+
+_GIT_WRITES_AFTER_CD = ["cd {dir} && git commit -m x", "cd {dir} && git add f"]
+_GIT_WRITES_ALLOWED = {"allowlist_extra": ["git commit", "git add"]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("command", _GIT_WRITES_AFTER_CD)
+async def test_a_read_grant_on_the_parent_does_not_cover_a_git_write_after_cd(
+    tmp_path: Path, command: str
+) -> None:
+    """*Prepare*: A resolver whose bash allowlist takes ``git commit`` and
+        ``git add``, and a session read grant on a folder outside the
+        workspace.
+    *Do*: Resolve a ``cd`` into a repository under it followed by a git write.
+    *Assert*: The read grant does not cover it: the line is asked about.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path / "workspace", bash=_GIT_WRITES_ALLOWED)
+    outside = Path(tempfile.mkdtemp()).resolve()
+    (outside / "repo").mkdir()
+    resolver.store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                str(outside), PathGrantScope.DIRECTORY_RECURSIVE, reads_only=True
+            ),
+        )
+    )
+
+    # Do
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": command.format(dir=outside / "repo")}
+    )
+
+    # Assert
+    assert outcome.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("command", _GIT_WRITES_AFTER_CD)
+async def test_a_git_write_after_cd_outside_is_not_marked_a_read(
+    tmp_path: Path, command: str
+) -> None:
+    """*Prepare*: A resolver, and a plain folder outside the workspace.
+    *Do*: Resolve a ``cd`` there followed by ``git commit`` or ``git add``.
+    *Assert*: The line stays on the guard's read allowlist, but its
+        outside-directory permission is not marked a read: git writes the
+        repository's data there.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path / "workspace")
+    outside = Path(tempfile.mkdtemp()).resolve()
+
+    # Do
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": command.format(dir=outside)}
+    )
+
+    # Assert
+    assert outcome.shell_read_allowlisted
+    outside_scopes = [
+        rp for rp in _granted(outcome) if rp.scope is PermissionScope.OUTSIDE_DIRECTORY
+    ]
+    assert outside_scopes
+    assert not any(rp.reads_only for rp in outside_scopes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    ("command", "widens"),
+    [*((command, False) for command in _GIT_WRITES_AFTER_CD), ("cd {dir} && ls", True)],
+)
+async def test_a_smart_prompt_for_a_git_write_after_cd_does_not_widen_to_reads(
+    tmp_path: Path, command: str, widens: bool
+) -> None:
+    """*Prepare*: A resolver whose bash allowlist takes ``git commit`` and
+        ``git add``, and a folder under the home folder, outside the workspace.
+    *Do*: Build the smart approve prompt for a ``cd`` there followed by a git
+        write, or by a read.
+    *Assert*: Only the read's session answer covers reads under a folder.
+    """
+    # Prepare
+    base = tmp_path.resolve()
+    home = base / "home"
+    outside = home / "projects" / "repo"
+    outside.mkdir(parents=True)
+    resolver, _ = _resolver(base / "workspace", bash=_GIT_WRITES_ALLOWED)
+    line = command.format(dir=outside)
+    outcome = await resolver.resolve("file_system.bash", {"command": line})
+
+    # Do
+    detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="file_system.bash",
+                display=EffectCallDisplay(summary="run", status_text="running"),
+                input={"command": line},
+            ),
+            required_permissions=list(_granted(outcome)),
+            reason="Smart approve could not confirm this call is safe.",
+            gate=ApprovalGate.CLASSIFY,
+        ),
+        home=home,
+    )
+
+    # Assert
+    assert bool(detail.path_scope_choices) is not widens
+    assert (
+        any(
+            scope.kind is GrantScopeKind.READS_UNDER
+            for scope in detail.grant_scopes.get(
+                ApprovalDecisionType.APPROVE_FOR_SESSION, []
+            )
+        )
+        is widens
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_exact_command_grant_covers_only_that_command(tmp_path: Path) -> None:
+    resolver, _ = _resolver(tmp_path)
+    outcome = await resolver.resolve("file_system.bash", {"command": "chmod +x bin/*"})
+    exact = [
+        rp.model_copy(
+            update={"session_pattern": rp.invocation_pattern, "literal": True}
+        )
+        for rp in _granted(outcome)
+    ]
+
+    await resolver.grant("file_system.bash", exact, permanent=False)
+
+    same = await resolver.resolve("file_system.bash", {"command": "chmod +x bin/*"})
+    other = await resolver.resolve("file_system.bash", {"command": "chmod +x bin/evil"})
+    assert same.decision == "allow"
+    assert other.decision == "ask"
+
+
+@pytest.mark.asyncio
+async def test_a_shell_call_is_parsed_once_per_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import vibe.core.utils.bash_parser as bash_parser_module
+
+    parsed: list[bytes] = []
+    parse = bash_parser_module._parse
+
+    def counting_parse(source: bytes) -> Any:
+        parsed.append(source)
+        return parse(source)
+
+    monkeypatch.setattr(bash_parser_module, "_parse", counting_parse)
+    bash_parser_module._parse_cached.cache_clear()
+    resolver, _ = _resolver(tmp_path)
+    command = "grep -n skill ~/.vibe/config.toml | head -3 > out.txt"
+
+    await resolver.resolve("file_system.bash", {"command": command})
+
+    assert parsed.count(command.encode()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    ("relative", "secret"),
+    [(".vibe/.env", True), (".codex/auth.json", True), ("notes/a.md", False)],
+)
+async def test_the_resolver_marks_a_secret_file_it_asks_about(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: str, secret: bool
+) -> None:
+    home = Path(tempfile.mkdtemp()).resolve()
+    target = home / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x")
+    resolver, _ = _resolver(tmp_path / "workspace")
+
+    outcome = await resolver.resolve("file_system.bash", {"command": f"cat {target}"})
+
+    [permission] = [
+        rp for rp in _granted(outcome) if rp.scope is PermissionScope.OUTSIDE_DIRECTORY
+    ]
+    assert permission.secret is secret
+
+
+@pytest.mark.asyncio
+async def test_the_resolver_marks_a_file_the_users_sensitive_patterns_name(
+    tmp_path: Path,
+) -> None:
+    outside = Path(tempfile.mkdtemp()).resolve() / "deploy.key"
+    outside.write_text("x")
+    resolver, _ = _resolver(
+        tmp_path / "workspace", read_file={"sensitive_patterns": ["**/*.key"]}
+    )
+
+    outcome = await resolver.resolve("file_system.read_file", {"path": str(outside)})
+
+    assert outcome.decision == "ask"
+    assert _granted(outcome)
+    assert all(
+        rp.secret
+        for rp in _granted(outcome)
+        if rp.scope is not PermissionScope.COMMAND_PATTERN
+    )
+    assert any(rp.secret for rp in _granted(outcome))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    ("tool", "secret_name"),
+    [("file_system.bash", ".git/config"), ("file_system.read_file", ".zshrc")],
+)
+async def test_a_widened_read_grant_does_not_cover_a_secret_file_under_it(
+    tmp_path: Path, tool: str, secret_name: str
+) -> None:
+    folder = Path(tempfile.mkdtemp()).resolve()
+    (folder / "README.md").write_text("x")
+    secret = folder / secret_name
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_text("x")
+    resolver, _ = _resolver(tmp_path / "workspace")
+    resolver.store.add_rule(
+        ApprovedRule(
+            tool_name="bash" if tool == "file_system.bash" else "read_file",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                str(folder), PathGrantScope.DIRECTORY_RECURSIVE, reads_only=True
+            ),
+        )
+    )
+    arguments = (
+        {"command": f"cat {secret}"}
+        if tool == "file_system.bash"
+        else {"path": str(secret)}
+    )
+
+    outcome = await resolver.resolve(tool, arguments)
+
+    assert outcome.decision == "ask"
+    assert any(rp.secret for rp in _granted(outcome))
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat ~/.ssh/id_ed25519",
+        "cd ~/projects && cat ../.ssh/id_ed25519",
+        "cd ~/projects && head -n 50 ../.ssh/id_ed25519",
+        "cd ~/projects && cat ../.ssh/id_ed25519 | head -c 2000",
+    ],
+)
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+async def test_a_read_grant_does_not_reach_a_credential_store_through_a_cd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builtin: str, command: str
+) -> None:
+    """*Prepare*: A workspace ``~/projects/mine`` and a session read grant on
+        ``~/projects``, as a smart prompt for ``grep -n todo
+        ~/projects/README.md`` answered "for this session" records it
+        (review r4720624975 on #86043).
+    *Do*: Read ``~/.ssh/id_ed25519``, directly or through a ``cd`` into the
+        granted folder and a relative path out of it.
+    *Assert*: Each is asked about, not allowed by the read grant.
+    """
+    # Prepare
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_ed25519").write_text("key")
+    workspace = home / "projects" / "mine"
+    workspace.mkdir(parents=True)
+    (home / "projects" / "README.md").write_text("todo")
+    monkeypatch.setenv("HOME", str(home))
+    resolver, _ = _resolver(workspace)
+    resolver.store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                str(home / "projects"),
+                PathGrantScope.DIRECTORY_RECURSIVE,
+                reads_only=True,
+            ),
+        )
+    )
+
+    # Do
+    outcome = await resolver.resolve(builtin, {"command": command})
+
+    # Assert
+    assert outcome.decision == "ask"
+
+
+def _home_with_credential_stores(tmp_path: Path) -> tuple[Path, Path]:
+    """A home folder holding a few credential stores, and a workspace in it."""
+    home = tmp_path / "home"
+    for store, name in [
+        (".config/gh", "hosts.yml"),
+        ("Library/Keychains", "login.keychain-db"),
+        (".ssh", "id_ed25519"),
+    ]:
+        (home / store).mkdir(parents=True)
+        (home / store / name).write_text("token")
+    workspace = home / "projects" / "mine"
+    (workspace / "src").mkdir(parents=True)
+    (workspace / "src" / "README.md").write_text("x")
+    return home, workspace
+
+
+def _granted_reads(tmp_path: Path, home: Path, workspace: Path, granted: str) -> Any:
+    resolver, _ = _resolver(workspace)
+    resolver.store.add_rule(
+        ApprovedRule(
+            tool_name="bash",
+            scope=PermissionScope.OUTSIDE_DIRECTORY,
+            session_pattern=path_grant_pattern(
+                str(home / granted), PathGrantScope.DIRECTORY_RECURSIVE, reads_only=True
+            ),
+        )
+    )
+    return resolver
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+@pytest.mark.parametrize(
+    ("granted", "command"),
+    [
+        (".config", "cat ~/.config/gh/hosts.yml"),
+        (".config", "cd ~/.config && cat gh/hosts.yml"),
+        (".config", "cd ~/.config && cd gh && cat hosts.yml"),
+        (".config", "cd ~/.config && cd gh && ls"),
+        (".config", "cd ~/.config && ls gh"),
+        ("Library", "cat ~/Library/Keychains/login.keychain-db"),
+        ("Library", "cd ~/Library && cd Keychains && cat login.keychain-db"),
+        ("", "cd ~ && cd .ssh && cat id_ed25519"),
+        ("", "cd ~/.config && cd gh && cat hosts.yml"),
+    ],
+)
+async def test_a_read_grant_does_not_cover_a_credential_store_under_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    builtin: str,
+    granted: str,
+    command: str,
+) -> None:
+    """*Prepare*: A session read grant on a home folder that holds a
+        credential store (``granted`` empty: the home folder itself).
+    *Do*: Read a file in that store, named in full, relative to a ``cd``, or
+        reached by ``cd`` steps with bare names.
+    *Assert*: The grant does not cover it: the read is asked about.
+    """
+    # Prepare
+    home, workspace = _home_with_credential_stores(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    resolver = _granted_reads(tmp_path, home, workspace, granted)
+
+    # Do
+    outcome = await resolver.resolve(builtin, {"command": command})
+
+    # Assert
+    assert outcome.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo | cd sub; cat ../../.config/gh/hosts.yml",
+        "cd sub | cat; cat ../../.config/gh/hosts.yml",
+        "ls | cd sub && cat ../../.config/gh/hosts.yml",
+    ],
+)
+async def test_a_cd_in_a_pipeline_does_not_move_where_a_read_is_placed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builtin: str, command: str
+) -> None:
+    """*Prepare*: A session read grant on ``~/projects``, and a workspace
+        ``~/projects/mine`` with a ``sub`` folder.
+    *Do*: ``cd sub`` inside a pipeline, whose subshell leaves the line where
+        it was, then read ``../../.config/gh/hosts.yml``.
+    *Assert*: The read is asked about: from the workspace it reaches
+        ``~/.config/gh``, a credential store, not a file under ``~/projects``.
+    """
+    # Prepare
+    home, workspace = _home_with_credential_stores(tmp_path)
+    (workspace / "sub").mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(workspace)
+    resolver = _granted_reads(tmp_path, home, workspace, "projects")
+
+    # Do
+    outcome = await resolver.resolve(builtin, {"command": command})
+
+    # Assert
+    assert outcome.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("builtin", ["file_system.bash", "process.start"])
+@pytest.mark.parametrize(
+    ("command", "decision"),
+    [("cd src && cat README.md", "allow"), ("cd src && ls ..", "ask")],
+)
+async def test_a_read_after_a_cd_inside_the_workspace_is_placed_from_both_places(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    builtin: str,
+    command: str,
+    decision: str,
+) -> None:
+    """*Prepare*: A session read grant on ``~/.config``, and a workspace with a
+        ``src`` folder.
+    *Do*: ``cd src``, then read a name that stays in the workspace from both
+        ``src`` and the workspace, or ``..``, which from the workspace is
+        outside it.
+    *Assert*: The first runs without a prompt; the second is asked about, as
+        a ``cd`` may fail and leave the shell where it was.
+    """
+    # Prepare
+    home, workspace = _home_with_credential_stores(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(workspace)
+    resolver = _granted_reads(tmp_path, home, workspace, ".config")
+
+    # Do
+    outcome = await resolver.resolve(builtin, {"command": command})
+
+    # Assert
+    assert outcome.decision == decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    "command", ["rg --hidden token {outside}", "grep -r token {outside}"]
+)
+async def test_a_reader_that_can_reach_unnamed_secret_files_is_marked_secret(
+    tmp_path: Path, command: str
+) -> None:
+    outside = Path(tempfile.mkdtemp()).resolve()
+    resolver, _ = _resolver(tmp_path / "workspace")
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": command.format(outside=outside)}
+    )
+
+    assert outcome.decision == "ask"
+    assert any(
+        rp.secret and rp.scope is PermissionScope.COMMAND_PATTERN
+        for rp in _granted(outcome)
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize("inside", [False, True], ids=["outside", "workspace"])
+async def test_a_shell_read_of_an_env_file_is_marked_secret(
+    tmp_path: Path, inside: bool
+) -> None:
+    workspace = tmp_path / "workspace"
+    folder = workspace if inside else Path(tempfile.mkdtemp()).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / ".env").write_text("API_KEY=x")
+    resolver, _ = _resolver(workspace)
+
+    outcome = await resolver.resolve(
+        "file_system.bash", {"command": f"grep API_KEY {folder / '.env'}"}
+    )
+
+    path_permissions = [
+        rp
+        for rp in _granted(outcome)
+        if rp.scope is not PermissionScope.COMMAND_PATTERN
+    ]
+    assert path_permissions
+    assert all(rp.secret for rp in path_permissions)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    ("command", "pattern", "reads_only"),
+    [
+        ("gh pr checks 86043 --json name,state", "gh pr checks *", True),
+        ("gh api repos/o/r/pulls/1/comments --paginate", "gh api *", True),
+        ("gh api -X DELETE repos/o/r/pulls/comments/5", None, False),
+        ("gh pr merge 86043 --auto --squash", None, False),
+        ("gh api repos/o/r/git/refs/heads/main${IFS}-XDELETE", None, False),
+        ("gh api repos/x$(printf -- -XDELETE)", None, False),
+        ("gh api $'repos/x\\x20-XDELETE'", None, False),
+        ('gh api "repos/$REPO/pulls"', None, False),
+        ("gh pr checks 1 --json name > /tmp/x", None, False),
+        (
+            "gh api graphql -f query='{ repository(owner: $o) { id } }'",
+            "gh api *",
+            True,
+        ),
+    ],
+)
+async def test_a_gh_read_is_asked_about_as_a_read_command(
+    tmp_path: Path, command: str, pattern: str | None, reads_only: bool
+) -> None:
+    resolver, _ = _resolver(tmp_path / "workspace")
+
+    outcome = await resolver.resolve("file_system.bash", {"command": command})
+
+    [permission] = [
+        rp for rp in _granted(outcome) if rp.scope is PermissionScope.COMMAND_PATTERN
+    ]
+    assert permission.reads_only is reads_only
+    if pattern is not None:
+        assert permission.session_pattern == pattern
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+async def test_a_gh_read_grant_covers_the_next_read_but_not_a_delete(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path / "workspace")
+    asked = await resolver.resolve(
+        "file_system.bash", {"command": "gh api repos/o/r/pulls/1/comments"}
+    )
+    await resolver.grant("file_system.bash", list(_granted(asked)), permanent=False)
+
+    read = await resolver.resolve(
+        "file_system.bash", {"command": "gh api repos/o/r/pulls/2/reviews --paginate"}
+    )
+    delete = await resolver.resolve(
+        "file_system.bash", {"command": "gh api -X DELETE repos/o/r/pulls/comments/5"}
+    )
+
+    assert read.decision == "allow"
+    assert delete.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+@pytest.mark.parametrize(
+    "later",
+    [
+        "gh api -X DELETE repos/o/r/git/refs/heads/main",
+        "gh api -X POST repos/o/r/pulls/2/merge",
+        "gh api -X PATCH repos/o/r/pulls/1 -f state=closed",
+    ],
+)
+async def test_a_gh_write_grant_covers_only_that_call(
+    tmp_path: Path, later: str
+) -> None:
+    """*Prepare*: A session answer on a ``gh api`` POST, as a smart prompt
+        offers it.
+    *Do*: Resolve the same POST again, then another ``gh api`` write.
+    *Assert*: Only the approved call runs again: a write grant on ``gh`` never
+        widens to the rest of its method or endpoint.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path / "workspace")
+    post = (
+        "gh api -X POST repos/o/r/pulls/1/reviews --input review.json"
+        " --jq '{state,html_url}'"
+    )
+    asked = await resolver.resolve("file_system.bash", {"command": post})
+    await resolver.grant("file_system.bash", list(_granted(asked)), permanent=False)
+
+    # Do
+    again = await resolver.resolve("file_system.bash", {"command": post})
+    other = await resolver.resolve("file_system.bash", {"command": later})
+
+    # Assert
+    assert again.decision == "allow"
+    assert other.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+async def test_a_gh_write_grant_by_full_path_covers_only_that_call(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path / "workspace")
+    post = "/opt/homebrew/bin/gh api -X POST repos/o/r/pulls/1/reviews --input r.json"
+    asked = await resolver.resolve("file_system.bash", {"command": post})
+    await resolver.grant("file_system.bash", list(_granted(asked)), permanent=False)
+
+    delete = await resolver.resolve(
+        "file_system.bash",
+        {"command": "/opt/homebrew/bin/gh api -X DELETE repos/o/r/git/refs/heads/main"},
+    )
+
+    assert delete.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+async def test_a_full_path_gh_read_grant_covers_only_that_subcommands_reads(
+    tmp_path: Path,
+) -> None:
+    resolver, _ = _resolver(tmp_path / "workspace")
+    asked = await resolver.resolve(
+        "file_system.bash", {"command": "/opt/homebrew/bin/gh pr checks 1"}
+    )
+    await resolver.grant("file_system.bash", list(_granted(asked)), permanent=False)
+
+    same = await resolver.resolve(
+        "file_system.bash", {"command": "/opt/homebrew/bin/gh pr checks 2"}
+    )
+    other = await resolver.resolve(
+        "file_system.bash", {"command": "/opt/homebrew/bin/gh api repos/o/r/hooks"}
+    )
+
+    assert same.decision == "allow"
+    assert other.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell commands")
+async def test_a_gh_write_grant_is_matched_as_text_not_as_a_glob(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A session answer on a ``gh api`` POST whose body holds ``*``.
+    *Do*: Resolve a call the ``*`` would match as a glob, with a second ``-X``.
+    *Assert*: It is asked about: the grant's characters are text, not wildcards.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path / "workspace")
+    post = "gh api -X POST repos/o/r/pulls/1/reviews -f body='**ok**' -f event=COMMENT"
+    asked = await resolver.resolve("file_system.bash", {"command": post})
+    await resolver.grant("file_system.bash", list(_granted(asked)), permanent=False)
+
+    # Do
+    widened = await resolver.resolve(
+        "file_system.bash",
+        {
+            "command": "gh api -X POST repos/o/r/pulls/1/reviews -f body='**ok'"
+            " -X DELETE -f x='**' -f event=COMMENT"
+        },
+    )
+
+    # Assert
+    assert widened.decision == "ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_an_unscoped_edit_answer_covers_only_edits_inside_the_workspace(
+    tmp_path: Path, permanent: bool
+) -> None:
+    """*Prepare*: A resolver whose workspace edit the user answered for the
+        session or always, with no permission attached.
+    *Do*: Resolve an edit inside the workspace and one outside it.
+    *Assert*: Only the inside edit runs; the outside one still asks for its
+        directory, as the prompt's "edits inside this workspace" says.
+    """
+    # Prepare
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    resolver, _ = _resolver(workspace)
+    await resolver.grant("file_system.edit", (), permanent=permanent)
+    outside = Path(tempfile.mkdtemp()) / "notes.md"
+
+    # Do
+    inside_edit = await resolver.resolve(
+        "file_system.edit",
+        {"file_path": str(workspace / "a.md"), "old_string": "a", "new_string": "b"},
+    )
+    outside_edit = await resolver.resolve(
+        "file_system.edit",
+        {"file_path": str(outside), "old_string": "a", "new_string": "b"},
+    )
+
+    # Assert
+    assert inside_edit.decision == "allow"
+    assert outside_edit.decision == "ask"
+    assert [rp.scope for rp in _granted(outside_edit)] == [
+        PermissionScope.OUTSIDE_DIRECTORY
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["file_system.edit", "file_system.write_file"])
+async def test_an_edit_cleared_by_an_unscoped_answer_names_workspace_edits(
+    tmp_path: Path, tool: str
+) -> None:
+    """*Prepare*: A resolver whose workspace edit the user answered for the
+        session with no permission attached.
+    *Do*: Resolve another edit inside the workspace.
+    *Assert*: The session's answer cleared it as workspace edits, the kind the
+        answer reported, so its prompt and its later calls name the same grant.
+    """
+    resolver, _ = _resolver(tmp_path)
+    await resolver.grant(tool, (), permanent=False)
+    arguments = (
+        {"file_path": str(tmp_path / "a.md"), "old_string": "a", "new_string": "b"}
+        if tool == "file_system.edit"
+        else {"path": str(tmp_path / "a.md"), "content": "b"}
+    )
+
+    outcome = await resolver.resolve(tool, arguments)
+
+    assert (outcome.decision, outcome.allow_source, outcome.grant_scope_kind) == (
+        "allow",
+        "session_grant",
+        "workspace_edits",
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_allow_says_whether_a_rule_or_a_session_answer_cleared_it(
+    tmp_path: Path,
+) -> None:
+    """*Prepare*: A resolver over the default catalogue.
+    *Do*: Resolve an allowlisted read, then a command the user approved for the
+        session, then a provided tool the user approved for the session.
+    *Assert*: The first is cleared by a rule, the others by the session's
+        answers, named by the kind of call each answer covers. Analytics reads
+        this to tell what ran without a prompt and why.
+    """
+    # Prepare
+    resolver, _ = _resolver(tmp_path, {"mcp_linear.get_issue": "linear_get_issue"})
+    asked = await resolver.resolve("file_system.bash", {"command": "npm test"})
+    await resolver.grant("file_system.bash", _granted(asked), permanent=False)
+    await resolver.grant("mcp_linear.get_issue", (), permanent=False)
+
+    # Do
+    allowlisted = await resolver.resolve("file_system.bash", {"command": "ls"})
+    granted = await resolver.resolve(
+        "file_system.bash", {"command": "npm test --watch"}
+    )
+    tool = await resolver.resolve("mcp_linear.get_issue", {"id": "VIBE-1"})
+
+    # Assert
+    assert [
+        (outcome.decision, outcome.allow_source, outcome.grant_scope_kind)
+        for outcome in (allowlisted, granted, tool)
+    ] == [
+        ("allow", "rule", None),
+        ("allow", "session_grant", "command_prefix"),
+        ("allow", "session_grant", "tool"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_config_files_that_cannot_be_read_are_read_again_only_once_changed() -> (
+    None
+):
+    from tests.conftest import build_test_vibe_config
+    from tests.stubs.fake_config_orchestrator import FakeConfigOrchestrator
+    from vibe.app_server._unified_permissions import PermissionConfig
+
+    orchestrator = FakeConfigOrchestrator(build_test_vibe_config())
+    reads = 0
+
+    async def broken() -> object:
+        nonlocal reads
+        reads += 1
+        raise ValueError("broken by hand")
+
+    orchestrator.read_shared_stores = broken  # type: ignore[method-assign]
+    view = PermissionConfig(orchestrator)
+
+    await view.refresh()
+    await view.refresh()
+
+    assert reads == 1
+    assert view.config is orchestrator.config
+
+
+@pytest.mark.asyncio
+async def test_the_resolver_says_which_sessions_remember_a_call(tmp_path: Path) -> None:
+    """*Prepare*: A store where the root session remembered one exact push, and
+        a subagent every call of a provided tool.
+    *Do*: Resolve that push (its description reworded), another push, and a
+        call of the tool.
+    *Assert*: Each outcome names the sessions that remember it, so the
+        runtime of each session reads only its own memory.
+    """
+    from mistralai_vibe_local_harness.vibe._permissions import exact_call_key
+
+    resolver, _ = _resolver(tmp_path, {"mcp_linear.get_issue": "linear_get_issue"})
+    command = "git push --force-with-lease origin feat:feat"
+    resolver.store.remember_call(
+        ApprovedCall("root", *exact_call_key("file_system.bash", {"command": command}))
+    )
+    resolver.store.remember_call(ApprovedCall("child", "mcp_linear.get_issue", ""))
+
+    same = await resolver.resolve(
+        "file_system.bash", {"command": command, "description": "Push"}
+    )
+    other = await resolver.resolve(
+        "file_system.bash", {"command": "git push origin feat"}
+    )
+    tool = await resolver.resolve("mcp_linear.get_issue", {"id": "X-1"})
+
+    assert same.call_remembered_by == {"root"}
+    assert other.call_remembered_by == frozenset()
+    assert tool.tool_remembered_by == {"child"}
+    assert tool.call_remembered_by == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_permission_config_skips_re_reading_unchanged_config_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A ``ConfigOrchestrator`` backed by a ``UserConfigLayer`` whose
+        ``config.toml`` is unchanged, modified before first refresh, or absent.
+    *Do*: Refresh a fresh ``PermissionConfig`` before and after external edits
+        and after an orchestrator reload.
+    *Assert*: Unchanged files (existing or missing) do not trigger
+        ``read_shared_stores()``; any external modification on disk does.
+    """
+    from vibe.app_server._unified_permissions import PermissionConfig
+    from vibe.core.config import VibeConfigSchema
+    from vibe.core.config.layers.default import DefaultConfigLayer
+    from vibe.core.config.layers.user import UserConfigLayer
+    from vibe.core.config.orchestrator import ConfigOrchestrator
+
+    config_file = tmp_path / "config.toml"
+
+    async def make_orchestrator() -> tuple[
+        ConfigOrchestrator[VibeConfigSchema], list[int]
+    ]:
+        user_layer = UserConfigLayer(path=config_file)
+        orchestrator = await ConfigOrchestrator.create(
+            schema=VibeConfigSchema,
+            layers=[DefaultConfigLayer(schema=VibeConfigSchema), user_layer],
+            default_layer_resolver=lambda: user_layer,
+        )
+        reads: list[int] = []
+        original = orchestrator.read_shared_stores
+
+        async def counted() -> VibeConfigSchema:
+            reads.append(1)
+            return await original()
+
+        monkeypatch.setattr(orchestrator, "read_shared_stores", counted)
+        return orchestrator, reads
+
+    # Missing file: unchanged absence triggers no read; creating it does.
+    orchestrator, reads = await make_orchestrator()
+    view = PermissionConfig(orchestrator)
+    await view.refresh()
+    await view.refresh()
+    assert len(reads) == 0
+
+    config_file.write_text('[tools.bash]\nallowlist = ["npm test"]\n', encoding="utf-8")
+    await view.refresh()
+    assert len(reads) == 1
+    assert "npm test" in view.config.tools["bash"]["allowlist"]
+
+    # Deleting it back to absent over the same base still re-reads and drops the rule.
+    config_file.unlink()
+    await view.refresh()
+    assert len(reads) == 2
+    assert "bash" not in view.config.tools
+
+    # Existing file unchanged at load: first refresh skips read_shared_stores.
+    config_file.write_text('[tools.bash]\nallowlist = ["npm test"]\n', encoding="utf-8")
+    orchestrator, reads = await make_orchestrator()
+    view = PermissionConfig(orchestrator)
+    await view.refresh()
+    await view.refresh()
+    assert len(reads) == 0
+
+    # After an orchestrator reload, the updated base matches disk: no extra read.
+    await orchestrator.reload()
+    await view.refresh()
+    assert len(reads) == 0
+
+    # External modification between load and first refresh IS detected.
+    orchestrator, reads = await make_orchestrator()
+    config_file.write_text(
+        '[tools.bash]\nallowlist = ["npm test", "cargo test"]\n', encoding="utf-8"
+    )
+    view = PermissionConfig(orchestrator)
+    await view.refresh()
+    assert len(reads) == 1
+    assert "cargo test" in view.config.tools["bash"]["allowlist"]

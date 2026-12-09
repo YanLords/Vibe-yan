@@ -145,19 +145,6 @@ async def test_assignments_dedupes_multiple_tracks_for_one_feature() -> None:
 
 
 @pytest.mark.asyncio
-async def test_assignments_returns_empty_without_confirmed_assignment() -> None:
-    response = _response({
-        ExperimentName.SYSTEM_PROMPT.value: {
-            "defaultValue": "cli",
-            "rules": [{"force": "explore", "tracks": []}],
-        }
-    })
-    manager = ExperimentManager(client=_StubClient(response))
-    await manager.initialize(_attrs())
-    assert manager.assignments() == []
-
-
-@pytest.mark.asyncio
 async def test_config_variants_include_forced_rule_without_assignment() -> None:
     response = _response({
         ExperimentName.SYSTEM_PROMPT.value: {
@@ -467,7 +454,7 @@ async def test_initialize_twice_replaces_response() -> None:
     second = _response({
         ExperimentName.SYSTEM_PROMPT.value: {
             "defaultValue": "cli",
-            "rules": [{"force": "lean", "tracks": []}],
+            "rules": [{"force": "tests", "tracks": []}],
         }
     })
 
@@ -491,7 +478,7 @@ async def test_initialize_twice_replaces_response() -> None:
     await manager.initialize(_attrs())
     assert manager.get_variant(ExperimentName.SYSTEM_PROMPT) == "explore"
     await manager.initialize(_attrs())
-    assert manager.get_variant(ExperimentName.SYSTEM_PROMPT) == "lean"
+    assert manager.get_variant(ExperimentName.SYSTEM_PROMPT) == "tests"
     assert client.call_count == 2
 
 

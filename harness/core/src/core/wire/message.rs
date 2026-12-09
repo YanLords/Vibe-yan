@@ -6,7 +6,9 @@ use serde_json::json;
 
 use crate::core::wire::content::ContentBlock;
 use crate::core::wire::content::text_content;
-use crate::core::wire::content::validate_non_empty_content;
+use crate::core::wire::content::{
+    is_source_image, validate_image_sources, validate_non_empty_content,
+};
 use crate::core::wire::tool::ToolCall;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -140,6 +142,12 @@ pub(crate) struct StoredMessage {
     pub source: StoredMessageSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_index: Option<u64>,
+    /// The ID of the Turn whose group holds the message. Every message of a group carries the
+    /// same label, or none: context waiting for the next Turn stays unlabelled until a Turn
+    /// adopts its group, and a compaction labels the whole rebuilt group with the Turn running
+    /// or last ended when it ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
     /// Set on the note Core appends when instructions are set or removed.
     /// Compaction keeps only the newest note of each live key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,6 +186,12 @@ impl InstructionsNote {
     }
 }
 
+/// Instructions keys under these prefixes, in any letter case, hold Core's
+/// catalogs. A Runtime cannot set or remove them, so no Runtime key reads like
+/// one of Core's to the model. The instructions bound leaves them out, since
+/// the size checks already count the catalogs in the system prompt.
+const CORE_KEY_PREFIXES: [&str; 2] = ["core.", "core:"];
+
 /// The longest instructions key, in characters.
 pub(crate) const MAX_INSTRUCTIONS_KEY_CHARS: usize = 128;
 
@@ -198,6 +212,32 @@ pub(crate) fn validate_instructions_key(key: &str) -> Result<(), String> {
     {
         return Err(
             "instructions key may contain only ASCII letters, digits, '.', '_', ':' and '-'"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn is_core_key(key: &str) -> bool {
+    CORE_KEY_PREFIXES.iter().any(|prefix| {
+        key.get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+    })
+}
+
+/// Checks a key a Runtime names: its shape, and that it is not a core key.
+/// Checkpoint restore checks only the shape, since it restores Core's own
+/// notes.
+pub(crate) fn validate_runtime_instructions_key(key: &str) -> Result<(), String> {
+    validate_instructions_key(key)?;
+    reject_core_key(key)
+}
+
+fn reject_core_key(key: &str) -> Result<(), String> {
+    if is_core_key(key) {
+        return Err(
+            "instructions keys starting with 'core.' or 'core:', in any letter case, \
+             are reserved for the harness"
                 .to_string(),
         );
     }
@@ -299,29 +339,52 @@ impl Message {
             }
             Self::User { content, .. } => {
                 validate_non_empty_content(content, "user message content")?;
+                validate_image_sources(content)?;
             }
-            Self::Assistant { content } => {
-                if content.is_empty() {
-                    return Err(CoreError::invalid_command(
-                        "assistant message must contain at least one assistant part",
-                    ));
-                }
-                for part in content {
-                    if let AssistantPart::Semantic(AssistantSemanticPart::Reasoning {
-                        content, ..
-                    }) = part
-                        && content.is_empty()
-                    {
-                        return Err(CoreError::invalid_command(
-                            "reasoning part must contain at least one reasoning item",
-                        ));
-                    }
-                }
-            }
-            Self::Tool { .. } => {}
+            Self::Assistant { content } => validate_assistant_parts(content)?,
+            Self::Tool { content, .. } => validate_image_sources(content)?,
         }
         Ok(())
     }
+}
+
+/// Refuses assistant parts no assistant message may hold: none at all, a
+/// reasoning part without items, or a source image. Only a Runtime gives Core a
+/// source image, for bytes it holds; a model, or a Hook or an import speaking
+/// for one, cannot.
+pub(crate) fn validate_assistant_parts(parts: &[AssistantPart]) -> Result<(), CoreError> {
+    if parts.is_empty() {
+        return Err(CoreError::invalid_command(
+            "assistant message must contain at least one assistant part",
+        ));
+    }
+    for part in parts {
+        match part {
+            AssistantPart::Content(block) => validate_assistant_content([block])?,
+            AssistantPart::Semantic(AssistantSemanticPart::Reasoning { content, .. })
+                if content.is_empty() =>
+            {
+                return Err(CoreError::invalid_command(
+                    "reasoning part must contain at least one reasoning item",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a source image in assistant content, well-formed or not; see
+/// `validate_assistant_parts`.
+pub(crate) fn validate_assistant_content<'a>(
+    content: impl IntoIterator<Item = &'a ContentBlock>,
+) -> Result<(), CoreError> {
+    if content.into_iter().any(is_source_image) {
+        return Err(CoreError::invalid_command(
+            "assistant content cannot hold a source image",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn tool_calls_from_parts(parts: &[AssistantPart]) -> Vec<ToolCall> {
@@ -354,11 +417,19 @@ pub(crate) fn tool_calls_from_parts(parts: &[AssistantPart]) -> Vec<ToolCall> {
 }
 
 impl StoredMessage {
+    /// Whether the message is a note under one of Core's keys.
+    pub(crate) fn is_core_instructions(&self) -> bool {
+        self.instructions
+            .as_ref()
+            .is_some_and(|note| is_core_key(note.key()))
+    }
+
     pub(crate) fn visible(message: Message) -> Self {
         Self {
             message,
             source: StoredMessageSource::History,
             turn_index: None,
+            turn_id: None,
             instructions: None,
         }
     }
@@ -368,6 +439,7 @@ impl StoredMessage {
             message,
             source: StoredMessageSource::Injection,
             turn_index: None,
+            turn_id: None,
             instructions: None,
         }
     }
@@ -386,6 +458,7 @@ impl StoredMessage {
             message,
             source: StoredMessageSource::GeneratedSystem,
             turn_index: None,
+            turn_id: None,
             instructions: None,
         }
     }

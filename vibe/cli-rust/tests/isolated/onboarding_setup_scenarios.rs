@@ -152,13 +152,15 @@ fn statuses(events: &[SignInEvent]) -> Vec<&'static str> {
         .iter()
         .map(|event| match event {
             SignInEvent::Started { .. } => "started",
+            SignInEvent::DeviceFlowStarted => "device_flow_started",
+            SignInEvent::DeviceCodeReady { .. } => "device_code_ready",
             SignInEvent::StatusChanged(SignInStatus::OpeningBrowser) => "opening",
             SignInEvent::StatusChanged(SignInStatus::Waiting) => "waiting",
             SignInEvent::StatusChanged(SignInStatus::Exchanging) => "exchanging",
             SignInEvent::StatusChanged(SignInStatus::Completed) => "status-completed",
             SignInEvent::Completed { .. } => "completed",
             SignInEvent::Failed { .. } => "failed",
-            SignInEvent::OidcCompleted => "oidc_completed",
+            SignInEvent::OidcCompleted { .. } => "oidc_completed",
         })
         .collect()
 }

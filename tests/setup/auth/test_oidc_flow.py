@@ -5,9 +5,12 @@ import base64
 from collections.abc import Callable
 from dataclasses import dataclass, field
 import hashlib
+import json
 import logging
 import os
 from pathlib import Path
+import subprocess
+import sys
 from threading import Event
 import time
 from typing import Any, cast
@@ -159,12 +162,8 @@ class FakeIssuer:
                 assert form["redirect_uri"] == [self.authorization["redirect_uri"][0]]
                 verifier = form["code_verifier"][0]
                 assert 43 <= len(verifier) <= 128
-                challenge = (
-                    base64
-                    .urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
-                    .rstrip(b"=")
-                    .decode()
-                )
+                digest = hashlib.sha256(verifier.encode()).digest()
+                challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
                 assert self.authorization["code_challenge"] == [challenge]
                 assert verifier not in urlencode(self.authorization, doseq=True)
                 payload = self.initial_response
@@ -229,6 +228,7 @@ def isolated_oidc_env(monkeypatch: pytest.MonkeyPatch) -> None:
         if name.startswith("VIBE_CLI_OIDC_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_CLI_OIDC_FLOW", "browser")
     monkeypatch.setenv("VIBE_CLI_OIDC_ISSUER", ISSUER)
     monkeypatch.setenv("VIBE_CLI_OIDC_CLIENT_ID", CLIENT_ID)
     monkeypatch.setenv("VIBE_CLI_OIDC_AUDIENCE", AUDIENCE)
@@ -265,6 +265,7 @@ def flow(monkeypatch: pytest.MonkeyPatch, rsa_key: RSAKey) -> Flow:
     sessions: list[httpx2.AsyncClient] = []
 
     def make_session(**kwargs: Any) -> AsyncOAuth2Client:
+        kwargs.pop("transport", None)
         session = AsyncOAuth2Client(
             transport=httpx2.MockTransport(issuer.reply), **kwargs
         )
@@ -1048,14 +1049,35 @@ async def test_probe_uses_bearer_access_token_and_returns_only_verified_identity
 
 
 @pytest.mark.asyncio
-async def test_probe_uses_direct_tls_transport(flow: Flow) -> None:
+async def test_probe_uses_shared_proxy_aware_platform_transport(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vibe.core.platform_auth import MistralPlatformHTTPClient
     from vibe.utils import http
 
     assert (await flow.login()).status == "completed"
     await flow.service.probe()
-    [transport] = flow.platform_transports
-    assert type(transport) is httpx2.AsyncHTTPTransport
-    assert transport._pool._ssl_context is http.build_ssl_context()
+    assert flow.platform_transports == [None]
+
+    monkeypatch.setattr(
+        "vibe.utils.http.getproxies",
+        lambda: {"https": "http://proxy.local:8080", "no": "10.0.0.0/8"},
+    )
+    http.configure_ssl_context(enable_system_trust_store=True)
+    async with MistralPlatformHTTPClient(
+        base_url=f"{ISSUER}/userinfo",
+        audience=AUDIENCE,
+        credentials=cast(Any, object()),
+        timeout=20,
+    ) as client:
+        assert client._trust_env is False
+        assert isinstance(client._transport, http._EnvProxyTransport)
+        assert client._transport._no_proxy == ("10.0.0.0/8",)
+        assert client._transport._direct._pool._ssl_context is http.build_ssl_context()
+        assert (
+            client._transport._proxies["https"]._pool._ssl_context
+            is http.build_ssl_context()
+        )
 
 
 @pytest.mark.parametrize("identity", [{"sub": "other-subject"}, {}, {"sub": 123}])
@@ -1201,7 +1223,7 @@ async def test_probe_off_origin_userinfo_never_receives_access_token(
 
 
 @pytest.mark.asyncio
-async def test_clear_waits_for_inflight_refresh_and_prevents_resave(
+async def test_clear_invalidates_inflight_refresh_before_save_or_return(
     flow: Flow, monkeypatch
 ) -> None:
     assert (await flow.login()).status == "completed"
@@ -1246,9 +1268,12 @@ async def test_clear_waits_for_inflight_refresh_and_prevents_resave(
         assert not clear_task.done()
         assert flow.store.clears == 0
         release.set()
-        updated, _ = await asyncio.wait_for(asyncio.gather(refresh_task, clear_task), 1)
-        assert updated.access_token == SecretStr("refreshed-access-secret")
-        assert operations == ["save", "clear"]
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 1)
+        await asyncio.wait_for(clear_task, 1)
+        # Logout invalidated the in-flight refresh before it could be saved or
+        # returned to its caller.
+        assert operations == ["clear"]
         assert await flow.store.load() is None
         assert flow.store.clears == 1
         requests = len(flow.issuer.requests)
@@ -1256,7 +1281,7 @@ async def test_clear_waits_for_inflight_refresh_and_prevents_resave(
             await flow.service.access_tokens()
         await asyncio.sleep(0)
         assert len(flow.issuer.requests) == requests
-        assert operations == ["save", "clear"]
+        assert operations == ["clear"]
         assert await flow.store.load() is None
     finally:
         release.set()
@@ -1338,9 +1363,20 @@ async def test_blocked_discovery_is_owned_and_cancelled_without_callback_or_save
 @pytest.mark.parametrize("first", ["start", "clear"])
 @pytest.mark.asyncio
 async def test_concurrent_start_and_clear_follow_lock_order(
-    flow: Flow, first: str
+    flow: Flow, first: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await flow.service._lock.acquire()
+    acquire = flow.service._lock.acquire
+    queued: list[None] = []
+    both_queued = asyncio.Event()
+
+    async def queue_on_lock() -> bool:
+        queued.append(None)
+        if len(queued) == 2:
+            both_queued.set()
+        return await acquire()
+
+    monkeypatch.setattr(flow.service._lock, "acquire", queue_on_lock)
     operations = (
         (flow.service.start(), flow.service.clear())
         if first == "start"
@@ -1348,9 +1384,9 @@ async def test_concurrent_start_and_clear_follow_lock_order(
     )
     tasks = [asyncio.create_task(operation) for operation in operations]
     try:
-        await asyncio.sleep(0)
+        await both_queued.wait()
         flow.service._lock.release()
-        results = await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        results = await asyncio.gather(*tasks)
         attempt = results[0] if first == "start" else results[1]
         assert attempt is not None
         assert flow.store.clears == 1
@@ -1528,7 +1564,7 @@ async def test_revocation_timeout_does_not_block_sign_out(
     monkeypatch.setattr(flow.issuer, "reply", hanging_reply)
     monkeypatch.setattr(_oidc_service, "REVOCATION_TIMEOUT_SECONDS", 0.05)
     with caplog.at_level(logging.WARNING, logger="vibe"):
-        await asyncio.wait_for(flow.service.clear(), 1)
+        await flow.service.clear()
     assert await flow.store.load() is None
     assert "TimeoutError" in caplog.text
     assert all(session.is_closed for session in flow.sessions)
@@ -1587,3 +1623,909 @@ async def test_clear_skips_revocation_when_stored_session_is_unreadable(
         "OIDC sign-out skipped revocation: no readable stored session"
         in caplog.messages
     )
+
+
+@pytest.mark.parametrize("new_subject", ["other-account", SUBJECT])
+@pytest.mark.asyncio
+async def test_newer_signin_during_refresh_is_preserved_including_after_restart(
+    flow: Flow, monkeypatch, new_subject: str
+) -> None:
+    """Whether the newer sign-in is a different account or the same user
+    re-authenticating, an older in-flight refresh neither returns stale tokens
+    nor overwrites storage, and restarting reads the newer session.
+    """
+    assert (await flow.login()).status == "completed"
+    first_tokens = await flow.store.expire()
+    assert first_tokens.session_id is not None
+
+    refreshing = asyncio.Event()
+    release = asyncio.Event()
+    original_reply = flow.issuer.reply
+
+    async def blocked_refresh_reply(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            body = parse_qs(request.content.decode())
+            if body.get("grant_type") == ["refresh_token"]:
+                refreshing.set()
+                await release.wait()
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", blocked_refresh_reply)
+
+    # Refresh runs on a second service instance sharing the same store (as in
+    # runtime HTTP refresh vs. setup login).
+    refresh_service = OidcService(flow.client, flow.store)
+    refresh_task = asyncio.create_task(refresh_service.access_tokens())
+    try:
+        await asyncio.wait_for(refreshing.wait(), 2)
+
+        # Complete a newer browser sign-in while the refresh is in flight.
+        flow.issuer.initial_response = {
+            "access_token": "newer-signin-access",
+            "refresh_token": "newer-signin-refresh",
+            "id_token": flow.issuer.sign(sub=new_subject),
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        }
+        attempt, callback = await flow.start()
+        # Re-sign the ID token with the new attempt's nonce.
+        flow.issuer.initial_response["id_token"] = flow.issuer.sign(sub=new_subject)
+        callback.result.set_result(
+            f"{callback.redirect_uri}?"
+            + urlencode({"code": "authorization-code-secret", "state": callback.state})
+        )
+        assert attempt.task is not None
+        await asyncio.wait_for(attempt.task, 2)
+        assert attempt.status == "completed", attempt.detail
+
+        newer_tokens = await flow.store.load()
+        assert newer_tokens is not None
+        assert newer_tokens.subject == new_subject
+        assert newer_tokens.session_id != first_tokens.session_id
+        assert newer_tokens.access_token == SecretStr("newer-signin-access")
+
+        # Release the obsolete refresh: it must fail and leave storage untouched.
+        release.set()
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 2)
+
+        assert await flow.store.load() == newer_tokens
+
+        # Restart: a fresh service reading from persisted storage gets the newer session.
+        restart_store = FakeStore(flow.store.raw)
+        restarted = OidcService(OidcClient(flow.client.config), restart_store)
+        assert await restarted.access_tokens() == newer_tokens
+    finally:
+        release.set()
+        if not refresh_task.done():
+            refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_logout_during_refresh_persists_signed_out_across_restart(
+    flow: Flow, monkeypatch
+) -> None:
+    """Logout while a refresh is in flight invalidates the refresh before it
+    can save or return, and a restart afterward remains signed out.
+    """
+    assert (await flow.login()).status == "completed"
+    await flow.store.expire()
+
+    refreshing = asyncio.Event()
+    release = asyncio.Event()
+    original_reply = flow.issuer.reply
+
+    async def blocked_refresh(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            refreshing.set()
+            await release.wait()
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", blocked_refresh)
+
+    refresh_service = OidcService(flow.client, flow.store)
+    refresh_task = asyncio.create_task(refresh_service.access_tokens())
+    try:
+        await asyncio.wait_for(refreshing.wait(), 2)
+        await flow.service.clear()
+        release.set()
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 2)
+        assert await flow.store.load() is None
+
+        # Restart: fresh store/service sees the user stays signed out.
+        restart_store = FakeStore(flow.store.raw)
+        restarted = OidcService(OidcClient(flow.client.config), restart_store)
+        with pytest.raises(OidcError, match="no stored credentials"):
+            await restarted.access_tokens()
+    finally:
+        release.set()
+        if not refresh_task.done():
+            refresh_task.cancel()
+        await asyncio.gather(refresh_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_session_refresh_reuses_peer_token_on_cas_mismatch(
+    flow: Flow, monkeypatch
+) -> None:
+    """If two refresh requests of the same session race (e.g. lock unavailable
+    or timed out) and the loser loses CAS on save, it reloads and reuses the
+    winner's fresh token bundle instead of raising ``changed during refresh``.
+    """
+    assert (await flow.login()).status == "completed"
+    previous = await flow.store.expire()
+    assert previous.session_id is not None
+
+    loser_in_flight = asyncio.Event()
+    release_loser = asyncio.Event()
+    original_reply = flow.issuer.reply
+    refresh_calls = 0
+
+    async def racing_reply(request: httpx2.Request) -> httpx2.Response:
+        nonlocal refresh_calls
+        if request.url.path == "/token":
+            body = parse_qs(request.content.decode())
+            if body.get("grant_type") == ["refresh_token"]:
+                refresh_calls += 1
+                call_num = refresh_calls
+                if call_num == 1:
+                    loser_in_flight.set()
+                    await release_loser.wait()
+                    return httpx2.Response(
+                        200,
+                        json={
+                            "access_token": "loser-access",
+                            "refresh_token": "loser-refresh",
+                            "id_token": flow.issuer.sign(nonce=previous.nonce),
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        },
+                    )
+                return httpx2.Response(
+                    200,
+                    json={
+                        "access_token": "winner-access",
+                        "refresh_token": "winner-refresh",
+                        "id_token": flow.issuer.sign(nonce=previous.nonce),
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    },
+                )
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", racing_reply)
+
+    loser_service = OidcService(flow.client, flow.store)
+    winner_service = OidcService(flow.client, flow.store)
+    loser_task = asyncio.create_task(loser_service.access_tokens())
+    try:
+        await asyncio.wait_for(loser_in_flight.wait(), 2)
+        winner = await winner_service.access_tokens()
+        assert winner.access_token == SecretStr("winner-access")
+
+        release_loser.set()
+        loser = await asyncio.wait_for(loser_task, 2)
+        assert loser == winner
+        assert await flow.store.load() == winner
+    finally:
+        release_loser.set()
+        if not loser_task.done():
+            loser_task.cancel()
+        await asyncio.gather(loser_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_same_session_refresh_reuses_peer_token_on_invalid_grant(
+    flow: Flow, monkeypatch
+) -> None:
+    """If a racing refresh receives ``invalid_grant`` because a peer already
+    rotated the single-use refresh token for the same session, it reloads and
+    reuses the peer's rotated bundle instead of falsely reporting sign-in expired.
+    """
+    assert (await flow.login()).status == "completed"
+    previous = await flow.store.expire()
+
+    loser_in_flight = asyncio.Event()
+    release_loser = asyncio.Event()
+    original_reply = flow.issuer.reply
+    refresh_calls = 0
+
+    async def single_use_reply(request: httpx2.Request) -> httpx2.Response:
+        nonlocal refresh_calls
+        if request.url.path == "/token":
+            body = parse_qs(request.content.decode())
+            if body.get("grant_type") == ["refresh_token"]:
+                refresh_calls += 1
+                if refresh_calls == 1:
+                    loser_in_flight.set()
+                    await release_loser.wait()
+                    return httpx2.Response(
+                        400,
+                        json={
+                            "error": "invalid_grant",
+                            "error_description": "refresh token already rotated",
+                        },
+                    )
+                return httpx2.Response(
+                    200,
+                    json={
+                        "access_token": "winner-access",
+                        "refresh_token": "winner-rotated-refresh",
+                        "id_token": flow.issuer.sign(nonce=previous.nonce),
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    },
+                )
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", single_use_reply)
+
+    loser_service = OidcService(flow.client, flow.store)
+    winner_service = OidcService(flow.client, flow.store)
+    loser_task = asyncio.create_task(loser_service.access_tokens())
+    try:
+        await asyncio.wait_for(loser_in_flight.wait(), 2)
+        winner = await winner_service.access_tokens()
+        assert winner.refresh_token == SecretStr("winner-rotated-refresh")
+
+        release_loser.set()
+        loser = await asyncio.wait_for(loser_task, 2)
+        assert loser == winner
+    finally:
+        release_loser.set()
+        if not loser_task.done():
+            loser_task.cancel()
+        await asyncio.gather(loser_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "intervening", ["unchanged", "logout", "relogin_same_user", "generation_bumped"]
+)
+async def test_invalid_grant_does_not_reuse_unrotated_or_different_session_token(
+    flow: Flow, monkeypatch, intervening: str
+) -> None:
+    """``invalid_grant`` must still fail with ``re-login required`` unless the
+    stored slot holds a fresh peer-rotated token of the exact same session
+    without an intervening logout/re-login.
+    """
+    from vibe.setup.auth._oidc_credentials import bump_oidc_slot_generation
+
+    assert (await flow.login()).status == "completed"
+    previous = await flow.store.expire()
+
+    original_reply = flow.issuer.reply
+
+    async def invalid_grant_reply(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/token":
+            body = parse_qs(request.content.decode())
+            if body.get("grant_type") == ["refresh_token"]:
+                if intervening == "logout":
+                    flow.store.raw = None
+                elif intervening == "relogin_same_user":
+                    newer = previous.model_copy(
+                        update={
+                            "session_id": "different-session-id",
+                            "access_token": SecretStr("newer-access"),
+                            "refresh_token": SecretStr("newer-refresh"),
+                            "expires_at": time.time() + 3600,
+                        }
+                    )
+                    flow.store.raw = newer.model_dump_json()
+                elif intervening == "generation_bumped":
+                    rotated = previous.model_copy(
+                        update={
+                            "access_token": SecretStr("rotated-access"),
+                            "refresh_token": SecretStr("rotated-refresh"),
+                            "expires_at": time.time() + 3600,
+                        }
+                    )
+                    flow.store.raw = rotated.model_dump_json()
+                    bump_oidc_slot_generation()
+                return httpx2.Response(
+                    400, json={"error": "invalid_grant", "error_description": "revoked"}
+                )
+        return original_reply(request)
+
+    monkeypatch.setattr(flow.issuer, "reply", invalid_grant_reply)
+    with pytest.raises(OidcError, match="re-login required: refresh token rejected"):
+        await flow.service.access_tokens()
+
+
+def _multiprocess_oidc_setup_snippet() -> str:
+    return """
+import asyncio, hashlib, json, os, sys, time
+from pathlib import Path
+from urllib.parse import parse_qs
+
+from authlib.integrations.httpx_client import AsyncOAuth2Client
+import httpx2
+from joserfc import jwt
+from joserfc.jwk import RSAKey
+import keyring
+from keyring.errors import PasswordDeleteError
+
+from vibe.setup.auth import _oidc_credentials, _oidc_runtime
+from vibe.setup.auth._oidc_client import OidcClient
+from vibe.setup.auth._oidc_config import OidcConfig
+from vibe.setup.auth._oidc_credentials import OidcCredentialStore, OidcTokens
+from vibe.setup.auth._oidc_service import OidcService
+from vibe.utils import keyring as keyring_utils
+from vibe.utils.file_lock import exclusive_file_lock
+
+slot_file = Path(sys.argv[1])
+lock_base = Path(sys.argv[2])
+idp_state_file = Path(sys.argv[3])
+key_json = json.loads(sys.argv[4])
+ready_file = Path(sys.argv[5])
+release_file = Path(sys.argv[6])
+
+_oidc_credentials._cross_process_lock_path = lambda: lock_base
+keyring_utils._should_use_macos_security = lambda: False
+os.environ["VIBE_TOKEN_STORE"] = "keyring"
+os.environ.pop("VIBE_TEST_DISABLE_KEYRING", None)
+os.environ["VIBE_CLI_OIDC_ENABLED"] = "true"
+os.environ["VIBE_CLI_OIDC_ISSUER"] = "https://issuer.example"
+os.environ["VIBE_CLI_OIDC_CLIENT_ID"] = "vibe-public-cli"
+os.environ["VIBE_CLI_OIDC_AUDIENCE"] = "https://api.example"
+
+def get_pw(service, username):
+    return slot_file.read_text("utf-8") if slot_file.exists() else None
+
+def set_pw(service, username, value):
+    tmp = slot_file.with_name(f"{slot_file.name}.{os.getpid()}.tmp")
+    tmp.write_text(value, "utf-8")
+    os.replace(tmp, slot_file)
+
+def del_pw(service, username):
+    if not slot_file.exists():
+        raise PasswordDeleteError()
+    slot_file.unlink()
+
+keyring.get_password = get_pw
+keyring.set_password = set_pw
+keyring.delete_password = del_pw
+
+rsa_key = RSAKey.import_key(key_json)
+
+def sign_id_token(nonce: str, jti: str) -> str:
+    now = int(time.time())
+    claims = {
+        "iss": "https://issuer.example",
+        "aud": "vibe-public-cli",
+        "sub": "subject-123",
+        "iat": now,
+        "exp": now + 3600,
+        "nonce": nonce,
+        "jti": jti,
+    }
+    return jwt.encode({"alg": "RS256", "kid": "issuer-key"}, claims, rsa_key)
+
+async def idp_reply(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path == "/.well-known/openid-configuration":
+        return httpx2.Response(
+            200,
+            json={
+                "issuer": "https://issuer.example",
+                "authorization_endpoint": "https://issuer.example/authorize",
+                "token_endpoint": "https://issuer.example/token",
+                "jwks_uri": "https://issuer.example/jwks",
+                "id_token_signing_alg_values_supported": ["RS256"],
+            },
+        )
+    if request.url.path == "/jwks":
+        return httpx2.Response(200, json={"keys": [rsa_key.as_dict(private=False)]})
+    if request.url.path == "/token":
+        form = parse_qs(request.content.decode())
+        assert form["grant_type"] == ["refresh_token"]
+        sent_rt = form["refresh_token"][0]
+        if not ready_file.exists():
+            ready_file.write_text("ready", "utf-8")
+        while not release_file.exists():
+            await asyncio.sleep(0.01)
+        with exclusive_file_lock(idp_state_file):
+            state = json.loads(idp_state_file.read_text("utf-8"))
+            state["refresh_calls"] += 1
+            if sent_rt != state["valid_refresh_token"]:
+                idp_state_file.write_text(json.dumps(state), "utf-8")
+                return httpx2.Response(
+                    400,
+                    json={"error": "invalid_grant", "error_description": "reused"},
+                )
+            n = state["refresh_calls"]
+            new_rt = f"rotated-refresh-{n}"
+            new_id = sign_id_token(state["nonce"], f"jti-{n}")
+            state["valid_refresh_token"] = new_rt
+            idp_state_file.write_text(json.dumps(state), "utf-8")
+            return httpx2.Response(
+                200,
+                json={
+                    "access_token": f"rotated-access-{n}",
+                    "refresh_token": new_rt,
+                    "id_token": new_id,
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                },
+            )
+    raise AssertionError(f"Unexpected path: {request.url.path}")
+
+def build_service(*, require_flag: bool = True) -> OidcService:
+    client = OidcClient(OidcConfig.from_env(require_flag=require_flag))
+    client.session = lambda: AsyncOAuth2Client(
+        client_id="vibe-public-cli",
+        token_endpoint_auth_method="none",
+        transport=httpx2.MockTransport(idp_reply),
+        follow_redirects=False,
+    )
+    return OidcService(client, OidcCredentialStore(), require_flag=require_flag)
+
+OidcService.from_env = classmethod(
+    lambda cls, *, require_flag=True: build_service(require_flag=require_flag)
+)
+"""
+
+
+@pytest.mark.parametrize("trigger", ["expired", "rejected_id_token"])
+def test_concurrent_processes_serialize_oidc_refresh_and_reuse_rotated_token(
+    tmp_path: Path, trigger: str
+) -> None:
+    """Two real OS processes share one backing credential store and a strict
+    single-use refresh-token IdP. Both trigger refresh concurrently (either due
+    to expiry or a 401 on the same ID token). The cross-process refresh lock
+    serializes them so only one refresh hits the IdP and both processes obtain
+    the rotated ID token without false ``sign-in has expired`` errors.
+    """
+    slot_file = tmp_path / "shared-keyring.json"
+    lock_base = tmp_path / "slot-lock"
+    idp_state_file = tmp_path / "idp-state.json"
+    ready_file = tmp_path / "proc-a-in-refresh"
+    release_file = tmp_path / "release-idp"
+
+    key = RSAKey.generate_key(2048, parameters={"kid": "issuer-key"})
+    now = int(time.time())
+    nonce = "session-nonce"
+    initial_id_token = jwt.encode(
+        {"alg": "RS256", "kid": "issuer-key"},
+        {
+            "iss": ISSUER,
+            "aud": CLIENT_ID,
+            "sub": SUBJECT,
+            "iat": now - 100,
+            "exp": now - 10 if trigger == "expired" else now + 3600,
+            "nonce": nonce,
+            "jti": "jti-0",
+        },
+        key,
+    )
+    initial_tokens = OidcTokens(
+        issuer=ISSUER,
+        client_id=CLIENT_ID,
+        audience=AUDIENCE,
+        subject=SUBJECT,
+        access_token=SecretStr("initial-access"),
+        refresh_token=SecretStr("initial-refresh"),
+        id_token=SecretStr(initial_id_token),
+        expires_at=float(now - 10 if trigger == "expired" else now + 3600),
+        nonce=nonce,
+        id_token_expires_at=float(now - 10 if trigger == "expired" else now + 3600),
+        session_id="shared-session-1",
+    )
+    slot_file.write_text(initial_tokens.model_dump_json(), encoding="utf-8")
+    idp_state_file.write_text(
+        json.dumps({
+            "refresh_calls": 0,
+            "valid_refresh_token": "initial-refresh",
+            "nonce": nonce,
+        }),
+        encoding="utf-8",
+    )
+
+    rejected_rev = hashlib.sha256(initial_id_token.encode()).hexdigest()
+    proc_b_waiting_file = tmp_path / "proc-b-waiting-for-lock"
+    worker_script = (
+        _multiprocess_oidc_setup_snippet()
+        + """
+from contextlib import asynccontextmanager
+
+trigger = sys.argv[7]
+rejected_rev = sys.argv[8]
+waiting_file = Path(sys.argv[9]) if sys.argv[9] else None
+
+if waiting_file is not None:
+    orig_refresh_lock = OidcCredentialStore.refresh_lock
+
+    @asynccontextmanager
+    async def signaling_refresh_lock(self):
+        waiting_file.write_text("waiting", "utf-8")
+        async with orig_refresh_lock(self):
+            yield
+
+    OidcCredentialStore.refresh_lock = signaling_refresh_lock
+
+if trigger == "expired":
+    token = _oidc_runtime._resolve_id_token()
+else:
+    token = _oidc_runtime._refresh_id_token(rejected_rev)
+print(token)
+"""
+    )
+
+    base_args = [
+        sys.executable,
+        "-c",
+        worker_script,
+        str(slot_file),
+        str(lock_base),
+        str(idp_state_file),
+        json.dumps(key.as_dict(private=True)),
+        str(ready_file),
+        str(release_file),
+        trigger,
+        rejected_rev,
+    ]
+    child_env = {**os.environ, "VIBE_HOME": str(tmp_path / "vibe-home")}
+    proc_a = subprocess.Popen(
+        [*base_args, ""],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=child_env,
+    )
+    proc_b: subprocess.Popen[str] | None = None
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            assert proc_a.poll() is None, (
+                proc_a.stderr.read() if proc_a.stderr else "proc_a exited early"
+            )
+            assert time.monotonic() < deadline, "Timed out waiting for proc_a refresh"
+            time.sleep(0.01)
+
+        # Start Process B while Process A holds the cross-process refresh lock.
+        proc_b = subprocess.Popen(
+            [*base_args, str(proc_b_waiting_file)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env,
+        )
+        wait_deadline = time.monotonic() + 10.0
+        while not proc_b_waiting_file.exists():
+            assert proc_b.poll() is None, (
+                proc_b.stderr.read() if proc_b.stderr else "proc_b exited early"
+            )
+            assert time.monotonic() < wait_deadline, (
+                "Timed out waiting for proc_b to contend on refresh_lock"
+            )
+            time.sleep(0.01)
+        # Process B must wait on the refresh lock rather than failing or racing.
+        assert proc_b.poll() is None
+
+        release_file.write_text("go", encoding="utf-8")
+        out_a, err_a = proc_a.communicate(timeout=15)
+        out_b, err_b = proc_b.communicate(timeout=15)
+        assert proc_a.returncode == 0, f"proc_a failed: {out_a} {err_a}"
+        assert proc_b.returncode == 0, f"proc_b failed: {out_b} {err_b}"
+
+        token_a = out_a.strip()
+        token_b = out_b.strip()
+        assert token_a
+        assert token_a != initial_id_token
+        assert token_b == token_a
+
+        idp_state = json.loads(idp_state_file.read_text("utf-8"))
+        assert idp_state["refresh_calls"] == 1
+        assert lock_base.with_name(f".{lock_base.name}.refresh.lock").exists()
+    finally:
+        release_file.write_text("go", encoding="utf-8")
+        for proc in (proc_a, proc_b):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def test_cross_process_logout_completes_immediately_during_in_flight_refresh(
+    tmp_path: Path,
+) -> None:
+    """While Process A holds the cross-process refresh lock across an in-flight
+    HTTP refresh, Process B calling ``OidcService.clear()`` must complete
+    immediately (never blocked by the refresh lock) and Process A must fail
+    without undoing the logout.
+    """
+    slot_file = tmp_path / "shared-keyring.json"
+    lock_base = tmp_path / "slot-lock"
+    idp_state_file = tmp_path / "idp-state.json"
+    ready_file = tmp_path / "proc-a-in-refresh"
+    release_file = tmp_path / "release-idp"
+
+    key = RSAKey.generate_key(2048, parameters={"kid": "issuer-key"})
+    now = int(time.time())
+    nonce = "session-nonce"
+    initial_id_token = jwt.encode(
+        {"alg": "RS256", "kid": "issuer-key"},
+        {
+            "iss": ISSUER,
+            "aud": CLIENT_ID,
+            "sub": SUBJECT,
+            "iat": now - 100,
+            "exp": now - 10,
+            "nonce": nonce,
+            "jti": "jti-0",
+        },
+        key,
+    )
+    initial_tokens = OidcTokens(
+        issuer=ISSUER,
+        client_id=CLIENT_ID,
+        audience=AUDIENCE,
+        subject=SUBJECT,
+        access_token=SecretStr("initial-access"),
+        refresh_token=SecretStr("initial-refresh"),
+        id_token=SecretStr(initial_id_token),
+        expires_at=float(now - 10),
+        nonce=nonce,
+        id_token_expires_at=float(now - 10),
+        session_id="shared-session-logout",
+    )
+    slot_file.write_text(initial_tokens.model_dump_json(), encoding="utf-8")
+    idp_state_file.write_text(
+        json.dumps({
+            "refresh_calls": 0,
+            "valid_refresh_token": "initial-refresh",
+            "nonce": nonce,
+        }),
+        encoding="utf-8",
+    )
+
+    refresh_script = (
+        _multiprocess_oidc_setup_snippet()
+        + """
+from vibe.setup.auth._oidc_config import OidcError
+try:
+    _oidc_runtime._resolve_id_token()
+    print("UNEXPECTED_SUCCESS")
+except OidcError as exc:
+    print(f"OIDC_ERROR:{exc}")
+"""
+    )
+    logout_script = (
+        _multiprocess_oidc_setup_snippet()
+        + """
+asyncio.run(OidcService.from_env().clear())
+print("CLEARED")
+"""
+    )
+
+    child_env = {**os.environ, "VIBE_HOME": str(tmp_path / "vibe-home")}
+    base_args = [
+        str(slot_file),
+        str(lock_base),
+        str(idp_state_file),
+        json.dumps(key.as_dict(private=True)),
+        str(ready_file),
+        str(release_file),
+    ]
+    proc_a = subprocess.Popen(
+        [sys.executable, "-c", refresh_script, *base_args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=child_env,
+    )
+    proc_b: subprocess.Popen[str] | None = None
+    try:
+        deadline = time.monotonic() + 10.0
+        while not ready_file.exists():
+            assert proc_a.poll() is None, (
+                proc_a.stderr.read() if proc_a.stderr else "proc_a exited early"
+            )
+            assert time.monotonic() < deadline, "Timed out waiting for proc_a refresh"
+            time.sleep(0.01)
+
+        # Logout in Process B must succeed while Process A is still blocked on
+        # HTTP inside the refresh lock.
+        proc_b = subprocess.Popen(
+            [sys.executable, "-c", logout_script, *base_args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=child_env,
+        )
+        out_b, err_b = proc_b.communicate(timeout=10)
+        assert proc_b.returncode == 0, f"proc_b failed: {out_b} {err_b}"
+        assert out_b.strip() == "CLEARED"
+        assert not slot_file.exists()
+        assert proc_a.poll() is None
+
+        # Release Process A: it must fail and must NOT restore the deleted slot.
+        release_file.write_text("go", encoding="utf-8")
+        out_a, err_a = proc_a.communicate(timeout=15)
+        assert proc_a.returncode == 0, f"proc_a failed: {out_a} {err_a}"
+        assert "changed during refresh" in out_a
+        assert not slot_file.exists()
+    finally:
+        release_file.write_text("go", encoding="utf-8")
+        for proc in (proc_a, proc_b):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_rotated", [False, True])
+async def test_logout_while_waiting_on_refresh_lock_fences_refresh_and_does_not_return_tokens(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, peer_rotated: bool
+) -> None:
+    """If ``OidcService.clear()`` runs on the same service while ``access_tokens()``
+    is waiting to acquire ``refresh_lock()``, ``clear()`` bumps the session
+    generation before waiting on ``self._lock`` (so the keyring slot is not yet
+    deleted). Once ``refresh_lock()`` is acquired, ``access_tokens()`` must
+    detect the pre-wait generation mismatch and fail immediately without
+    returning peer-rotated tokens or sending a refresh request.
+    """
+    from contextlib import asynccontextmanager
+
+    from vibe.setup.auth import _oidc_credentials
+
+    assert (await flow.login()).status == "completed"
+    previous = await flow.store.expire()
+    stored: dict[tuple[str, str], str] = {
+        ("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens"): previous.model_dump_json()
+    }
+    monkeypatch.delenv("VIBE_TEST_DISABLE_KEYRING", raising=False)
+    monkeypatch.setattr(
+        _oidc_credentials, "_cross_process_lock_path", lambda: tmp_path / "slot-lock"
+    )
+    monkeypatch.setattr(
+        keyring,
+        "get_password",
+        lambda service, username: stored.get((service, username)),
+    )
+    monkeypatch.setattr(
+        keyring,
+        "set_password",
+        lambda service, username, raw: stored.__setitem__((service, username), raw),
+    )
+    monkeypatch.setattr(
+        keyring,
+        "delete_password",
+        lambda service, username: stored.pop((service, username), None),
+    )
+    _oidc_credentials.clear_oidc_token_cache()
+
+    store = OidcCredentialStore()
+    flow.service.store = store
+    waiting_on_lock = asyncio.Event()
+    orig_refresh_lock = store.refresh_lock
+
+    @asynccontextmanager
+    async def signaling_refresh_lock():
+        waiting_on_lock.set()
+        async with orig_refresh_lock():
+            yield
+
+    monkeypatch.setattr(store, "refresh_lock", signaling_refresh_lock)
+
+    refresh_task: asyncio.Task[OidcTokens] | None = None
+    clear_task: asyncio.Task[None] | None = None
+    try:
+        # Hold the cross-process refresh lock from a separate handle to simulate
+        # a peer process mid-refresh.
+        async with OidcCredentialStore().refresh_lock():
+            refresh_task = asyncio.create_task(flow.service.access_tokens())
+            await asyncio.wait_for(waiting_on_lock.wait(), 2)
+            # Yield so refresh_task enters async_file_lock and blocks on contention.
+            await asyncio.sleep(0.02)
+            assert not refresh_task.done()
+
+            # Invoke clear() on the same service: it bumps session generation
+            # immediately, then blocks on flow.service._lock (slot still intact).
+            clear_task = asyncio.create_task(flow.service.clear())
+            await asyncio.sleep(0)
+            assert not clear_task.done()
+            assert ("ai.mistral.vibe.oidc", "cli-oidc:v1:tokens") in stored
+
+            if peer_rotated:
+                rotated = previous.model_copy(
+                    update={
+                        "access_token": SecretStr("peer-rotated-access"),
+                        "refresh_token": SecretStr("peer-rotated-refresh"),
+                        "expires_at": time.time() + 3600,
+                    }
+                )
+                stored["ai.mistral.vibe.oidc", "cli-oidc:v1:tokens"] = (
+                    rotated.model_dump_json()
+                )
+
+        # Peer released the refresh lock: refresh_task must be fenced, send no
+        # refresh request, and let clear_task delete the slot cleanly.
+        assert refresh_task is not None
+        assert clear_task is not None
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 2)
+        await asyncio.wait_for(clear_task, 2)
+        assert flow.issuer.count("/token") == 1
+        assert await store.load() is None
+    finally:
+        pending: list[asyncio.Task[Any]] = [
+            t for t in (refresh_task, clear_task) if t is not None
+        ]
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("peer_rotated", [False, True])
+async def test_logout_during_load_with_generations_fences_refresh_and_does_not_return_tokens(
+    flow: Flow, monkeypatch: pytest.MonkeyPatch, peer_rotated: bool
+) -> None:
+    """If ``OidcService.clear()`` runs on the same service while
+    ``access_tokens()`` is awaiting ``load_with_generations()``, ``clear()``
+    bumps the session generation before blocking on ``self._lock`` (so the
+    slot is still intact). Once ``load_with_generations()`` returns unusable
+    tokens, ``_access_tokens_with_generation()`` must preserve the initial
+    generation and fail instead of adopting the post-logout generation on
+    ``reload_with_generations()``.
+    """
+    assert (await flow.login()).status == "completed"
+    previous = await flow.store.expire()
+
+    load_started = asyncio.Event()
+    release_load = asyncio.Event()
+    orig_load = flow.store.load_with_generations
+
+    async def paused_load_with_generations() -> tuple[OidcTokens | None, int, int]:
+        result = await orig_load()
+        load_started.set()
+        await release_load.wait()
+        return result
+
+    monkeypatch.setattr(
+        flow.store, "load_with_generations", paused_load_with_generations
+    )
+
+    refresh_task: asyncio.Task[OidcTokens] | None = None
+    clear_task: asyncio.Task[None] | None = None
+    try:
+        refresh_task = asyncio.create_task(flow.service.access_tokens())
+        await asyncio.wait_for(load_started.wait(), 2)
+        assert not refresh_task.done()
+
+        # Invoke clear() on the same service: it bumps session generation
+        # immediately, then blocks on flow.service._lock (slot still intact).
+        clear_task = asyncio.create_task(flow.service.clear())
+        await asyncio.sleep(0)
+        assert not clear_task.done()
+        assert flow.store.raw is not None
+
+        if peer_rotated:
+            rotated = previous.model_copy(
+                update={
+                    "access_token": SecretStr("peer-rotated-access"),
+                    "refresh_token": SecretStr("peer-rotated-refresh"),
+                    "expires_at": time.time() + 3600,
+                }
+            )
+            flow.store.raw = rotated.model_dump_json()
+
+        release_load.set()
+        with pytest.raises(OidcError, match="changed during refresh"):
+            await asyncio.wait_for(refresh_task, 2)
+        await asyncio.wait_for(clear_task, 2)
+        assert flow.issuer.count("/token") == 1
+        assert await flow.store.load() is None
+    finally:
+        release_load.set()
+        pending: list[asyncio.Task[Any]] = [
+            t for t in (refresh_task, clear_task) if t is not None
+        ]
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)

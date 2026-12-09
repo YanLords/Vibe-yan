@@ -21,13 +21,13 @@ import httpx2
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from vibe.app_server._connector_mcp_apps import connector_tool_ui
 from vibe.app_server._connector_observability import (
     ConnectorCatalogOutcome,
     add_connector_cache_read,
     record_connector_catalog_operation,
 )
 from vibe.app_server._dispatch import DispatchResult, RequestFailure, method_not_found
+from vibe.app_server._mcp_apps import connector_tool_ui
 from vibe.app_server._model import ProtocolModel, validate_wire
 from vibe.app_server._session_backend_port import (
     ConnectorAuthAction,
@@ -101,7 +101,7 @@ from vibe.core.utils.remote_cache import (
     RemoteFetchFailedError,
 )
 from vibe.observability.logging import logger
-from vibe.setup.auth.whoami import WhoAmICache, load_cached_whoami
+from vibe.setup.auth.whoami import SharedAccountGateway
 from vibe.utils.file_lock import exclusive_file_lock
 from vibe.utils.http import (
     VibeAsyncHTTPClient,
@@ -127,12 +127,6 @@ _DEFAULT_BUILTIN_CONNECTORS = builtin_connectors(
     enable_document_library_connector=False, enable_mistral_mcp_connector=False
 )
 
-
-# Resolves the caller's org/workspace once per (base_url, api_key) for the console link.
-_IDENTITY_CACHE = IdentityCache()
-_WHOAMI_CACHE = WhoAmICache()
-# Last /whoami failure per key, so an unreachable console doesn't slow every read.
-_WHOAMI_FAILED_AT: dict[tuple[str, str], float] = {}
 _WHOAMI_RETRY_SECONDS = 5 * 60
 # Caps how long a cache miss can delay /mcp for the shared-only warning.
 _WHOAMI_TIMEOUT_SECONDS = 2.0
@@ -248,6 +242,7 @@ class _ConnectorProvider:
     builtins: tuple[str, ...] = field(
         default=_DEFAULT_BUILTIN_CONNECTORS, compare=False
     )
+    principal: str | None = field(default=None, compare=False)
 
     def current_fingerprint(self) -> str | None:
         """The cache identity now, without network: a sign-in during a fetch
@@ -552,7 +547,11 @@ class SharedConnectorCatalog:
         policy: RefreshPolicy = CONNECTOR_CATALOG_POLICY,
         first_wait_s: float = CONNECTOR_CATALOG_FETCH_TIMEOUT_S,
         clock: Callable[[], float] = time.time,
+        identity: IdentityCache,
+        account_reads: SharedAccountGateway,
     ) -> None:
+        self.identity = identity
+        self.account_reads = account_reads
         self._fetch_bootstrap = fetch_bootstrap or _fetch_bootstrap
         self._first_wait_s = first_wait_s
         # The accounts a live session follows, and by how many sessions.
@@ -665,6 +664,14 @@ class SharedConnectorCatalog:
         self._followers[key] -= 1
         if self._followers[key] <= 0:
             del self._followers[key]
+
+    def invalidate_principal(self, principal: str | None) -> None:
+        if principal is None:
+            self._warmed.clear()
+            self._cache.invalidate(lambda _key: True)
+            return
+        self._warmed = {key for key in self._warmed if key.principal != principal}
+        self._cache.invalidate(lambda key: key.principal == principal)
 
     async def close(self) -> None:
         self._followers.clear()
@@ -930,8 +937,14 @@ class ConnectorCatalogService:
             else None
         )
         manage_url, private_connectors_hidden = await asyncio.gather(
-            _manage_connectors_url(context.orchestrator.config, self._credentials),
-            _private_connectors_hidden(context.orchestrator.config, self._credentials),
+            _manage_connectors_url(
+                context.orchestrator.config, self._shared.identity, self._credentials
+            ),
+            _private_connectors_hidden(
+                context.orchestrator.config,
+                account_reads=self._shared.account_reads,
+                credentials=self._credentials,
+            ),
         )
         return ConnectorCatalogReadResponse(
             catalog=_project_catalog(result),
@@ -1939,13 +1952,13 @@ def _resolve_provider(
         # An API key names its account: a followed account is refetched with
         # the key it was followed with, not the one the environment holds now.
         fetch_with = fetch_with.pinned()
+    principal = mistral.cached_principal()
     return _ConnectorProvider(
-        fingerprint=connector_cache_fingerprint(
-            mistral.cached_principal(), base_url, builtins
-        ),
+        fingerprint=connector_cache_fingerprint(principal, base_url, builtins),
         base_url=base_url,
         credentials=fetch_with,
         builtins=builtins,
+        principal=principal,
     )
 
 
@@ -1976,7 +1989,9 @@ async def _provider_snapshot(
 
 
 async def _manage_connectors_url(
-    config: VibeConfigSchema, credentials: PlatformCredentialFactory | None = None
+    config: VibeConfigSchema,
+    identity_cache: IdentityCache,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> str | None:
     """Build the console "manage connectors" link for the caller's tenant.
 
@@ -1993,7 +2008,7 @@ async def _manage_connectors_url(
         return None
     # Identity lives under the versioned API base (/v1/users/me), not the bare
     # server root that provider.base_url uses for the connectors bootstrap path.
-    identity = await _IDENTITY_CACHE.resolve(
+    identity = await identity_cache.resolve(
         base_url=mistral_provider.api_base, credentials=provider.credentials
     )
     if identity is None or identity.organization is None or identity.workspace is None:
@@ -2013,38 +2028,21 @@ async def _manage_connectors_url(
 
 
 async def _private_connectors_hidden(
-    config: VibeConfigSchema, credentials: PlatformCredentialFactory | None = None
+    config: VibeConfigSchema,
+    *,
+    account_reads: SharedAccountGateway,
+    credentials: PlatformCredentialFactory | None = None,
 ) -> bool:
     provider = _resolve_provider(config, credentials)
     if provider is None or provider.fingerprint is None:
-        # No principal yet: no cooldown key, and nothing cached to read.
         return False
-    # The cooldown is per account and tenant, never per token.
-    key = (config.console_base_url, provider.fingerprint)
-    failed_at = _WHOAMI_FAILED_AT.get(key)
-    cooling_down = (
-        failed_at is not None and time.monotonic() - failed_at < _WHOAMI_RETRY_SECONDS
+    whoami = await account_reads.resolve_cached(
+        base_url=config.console_base_url,
+        credentials=provider.credentials,
+        timeout=_WHOAMI_TIMEOUT_SECONDS,
+        retry_after_s=_WHOAMI_RETRY_SECONDS,
     )
-    # The cooldown only skips the network; another caller may have cached whoami since.
-    if cooling_down:
-        principal = (
-            provider.credentials.cached_principal()
-            if isinstance(provider.credentials, CachedPrincipal)
-            else None
-        )
-        whoami = load_cached_whoami(principal) if principal is not None else None
-    else:
-        whoami = await _WHOAMI_CACHE.resolve(
-            base_url=key[0],
-            credentials=provider.credentials,
-            timeout=_WHOAMI_TIMEOUT_SECONDS,
-        )
-    if whoami is None:
-        if not cooling_down:
-            _WHOAMI_FAILED_AT[key] = time.monotonic()
-        return False
-    _WHOAMI_FAILED_AT.pop(key, None)
-    return whoami.can_access_private_resources is False
+    return whoami is not None and whoami.can_access_private_resources is False
 
 
 def _resolve_catalog(

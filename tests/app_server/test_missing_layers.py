@@ -36,6 +36,7 @@ from vibe.app_server._org_config_service import ORG_CONFIG_POLICY
 from vibe.app_server._process_services import ProcessServices
 import vibe.app_server._runtime as runtime_module
 from vibe.app_server._session_backend_port import SessionBackendHost
+from vibe.app_server._session_hosts import NO_SESSION_HOSTS
 from vibe.app_server.protocol import (
     AgentsListParams,
     AgentsListResponse,
@@ -59,18 +60,20 @@ from vibe.core.identity_cache import IdentityCache
 from vibe.core.model_catalog import ModelCatalogResponse, parse_model_catalog_response
 from vibe.core.platform_auth import PlatformCredentialProvider
 from vibe.core.trusted_folders import TrustedFoldersManager
-from vibe.setup.auth import _oidc_runtime
+from vibe.setup.auth import _oidc_runtime, _oidc_tenant
 from vibe.setup.auth._oidc_config import OidcConfig
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
-    OidcTenant,
+    OidcTenant as StoredOidcTenant,
     OidcTokens,
 )
+from vibe.setup.auth._oidc_tenant import OidcTenant
 from vibe.setup.auth.whoami import WhoAmICache
 
 
 @pytest.fixture
 def oidc_credentials(monkeypatch):
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
     monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
     monkeypatch.delenv("VIBE_CLI_OIDC_ORGANIZATION_ID", raising=False)
     monkeypatch.delenv("VIBE_CLI_OIDC_WORKSPACE_ID", raising=False)
@@ -89,25 +92,26 @@ def oidc_credentials(monkeypatch):
         )
     ]
     monkeypatch.setattr(OidcCredentialStore, "_load", lambda self: current[0])
+    monkeypatch.setattr(
+        OidcCredentialStore, "_save", lambda self, value: current.__setitem__(0, value)
+    )
+    monkeypatch.setattr(
+        _oidc_runtime,
+        "_resolve_id_token",
+        lambda: current[0].id_token.get_secret_value(),
+    )
 
-    async def headers(url):
+    async def discover(audience, id_token, workspace_id):
+        del audience, id_token, workspace_id
         tokens = current[0]
         assert tokens is not None
-        tenant = OidcTenant(
-            selection="",
+        return OidcTenant(
             organization_id="org-" + tokens.subject,
             workspace_id="workspace-" + tokens.subject,
         )
-        # What discovery does: the tenant is stored with the session.
-        current[0] = tokens.model_copy(update={"tenant": tenant})
-        return {
-            "Authorization": "Bearer " + tokens.id_token.get_secret_value(),
-            "x-external-organization-id": tenant.organization_id,
-            "x-external-workspace-id": tenant.workspace_id,
-        }
 
-    resolve = AsyncMock(side_effect=headers)
-    monkeypatch.setattr(_oidc_runtime, "oidc_headers", resolve)
+    resolve = AsyncMock(side_effect=discover)
+    monkeypatch.setattr(_oidc_tenant, "discover_tenant", resolve)
     return current, resolve
 
 
@@ -143,7 +147,7 @@ def _smart_approve_eval() -> EvalResponse:
 
 class _Remote:
     """The three endpoints: answering at once or after a delay, or hanging
-    until released.
+    until released, all of them or only those gated.
     """
 
     def __init__(
@@ -153,12 +157,14 @@ class _Remote:
         *,
         hang: bool = False,
         delays: dict[str, float] | None = None,
+        gated: frozenset[str] = frozenset(),
         org_toml: str = _ORG_TOML,
         eval_response: EvalResponse | None = None,
     ):
         self.hang = hang
         self.eval_response = eval_response or _smart_approve_eval()
         self.delays = delays or {}
+        self.gated = gated
         self.org_toml = org_toml
         # Fails each org config fetch at once, when set.
         self.org_error: str | None = None
@@ -184,6 +190,10 @@ class _Remote:
             ),
         )
         monkeypatch.setattr(WhoAmICache, "resolve", AsyncMock(return_value=None))
+        monkeypatch.setattr(
+            "vibe.setup.auth.whoami.SharedAccountGateway.resolve_cached",
+            AsyncMock(return_value=None),
+        )
         # Every model catalog server of the test answers here.
         monkeypatch.setattr(
             FakeModelCatalogServer,
@@ -195,7 +205,7 @@ class _Remote:
 
     async def _block(self, source: str) -> bool:
         self.calls[source] += 1
-        if self.hang:
+        if self.hang or source in self.gated:
             await self.release.wait()
         await asyncio.sleep(self.delays.get(source, 0))
         return not self.hang
@@ -284,6 +294,7 @@ def _handler(*, process_services: ProcessServices) -> HostRequestHandler:
         worktrees=process_services.worktrees,
         experiments=process_services.experiments,
         model_catalog=process_services.model_catalog,
+        session_configs=process_services.session_configs,
     )
 
 
@@ -350,7 +361,8 @@ async def test_oidc_tenant_resolution_timeout_keeps_local_defaults(
 ):
     _, resolve = oidc_credentials
 
-    async def blocked(url):
+    async def blocked(audience, id_token, workspace_id):
+        del audience, id_token, workspace_id
         await asyncio.Event().wait()
 
     resolve.side_effect = blocked
@@ -372,6 +384,7 @@ async def test_tenant_timeout_does_not_wait_for_discovery_worker(
 
     from vibe.app_server._cached_layers import apply_cached_layers
     from vibe.core.config import build_default_orchestrator
+    from vibe.core.telemetry.send import mistral_credential_cache_key
 
     _, resolve = oidc_credentials
     started = asyncio.Event()
@@ -379,11 +392,11 @@ async def test_tenant_timeout_does_not_wait_for_discovery_worker(
     loop = asyncio.get_running_loop()
 
     def discover():
-        with _oidc_runtime._tenant_lock:
-            loop.call_soon_threadsafe(started.set)
-            assert release.wait(2)
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2)
 
-    async def blocked(url):
+    async def blocked(audience, id_token, workspace_id):
+        del audience, id_token, workspace_id
         await asyncio.to_thread(discover)
 
     resolve.side_effect = blocked
@@ -400,7 +413,7 @@ async def test_tenant_timeout_does_not_wait_for_discovery_worker(
         await asyncio.wait_for(started.wait(), 1)
         assert await asyncio.wait_for(pending, 0.2) == (None, None, None)
         # A repeated cache lookup must not stall the app-server loop either.
-        assert _oidc_runtime.stored_oidc_cache_key() is None
+        assert mistral_credential_cache_key(orchestrator.config) is None
     finally:
         release.set()
         await asyncio.gather(pending, return_exceptions=True)
@@ -436,9 +449,16 @@ async def test_account_switch_during_picker_fetch_never_caches_previous_response
     tokens = current[0]
     assert tokens is not None
     current[0] = tokens.model_copy(
-        update={"subject": "user-b", "id_token": SecretStr("id-b")}
+        update={
+            "subject": "user-b",
+            "id_token": SecretStr("id-b"),
+            "tenant": StoredOidcTenant(
+                selection="",
+                organization_id="org-user-b",
+                workspace_id="workspace-user-b",
+            ),
+        }
     )
-    await resolve("https://api.mistral.ai/v1")
     release.set()
     await pending
     config = VibeConfigSchema()
@@ -676,20 +696,20 @@ async def test_a_slow_org_config_is_not_counted_against_the_other_fetches(
     process_services: ProcessServices,
     org_server: FakeOrgConfigServer,
 ) -> None:
-    # The org config takes most of the read's limit, so the read answers
-    # before GrowthBook and the catalog land. Each lands within its own limit,
-    # so the next read finds them.
-    # Read limit 2 s; GrowthBook and the catalog land at 2.6 s, 0.8 s before
-    # their own limits, which start once the org config is in at 1.4 s. Each
-    # step keeps 0.6 s of slack for a loaded worker.
+    # The org config takes most of the read's limit, and GrowthBook and the
+    # catalog answer only once the read has: the read answers without them.
+    # They go on past its limit, so the next read finds them.
     _set_limits(monkeypatch, 2.0)
     remote = _Remote(
-        monkeypatch, org_server, delays={"org": 1.4, "eval": 1.2, "catalog": 1.2}
+        monkeypatch,
+        org_server,
+        delays={"org": 1.4},
+        gated=frozenset({"eval", "catalog"}),
     )
     handler = _handler(process_services=process_services)
 
     first = (await _read_config(handler)).config
-    await asyncio.sleep(1.2)
+    remote.release.set()
     second = (await _read_config(handler)).config
 
     assert "catalog-model" not in {model.alias for model in first.models}
@@ -835,6 +855,7 @@ class _RecordingHost(HostRequestHandler):
             worktrees=process_services.worktrees,
             experiments=process_services.experiments,
             model_catalog=process_services.model_catalog,
+            session_configs=process_services.session_configs,
         )
         self.dispatched: list[tuple[str, str | None, ClientInfo | None]] = []
 
@@ -846,7 +867,10 @@ class _RecordingHost(HostRequestHandler):
         session_id: str | None = None,
         worktree_trust_store: TrustedFoldersManager | None = None,
         client_info: ClientInfo | None = None,
+        supported_plugin_parts: Any = frozenset(),
+        on_auth_mechanism_selected: Any = None,
     ) -> DispatchResult:
+        del supported_plugin_parts, on_auth_mechanism_selected
         self.dispatched.append((method, session_id, client_info))
         return DispatchResult(EmptyResponse())
 
@@ -865,6 +889,7 @@ async def test_the_server_tells_picker_reads_whether_a_session_is_attached(
         platform_credential_lenders=process_services.platform_credential_lenders,
         session_backend_host_factory=lambda _: cast(SessionBackendHost, object()),
         host_handler=host,
+        session_hosts=NO_SESSION_HOSTS,
     )
     server._client_info = _CLIENT
     if attached is not None:

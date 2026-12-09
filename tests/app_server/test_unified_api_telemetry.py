@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,6 +18,8 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     HistoryEntryPatchedEvent,
     JsonPatchAppendOperation,
     MessageHistoryEntry,
+    SessionTokenUsage,
+    SessionUsageUpdatedEvent,
     ToolCallHistoryEntry,
     ToolResultHistoryEntry,
     TurnStartedEvent,
@@ -26,7 +29,7 @@ from mistralai_vibe_local_harness.vibe._runtime_config import RequestSentTelemet
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     NOTICE,
     TOOL_CLASSIFICATION,
-    USAGE_UPDATED,
+    TOOL_GATE,
 )
 from tests.app_server._session_api_harness import (
     StreamBatches,
@@ -112,10 +115,82 @@ def _subagent_wait(state: dict[str, JsonValue], *, finished: bool) -> list[Any]:
     ]
 
 
+def _bash_call(
+    call_id: str, command: str, stdout: str, *, returncode: int = 1
+) -> list[Any]:
+    """The API entries of a finished ``file_system.bash`` effect, call then result."""
+    detail: dict[str, JsonValue] = {
+        "kind": "tool",
+        "toolName": "file_system.bash",
+        "input": {"command": command},
+        "display": {"summary": "Run a command", "statusText": "Run"},
+    }
+    output: dict[str, JsonValue] = {
+        "type": "success",
+        "content": [],
+        "structured_content": {
+            "command": command,
+            "stdout": stdout,
+            "stderr": "",
+            "returncode": returncode,
+            "was_truncated": False,
+        },
+    }
+    common: dict[str, Any] = {
+        "turn_id": "turn-root",
+        "created_at": 1,
+        "updated_at": 2,
+        "tool_call_id": call_id,
+        "generation_status": "complete",
+        "name": "file_system.bash",
+    }
+    return [
+        ToolCallHistoryEntry(
+            id=f"effect-{call_id}:call",
+            index=0,
+            tool_kind="local",
+            arguments=detail["input"],
+            **common,
+        ),
+        ToolResultHistoryEntry(
+            id=f"effect-{call_id}:result",
+            index=1,
+            result=output,
+            annotations={
+                "vibe.effect": {
+                    "detail": detail,
+                    "state": {
+                        "status": "completed",
+                        "outputText": stdout,
+                        "durationMs": 1,
+                        "display": {"success": True, "message": "Ran"},
+                        "output": output,
+                    },
+                    "title": "file_system.bash",
+                }
+            },
+            **common,
+        ),
+    ]
+
+
+def _model_change() -> CheckpointHistoryEntry:
+    return CheckpointHistoryEntry(
+        id="checkpoint-model-change-1",
+        index=0,
+        generation_status="complete",
+        created_at=1,
+        updated_at=1,
+        checkpoint_kind="model_change",
+        message="Model changed to twin",
+        details={"model": "twin"},
+    )
+
+
 def _automatic_compaction() -> CheckpointHistoryEntry:
     return CheckpointHistoryEntry(
         id="checkpoint-compaction-auto",
-        index=0,
+        index=1,
         turn_id="turn-root",
         generation_status="complete",
         created_at=1,
@@ -127,26 +202,21 @@ def _automatic_compaction() -> CheckpointHistoryEntry:
 
 
 def _usage(
-    token: tuple[int, int] | None, context: tuple[int, int] | None, *, cached: int = 0
-) -> dict[str, JsonValue]:
-    def usage(tokens: tuple[int, int] | None, cached: int) -> JsonValue:
-        if tokens is None:
-            return None
-        return {
-            "inputTokens": tokens[0],
-            "outputTokens": tokens[1],
-            "totalTokens": sum(tokens),
-            "cachedInputTokens": cached,
-        }
-
-    return {"tokenUsage": usage(token, cached), "contextUsage": usage(context, 0)}
+    token: tuple[int, int], context: tuple[int, int] | None, *, cached: int = 0
+) -> SessionUsageUpdatedEvent:
+    return SessionUsageUpdatedEvent(
+        usage=SessionTokenUsage(
+            input_tokens=token[0], output_tokens=token[1], cached_input_tokens=cached
+        ),
+        context_tokens=sum(context) if context is not None else None,
+    )
 
 
 @asynccontextmanager
 async def _subscribed_with_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    usage: dict[str, JsonValue],
+    usage: SessionUsageUpdatedEvent,
     process_services: ProcessServices,
 ) -> AsyncIterator[UnifiedHarnessBackendAdapter]:
     """A real adapter whose subscription read reports ``usage``, as a resume does.
@@ -166,8 +236,10 @@ async def _subscribed_with_usage(
         read, extensions = await read_with_extensions(params)
         if params.session_id != adapter.session_id:
             return read, extensions
-        stored = {**extensions.extensions, USAGE_UPDATED: usage}
-        return read, extensions.model_copy(update={"extensions": stored})
+        state = read.state.model_copy(
+            update={"usage": usage.usage, "context_tokens": usage.context_tokens}
+        )
+        return read.model_copy(update={"state": state}), extensions
 
     monkeypatch.setattr(transport, "read_with_extensions", read_with_usage)
     subscription = await adapter.subscribe(
@@ -378,6 +450,72 @@ async def test_a_terminal_subagent_wait_emits_one_content_free_event(
 
 
 @pytest.mark.asyncio
+async def test_shell_calls_report_quality_fields_without_their_text(
+    tmp_path: Path,
+    telemetry_events: list[dict[str, Any]],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A real adapter on the Session API path.
+    *Do*: Publish a failing ``find`` with stderr discarded and an empty
+        output, a ``pwd``, then the same ``find`` with its drive path
+        re-spelled and a match, in the same turn.
+    *Assert*: Each ``vibe.tool_call_finished`` carries the session's shell kind,
+        the drive forms, the stderr, empty-output and non-zero-exit flags and
+        the repeat kind against every earlier call of the turn, and no event
+        holds the commands or the output.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        batches = StreamBatches(adapter.session_id)
+        calls = [
+            _bash_call(
+                "call-1",
+                r"find C:\Users\jdoe\secret-proj -name '*.java' 2>/dev/null",
+                "",
+            ),
+            _bash_call("call-2", "pwd", "/c/Users/jdoe/secret-proj", returncode=0),
+            _bash_call(
+                "call-3",
+                "find /c/Users/jdoe/secret-proj -name '*.java' 2>/dev/null",
+                "/c/Users/jdoe/secret-proj/Main.java",
+                returncode=0,
+            ),
+        ]
+
+        # Do
+        for entries in calls:
+            await publish(
+                adapter,
+                batches.batch(*(HistoryEntryAddedEvent(entry=e) for e in entries)),
+            )
+
+        # Assert
+        finished = [
+            event["properties"]
+            for event in telemetry_events
+            if event["event_name"] == "vibe.tool_call_finished"
+        ]
+        fields = (
+            "tool_name",
+            "command_environment",
+            "drive_path_forms",
+            "is_stderr_discarded",
+            "is_output_empty",
+            "is_exit_nonzero",
+            "repeat_kind",
+        )
+        assert [tuple(event[f] for f in fields) for event in finished] == [
+            ("bash", "unix", ["backslash"], True, True, True, None),
+            ("bash", "unix", [], False, False, False, None),
+            ("bash", "unix", ["git_bash"], True, False, False, "path_respelled"),
+        ]
+        sent = json.dumps(telemetry_events)
+        for text in ("secret-proj", "jdoe", "Main.java", "find"):
+            assert text not in sent, f"{text!r} reached telemetry"
+
+
+@pytest.mark.asyncio
 async def test_model_calls_count_only_the_sessions_own_agent_calls(
     tmp_path: Path, process_services: ProcessServices
 ) -> None:
@@ -418,9 +556,7 @@ async def test_model_calls_count_only_the_sessions_own_agent_calls(
             )
 
         # Do
-        await publish(
-            adapter, batches.batch(extensions=[(USAGE_UPDATED, _usage((10, 5), None))])
-        )
+        await publish(adapter, batches.batch(_usage((10, 5), None)))
 
         # Assert
         assert _stats(adapter).model_calls == 2
@@ -433,33 +569,32 @@ async def test_automatic_compaction_reports_the_context_before_it(
     process_services: ProcessServices,
 ) -> None:
     """*Prepare*: A real adapter whose Session measured a 4321-token context.
-    *Do*: Publish a usage update with no context reading, then an automatic
-        compaction whose batch resets the context reading.
-    *Assert*: The gauge keeps 4321 across the first batch, and
-        ``auto_compact_triggered`` reports it as the size before compaction.
+    *Do*: Publish a model change that keeps the model facts, whose usage has
+        no context reading, then an automatic compaction whose batch resets
+        the context reading.
+    *Assert*: The gauge keeps 4321 across the model change, as the Runtime's
+        own state does, and ``auto_compact_triggered`` reports it as the size
+        before compaction.
     """
     # Prepare
     async with api_adapter(tmp_path, process_services=process_services) as harness:
         adapter = harness.adapter
         batches = StreamBatches(adapter.session_id)
-        await publish(
-            adapter,
-            batches.batch(
-                extensions=[(USAGE_UPDATED, _usage((5000, 400), (4000, 321)))]
-            ),
-        )
+        await publish(adapter, batches.batch(_usage((5000, 400), (4000, 321))))
 
         # Do
         await publish(
             adapter,
-            batches.batch(extensions=[(USAGE_UPDATED, _usage((5000, 400), None))]),
+            batches.batch(
+                HistoryEntryAddedEvent(entry=_model_change()), _usage((5000, 400), None)
+            ),
         )
         kept = adapter._context_tokens_before
         await publish(
             adapter,
             batches.batch(
                 HistoryEntryAddedEvent(entry=_automatic_compaction()),
-                extensions=[(USAGE_UPDATED, _usage((5100, 410), (90, 10)))],
+                _usage((5100, 410), None),
             ),
         )
 
@@ -625,7 +760,7 @@ async def test_a_notice_shows_as_a_warning_with_its_core_code(
 async def test_stats_seed_from_a_resumed_sessions_usage(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    usage: dict[str, JsonValue],
+    usage: SessionUsageUpdatedEvent,
     expected: dict[str, int],
     process_services: ProcessServices,
 ) -> None:
@@ -646,3 +781,215 @@ async def test_stats_seed_from_a_resumed_sessions_usage(
     # Assert
     assert {key: getattr(stats, key) for key in expected} == expected
     assert stats.input_price_per_million > 0
+
+
+@pytest.mark.asyncio
+async def test_a_gated_call_finishes_with_the_reason_the_gate_published(
+    tmp_path: Path,
+    telemetry_events: list[dict[str, Any]],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A real adapter, and the gate's ``vibe.tool_gate`` item for a
+        shell call a session grant covered.
+    *Do*: Publish the item, then the call's completion.
+    *Assert*: No client event and no telemetry for the item itself; the call's
+        ``vibe.tool_call_finished`` carries the reason and the grant's kind.
+    """
+    # Prepare
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        batches = StreamBatches(adapter.session_id)
+        gate: dict[str, JsonValue] = {
+            "type": "tool_gate",
+            "turn_id": "turn-root",
+            "action_id": "ls-1",
+            "call_id": "call-ls",
+            "entry_id": "effect-ls-1",
+            "tool_name": "file_system.bash",
+            "approval_reason": "session_grant_matched",
+            "grant_scope_kind": "reads_under",
+            "classifier_risk_level": None,
+        }
+        detail: dict[str, JsonValue] = {
+            "kind": "tool",
+            "toolName": "file_system.bash",
+            "input": {"command": "ls ~/notes"},
+            "display": {"summary": "ls", "statusText": "Run"},
+        }
+        common: dict[str, Any] = {
+            "turn_id": "turn-root",
+            "created_at": 1,
+            "updated_at": 2,
+            "tool_call_id": "call-ls",
+        }
+        entries = [
+            ToolCallHistoryEntry(
+                id="effect-ls-1:call",
+                index=0,
+                generation_status="complete",
+                tool_kind="local",
+                name="file_system.bash",
+                arguments=detail["input"],
+                **common,
+            ),
+            ToolResultHistoryEntry(
+                id="effect-ls-1:result",
+                index=1,
+                generation_status="complete",
+                name="file_system.bash",
+                result={"type": "success", "content": []},
+                annotations={
+                    "vibe.effect": {
+                        "detail": detail,
+                        "state": {
+                            "status": "completed",
+                            "outputText": "",
+                            "durationMs": 1,
+                            "display": {"success": True, "message": "ok"},
+                            "decision": "execute",
+                            "approvalType": "always",
+                            "approvalSource": "smart",
+                        },
+                        "title": "ls",
+                    }
+                },
+                **common,
+            ),
+        ]
+
+        # Do
+        gate_events = await publish(
+            adapter, batches.batch(extensions=[(TOOL_GATE, gate)])
+        )
+        await publish(
+            adapter,
+            batches.batch(*(HistoryEntryCompletedEvent(entry=e) for e in entries)),
+        )
+
+        # Assert
+        assert gate_events == []
+        assert not [
+            event
+            for event in telemetry_events
+            if event["event_name"] == "vibe.tool_gate"
+        ]
+        [finished] = [
+            event["properties"]
+            for event in telemetry_events
+            if event["event_name"] == "vibe.tool_call_finished"
+        ]
+        assert (finished["approval_reason"], finished["grant_scope_kind"]) == (
+            "session_grant_matched",
+            "reads_under",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_signal_only_child_batch_skips_child_state_update_and_metadata_reads(
+    tmp_path: Path, process_services: ProcessServices, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """*Prepare*: A real adapter with a tracked child Session on the Session API
+        path.
+    *Do*: Publish a ``vibe.tool_gate``-only batch for the child, then a
+        state-changing ``TurnStartedEvent`` batch for the child.
+    *Assert*: The signal-only batch records the gate without calling
+        ``_child_update`` or ``read_session_metadata``; the state-changing
+        batch still runs ``_child_update``.
+    """
+    from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+        Session,
+        SessionState,
+    )
+    from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+        SessionReadResponse,
+    )
+    from mistralai_vibe_local_harness.vibe._session_api_extensions import (
+        VibeSessionReadResponse,
+    )
+    from vibe.app_server import _unified_harness_backend_adapter as adapter_module
+
+    async with api_adapter(tmp_path, process_services=process_services) as harness:
+        adapter = harness.adapter
+        api_path = adapter._api_path
+        assert api_path is not None
+
+        child_id = f"{adapter.session_id}-child"
+        await adapter._event_id_ceilings.load(child_id)
+        await api_path._adopt_child(
+            child_id,
+            SessionReadResponse(
+                state=SessionState(
+                    session=Session(
+                        id=child_id,
+                        root_session_id=adapter.session_id,
+                        parent_session_id=adapter.session_id,
+                        status="waiting",
+                        created_at=1,
+                        updated_at=1,
+                    )
+                ),
+                last_event_id="0",
+            ),
+            VibeSessionReadResponse(
+                session_id=child_id, last_event_id="0", extensions={}
+            ),
+        )
+
+        child_updates = 0
+        metadata_reads = 0
+        original_child_update = api_path._child_update
+        original_read_metadata = adapter_module.read_session_metadata
+
+        async def counted_child_update(*args: Any, **kwargs: Any) -> Any:
+            nonlocal child_updates
+            child_updates += 1
+            return await original_child_update(*args, **kwargs)
+
+        def counted_read_metadata(*args: Any, **kwargs: Any) -> Any:
+            nonlocal metadata_reads
+            metadata_reads += 1
+            return original_read_metadata(*args, **kwargs)
+
+        monkeypatch.setattr(api_path, "_child_update", counted_child_update)
+        monkeypatch.setattr(
+            adapter_module, "read_session_metadata", counted_read_metadata
+        )
+
+        child_batches = StreamBatches(child_id)
+        gate: dict[str, JsonValue] = {
+            "type": "tool_gate",
+            "turn_id": "turn-child",
+            "action_id": "ls-1",
+            "call_id": "call-ls",
+            "entry_id": "effect-ls-1",
+            "tool_name": "file_system.bash",
+            "approval_reason": "classifier_prompt",
+            "grant_scope_kind": None,
+            "classifier_risk_level": "medium",
+        }
+
+        # Do: signal-only batch
+        gate_events = await publish(
+            adapter,
+            child_batches.batch(extensions=[(TOOL_GATE, gate)]),
+            session_id=child_id,
+        )
+
+        # Assert: signal recorded, zero child updates / metadata reads
+        assert gate_events == []
+        assert child_updates == 0
+        assert metadata_reads == 0
+        assert adapter._gate_record(child_id, "effect-ls-1") is not None
+
+        # Do: real state-changing batch still updates the child
+        await publish(
+            adapter,
+            child_batches.batch(
+                TurnStartedEvent(
+                    turn=TurnState(id="turn-child", status="running", started_at=2)
+                )
+            ),
+            session_id=child_id,
+        )
+        assert child_updates == 1
+        assert metadata_reads == 1

@@ -13,6 +13,7 @@ use tokio::sync::mpsc;
 use super::{dispatch, drops_queue, is_side_channel, parse, runs, waits_for_jobs};
 use crate::app::{App, QueuedPrompt, Severity, Status};
 use crate::input_modes::{classify_submitted, submitted_value, ClassifiedInput};
+use crate::message_queue::Prompt;
 use crate::startup::banners;
 use crate::telemetry::TelemetrySender;
 use crate::transcript::local;
@@ -67,7 +68,6 @@ pub fn flush_pending(
     }
     if restore_rejected {
         app.chat_input.load_full_text(saved_input);
-        app.chat_input.cursor = 0;
     } else {
         saved_draft.restore(&mut app.chat_input);
         app.chat_input.edit_history = saved_history;
@@ -84,6 +84,7 @@ pub fn submit(
 ) -> bool {
     let mode = app.chat_input.mode;
     let value = submitted_value(mode, &app.chat_input.submitted_text());
+    let chips = app.chat_input.plugin_chips();
     // The session being opened is not the one shown yet: the draft waits for it.
     if matches!(app.session.status, Status::Failed) || crate::sessions_page::switching(app) {
         return false;
@@ -115,9 +116,9 @@ pub fn submit(
         }
         clear_and_remember(app, &value);
         if message_queue::finish_consumed_edit(app) {
-            message_queue::enqueue_prompt(app, client, value);
+            message_queue::enqueue_prompt(app, client, Prompt::marked(value, chips));
         } else {
-            message_queue::save_edit(app, client, value);
+            message_queue::save_edit(app, client, Prompt::marked(value, chips));
         }
         return false;
     }
@@ -132,14 +133,9 @@ pub fn submit(
     if !matches!(
         &classified,
         ClassifiedInput::SlashCommand { .. } | ClassifiedInput::RemovedCommand { .. }
-    ) {
-        if reject_while_shell_runs(app, &value) {
-            return false;
-        }
-        if app.agents.installing {
-            reject_input(app, &value, "Wait for the agent install to finish.".into());
-            return false;
-        }
+    ) && reject_while_shell_runs(app, &value)
+    {
+        return false;
     }
     match classified {
         ClassifiedInput::SlashCommand { command } => {
@@ -165,14 +161,14 @@ pub fn submit(
         }
         ClassifiedInput::Skill { command, name } => {
             if message_queue::mutation_in_flight(app) {
-                if message_queue::defer_prompt(app, command) {
+                if message_queue::defer_prompt(app, Prompt::marked(command, chips)) {
                     clear_and_remember(app, &value);
                     crate::telemetry::slash_command_used(app, &name, "skill");
                 }
             } else {
                 clear_and_remember(app, &value);
                 crate::telemetry::slash_command_used(app, &name, "skill");
-                message_queue::enqueue_prompt(app, client, command);
+                message_queue::enqueue_prompt(app, client, Prompt::marked(command, chips));
                 message_queue::resume(app, client);
             }
         }
@@ -207,14 +203,14 @@ pub fn submit(
         }
         ClassifiedInput::Prompt { text } => {
             if message_queue::mutation_in_flight(app) {
-                if message_queue::defer_prompt(app, text) {
+                if message_queue::defer_prompt(app, Prompt::marked(text, chips)) {
                     clear_and_remember(app, &value);
                     record_loop_usage(app, &value);
                 }
             } else {
                 clear_and_remember(app, &value);
                 record_loop_usage(app, &value);
-                message_queue::enqueue_prompt(app, client, text);
+                message_queue::enqueue_prompt(app, client, Prompt::marked(text, chips));
                 message_queue::resume(app, client);
             }
         }
@@ -231,27 +227,23 @@ fn reject_while_shell_runs(app: &mut App, value: &str) -> bool {
     if !shell_in_flight(app) {
         return false;
     }
-    reject_input(
-        app,
-        value,
-        "Input cannot be queued while a shell command is pending or running — wait for it to finish."
-            .to_owned(),
-    );
+    reject_input(app, value, SHELL_REFUSAL.to_owned());
     true
 }
 
-/// `/loop` reaches the model as a prompt, so its usage is recorded on submission.
+const SHELL_REFUSAL: &str =
+    "Input cannot be queued while a shell command is pending or running — wait for it to finish.";
+
+/// `/loop <schedule> <prompt>` reaches the model as a prompt; `has_args` tells it from the bare `/loop` that opens the manager.
 fn record_loop_usage(app: &App, value: &str) {
     if parse(value) == Some("/loop") {
-        crate::telemetry::slash_command_used(app, "/loop", "builtin");
+        crate::telemetry::slash_command_with_args(app, "/loop");
     }
 }
 
 fn reject_input(app: &mut App, value: &str, message: String) {
     crate::ui::notice::show_sticky(app, Severity::Warning, &message);
     remember(app, value);
-    app.chat_input.cursor = 0;
-    completion_manager::input_changed(app);
 }
 
 /// Why this slash command cannot run now.
@@ -259,8 +251,16 @@ fn command_hint(app: &App, command: &str) -> Option<&'static str> {
     if !is_side_channel(command) {
         return idle_hint(app, drops_queue(command));
     }
-    let job_running = app.compacting || app.agents.installing;
-    (job_running && waits_for_jobs(command)).then_some("wait for the current job to finish.")
+    (app.compacting && waits_for_jobs(command)).then_some("wait for the current job to finish.")
+}
+
+/// Why a click or navigation-mode Enter cannot open `/model` or `/thinking` now.
+/// A failed session keeps every typed draft without a word; a click and navigation mode say why.
+pub(crate) fn model_command_refusal(app: &App) -> Option<String> {
+    if matches!(app.session.status, Status::Starting | Status::Failed) {
+        return Some("The session is not ready yet; try again in a moment.".to_owned());
+    }
+    command_hint(app, "/model").map(|hint| format!("Slash commands cannot be queued — {hint}"))
 }
 
 /// Why rewind mode, which drops the queue, cannot open now: double-Esc follows typed `/rewind`'s gate.
@@ -268,7 +268,7 @@ pub(crate) fn rewind_hint(app: &App) -> Option<&'static str> {
     idle_hint(app, true)
 }
 
-/// Whether a typed non-side-channel command such as `/model` would run at once: `submit`'s gates, without deferring or rejecting.
+/// Whether a typed non-side-channel command such as `/config` would run at once: `submit`'s gates, without deferring or rejecting.
 pub(crate) fn accepts_idle_command(app: &App) -> bool {
     !matches!(app.session.status, Status::Starting | Status::Failed)
         && !shell_in_flight(app)
@@ -294,11 +294,9 @@ fn reject_hint(app: &App) -> Option<&'static str> {
     (!app.queue.is_empty()).then_some("wait for the current job to finish.")
 }
 
-/// A turn, a compaction or an agent install is running.
+/// A turn or a compaction is running.
 fn working(app: &App) -> bool {
-    matches!(app.session.status, Status::Generating { .. })
-        || app.compacting
-        || app.agents.installing
+    matches!(app.session.status, Status::Generating { .. }) || app.compacting
 }
 
 pub(super) fn clear_and_remember(app: &mut App, value: &str) {
@@ -347,10 +345,11 @@ pub fn interrupt_turn(app: &mut App, client: &Arc<Client>) {
 pub fn send_interrupt(app: &mut App, client: &Arc<Client>) {
     let (Some(session_id), Some(turn_id)) = (
         app.session.session_id.clone(),
-        app.session.active_turn_id.take(),
+        app.session.active_turn_id.clone(),
     ) else {
         return;
     };
+    app.set_active_turn(None);
     let client = client.clone();
     crate::work::spawn(async move {
         let params = TurnInterruptParams {

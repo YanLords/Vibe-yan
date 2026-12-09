@@ -5,6 +5,233 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.2.1] - 2026-12-03
+
+### Added
+
+- Built-in `herdr` plugin, off by default: once turned on with `enabled_plugins = ["herdr"]`, herdr shows whether Vibe is working, waiting for you or idle, and resumes the session after a restart
+- Unanswered tool approval prompts now time out automatically in Smart Approve mode (default 5 minutes, configurable via `approval_timeout_seconds` / `VIBE_APPROVAL_TIMEOUT_SECONDS`, `0` to disable), auto-denying immediately after 3 consecutive unanswered prompts until you respond or send a message
+- File-backed token store for OIDC and MCP OAuth when no OS keyring backend is available, with `VIBE_TOKEN_STORE` to force keyring, file, or memory storage
+- `vibe-acp` supports the standard ACP `session/delete`, so editors can delete sessions
+- `vibe-acp` supports the standard ACP `logout` method, so editors can sign out of Vibe
+- Occasional tips for Vibe CLI shortcuts and commands while waiting on a long turn or after a reply (`enable_user_hints = false` disables them live in `/config`)
+- Edit a scheduled loop's prompt or recurrence by ID with the cron tool.
+- A cron tool edit names the loop as the agent last listed it, so it never overwrites a loop changed since.
+- In `Ctrl+X` navigation mode, `e`, `i` and `a` open the model, thinking and mode pickers, `x` opens `/context` and `w` copies the working directory.
+- Closing a window or picker opened with a navigation-mode letter returns the cursor to the message, chip or target it was on.
+- The `/sessions` preview lists the highlighted session's short ID, as `vibe --resume` takes it
+- The `/sessions` page title, filters and preview facts can be selected and copied with the mouse
+- `/effort` as an alias of `/thinking`: it opens the thinking-level picker, and `/effort <level>` saves a level directly
+- `/model` lists models whose provider API key is missing under `Add an API key to use`; picking one asks for the key and saves it, so the model works without a restart
+
+### Changed
+
+- Smart approve: "Allow for this session" on a gh command that only reads from GitHub (gh pr view, checks, list or diff, gh run view or list, gh issue view or list, gh api GET or a graphql query) covers that command's later reads, so a babysit loop no longer asks every tick; a write such as gh pr merge, gh api -X DELETE or a graphql mutation still asks, and approving one for the session covers only that exact command
+- Smart approve: "Allow for this session" now covers the class of call the prompt names: reading files under the same folder outside the workspace (including tool folders such as ~/.vibe, but never a credential folder such as ~/.ssh), or commands starting with a read-only command such as grep
+- Smart approve: commands that run code or write files are remembered exactly as approved, and "Always allow" never widens a smart approve answer
+- Smart approve now always asks before a risky git push, even when your allowlist allows git push: force-pushes, deleting or pruning remote branches, pushing every branch, and pushes to main, master or release/*. A command that is not itself a git push but mentions one, such as bash -c, env, xargs or a git alias, is always asked about too. A --force-with-lease push to an unprotected branch can be approved for the session
+- Smart approve still asks every time about writes to protected paths, shell writes outside the workspace and credential reads, even after a matching approval
+- Reduced unnecessary Smart Approve prompts on explicitly requested workspace scripts and routine repo build/test/lint scripts (including in delegated sessions)
+- `vibe-acp` now honors `$/cancel_request`: a cancelled prompt stops its turn
+- `vibe-acp` now answers a refused API key or sign-in during a prompt with `auth_required` (`-32000`), and a sign-in that can't be checked right now with a retryable `-31009` error.
+- A model whose `thinking_levels` differ from the default five (off, low, medium, high, max) and that sets no `thinking` key now starts on `high` when the list has it, else on the list's last entry as written, instead of its lowest level; a level you picked still wins
+- `/model` and `/thinking` now open while a turn runs, saving picks to apply when the turn ends
+- Up and Down keep the cursor's column when they move past shorter lines in the input
+- The `/loop` form no longer saves over a loop changed elsewhere since you opened it, and asks you to reopen it.
+- A loop now runs at least once a year: longer intervals are refused.
+- Navigation mode's jump letters now stay shown for the whole mode instead of hiding after the first key.
+- In a resumed session, `Up` on the oldest loaded item in navigation mode loads older history, as scrolling to the top does.
+- `/reload-plugins` says "Plugins will reload once the session is idle." when the session cannot take the reload yet.
+- Tab and Shift+Tab switch between the agent's questions, and a click on a question's tab opens it; the tabs now look like the `/skills` tabs
+- Opening a session with many subagents no longer reads every subagent: they are listed from their saved summaries, and each is read when you open it
+- Search fields now show the same neutral cursor as the prompt input instead of a colored block
+- Long values in the `/sessions` preview, such as the first prompt or the folder, wrap instead of being cut
+- `/reload` no longer fails when your organization's managed configuration can't be applied: it shows why, keeps the configuration already in place, and still reloads your config files and the model list
+- `/reload` waits at most 5 seconds for the model list; a slower refresh applies from your next message
+- Vibe's tmux integration, such as following the `mouse off` setting, now needs tmux 3.2 or later and no longer applies to a terminal started from a tmux pane
+- `--agent lean` and `system_prompt_id = "lean"` now fail, since Lean is no longer built in
+- A config with `default_agent = "lean"` now starts on the default agent with a warning
+- Resuming a session that ran the Lean agent continues on the default agent, with a notice in the terminal UI
+
+### Fixed
+
+- Connectors are no longer marked as needing authorization when you sign in again or switch accounts while a connector call is running
+- `vibe -p` no longer repeats the name of a failed app-server request in its errors and warnings
+- ACP permission requests from sub-agents now name the tool and its input
+- Vibe CLI now dismisses open tool approval prompts when they are resolved or expire on the server instead of leaving them open
+- Smart approve now judges a call against what was asked, not against a runtime notification, a subagent message or a compaction summary that arrived after the request
+- Smart approve now holds any shell command that could print a secret file's contents, and reports write-only commands as changing the file rather than printing it
+- Smart approve no longer takes another session's message or a loop the agent scheduled as your request: a brief from the session that started this one counts as delegated, and never lets a high-risk call run without asking you; a loop the agent scheduled, a `/loop` you typed included, is judged against the request in force when it was scheduled
+- Smart approve reads the request a call is judged against, and the answers you gave since, from what the session's conversation holds, including a message you sent while the agent was working: a loop the agent scheduled names the message that was the request then, and its fires keep the answers you gave under it, a later "don't do that" included
+- Loops scheduled before this change name no request: when they fire, smart approve keeps judging calls against the request already in force. So does a loop whose request a rewind removed
+- Messages from other sessions recorded before this change carry no sender role: after a reopen, smart approve takes them as another session's, not as the brief of the session that started this one
+- A message sent while `/compact` runs is queued and sent once it finishes, instead of failing with "Context compaction is already running"
+- Local subagent tool calls and compactions now retain their own session attribution in usage telemetry
+- Browser sign-in opens the self-hosted console set in `console_base_url` instead of console.mistral.ai, and the setup sign-in screen preselects that console under Other
+- `/resume` lists sessions made with `/branch`
+- The Sessions page shows each session's own model and reasoning level instead of the default model
+- Selecting transcript text while a reply streams no longer scrolls the text away from the pointer
+- `/usage` in `vibe-acp` no longer tells Team plan members they need a Vibe plan, and asks to switch to a Mistral model when another model is active
+- `vibe-acp`: closing a session mid-prompt now ends the prompt as cancelled instead of failing with an internal error
+- The trust prompt keeps its question and options visible in short terminals
+- After `/cd`, `@` file suggestions and `/cd -` now follow the new folder instead of staying in the one you left
+- The ansi-light theme shows selected text in black, so it stays readable
+- The copy animation is now clearly visible on the ANSI themes
+- `/cd` before the first message no longer fails when connectors or hooks are configured
+- The `/pr` list colors a PR by its state, like GitHub, and marks one needing action with a red ✗ and its reason (`open · ✗ CI failing`)
+- Resuming a session whose worktree was cleaned up no longer fails with "missing but already registered worktree" in repositories using fsmonitor.
+- The input cursor moves to the next row when a row is full, instead of sitting in the terminal's last column
+- A space typed at the end of a full input row shows on the next row instead of seeming ignored
+- A `skills.toml` edit made just as a session opens is no longer missed until `/reload`.
+- Settings saved for a model hidden from your model list no longer trigger the "are ignored" warning at startup, and apply again if the model comes back
+- In a resumed session, rewind (double `Esc`, or `Left` on the oldest loaded prompt) now loads older history and moves to the previous prompt instead of doing nothing.
+- Vibe no longer tells the model that a plugin's tools have an interactive UI when that UI belongs to an MCP server the plugin's mcp.json does not declare.
+- A plugin turned on or off while a session still has a background process running now applies to that session's turns once the process has ended, instead of its reload failing with an internal error.
+- Dragging a scrollbar slowly skips fewer lines in terminals that report the mouse in pixels
+- After steering, a folded tool block whose command is still running keeps its running indicator, and the loading line keeps saying `Running command` instead of `Generating`
+- A folded tool block counts its running calls apart from finished ones, e.g. `Running 1 command, ran 2 commands`, instead of reading `Ran 3 commands`
+- Inside tmux, Shift+Enter now inserts a new line once `extended-keys` is on, and a startup warning lists the `~/.tmux.conf` lines it still needs
+- Inside tmux, notifications now fire when another window, pane or session is shown, and the `auto` theme follows the terminal's background
+- Selecting a line that follows a line break in a list item no longer copies its indentation
+
+### Removed
+
+- The built-in Lean agent and its `/leanstall` and `/unleanstall` commands
+
+## [3.2.0] - 2026-12-01
+
+### Added
+
+- Type `@` to mention a plugin that is on: the agent then prefers that plugin's skills and tools for the request
+- Plugins can declare the files they open (`opens` in the ai.mistral.vibe extension); the CLI validates it instead of warning about an unknown field
+- `/hooks` lists the hooks a session runs, grouped by the file that declares them (project, user or plugin), and adds, edits or deletes them without leaving Vibe
+- `vibe --model ALIAS` and `--thinking LEVEL` now start an interactive session on that model and level, without changing your default
+- When a subagent fails or is stopped, the conversation shows it with the reason; a failed subagent keeps its work, so you can ask the main agent to resume it.
+- `vibe-acp` lists the thinking levels each model supports on the model picker options
+- Mutual TLS (mTLS): `client_cert`, `client_key` and `client_key_passphrase` (or `VIBE_CLIENT_CERT`, `VIBE_CLIENT_KEY` and `VIBE_CLIENT_KEY_PASSPHRASE`) present a PEM client certificate to model providers, MCP servers and Mistral's HTTPS services that require one.
+- `enable_builtin_models = false` hides Mistral Large 4 and Mistral Medium 3.5, for self-hosted deployments that do not serve them
+- On Linux and BSD, web links opened from the terminal UI use the command in the `BROWSER` environment variable when set, so SSH and tmux sessions can forward them to your local machine
+- Paste a clipboard image on Linux (with `wl-clipboard` or `xclip`), Windows and WSL, with `Ctrl+V`, `Alt+V` or `/paste-image`
+- Image files copied in the file manager, and pasted image `file://` URLs, become `[Image #N]` placeholders
+- Show a `← sessions` hint to the left of the working directory in the footer whenever the prompt is empty and `←` opens the Sessions page (including vim Normal mode).
+- `/usage` command in ACP editors shows your Vibe plan usage and reset date
+- `Ctrl+X` navigation mode now starts on the conversation: walk messages, tool calls and `Worked for` groups with the arrows, unfold and fold them with → and ←, Space or Enter, copy with `c` (or `m` for an answer's Markdown) and rewind a prompt with `r`
+- `Ctrl+X` navigation mode: arrow keys reach the model, thinking level, mode, working directory and context gauge, as well as the status rail
+- Mode picker, opened from navigation mode or a click on the mode, to switch the approval policy and save it as the default, or with `s` for this session only
+- On Linux filesystems that support copy-on-write (Btrfs subvolume snapshots and XFS/Btrfs/bcachefs reflinks), new worktrees of a trusted repository are now cloned from a template checkout by default.
+- `list_sessions` takes `started_by_me` to list only the sessions this session started, attached or detached, and marks each listed session it started, and the one that started it, with `relation`
+- Support OSC 7577 Program Resume Protocol so compatible terminals can reopen Vibe sessions after terminal restarts
+- A provider can set `credential_command` to read its API token from a command, which Vibe runs again when the provider refuses the token
+- Press `Ctrl+F` in a status rail window (tasks, subagents, loops, PRs, goal, todo) to grow it to the terminal's height.
+- `request_answer`: a session working on another session's task can ask it a question and end its turn; it is listed as waiting for an answer until the answer starts its next turn
+- A finished tool group's header shows the time from its first call to its last result, such as `Ran 2 commands · 1m 12s`
+
+### Changed
+
+- A plugin is on or off as the highest config layer that lists it says (admin, `VIBE_*` environment, a trusted project's `.vibe/config.toml`, then yours): a project can now turn on a plugin you turned off. Within one layer `disabled_plugins` still wins
+- A tool an MCP server marks as callable only by its app is no longer offered to the model or listed in /mcp
+- A plugin's `${PLUGIN_DATA}` folder now belongs to the installed plugin, as the Agent Plugins spec asks: it is kept across sessions, restarts and plugin updates, and when the plugin is turned off, removed or you sign out, and sessions running at once share it. A local plugin gets one folder per install path under `~/.vibe/plugin-data`, and library plugins one per account under `~/.vibe/plugin-data/.library`. A session resumed after the update no longer finds what its plugins wrote in their per-session folder before it
+- The built-in `vibe` skill now covers only what every Vibe app shares (config, sessions, agents, skills, hooks, MCP, plugins). The CLI's flags, slash commands, keybindings and terminal UI moved to a new built-in `vibe-cli:cli` skill, which only the CLI loads. Like `vibe`, it stays on: `disabled_plugins` does not turn it off.
+- The built-in vibe plugin is described as "Skills and capabilities shipped with Vibe" in /plugins
+- A plugin's MCP App is reported as not supported only when one of its tools shows a UI: a UI resource no tool uses no longer counts
+- Subagents no longer get generated titles: a subagent shows its agent name, or its ID when its agent is unknown
+- Subagents are now offered `ask_user_question` too, and get an error if they call it
+- Subagents are now offered the goal and project tools, and get an error if they call one
+- A question the client cannot show now fails the question's tool call instead of the whole turn
+- A question still open when Vibe updates is asked again
+- A tool call cut off by a restart now reaches the model as `interrupted` and is never run again
+- On macOS and Windows, voice and read-aloud follow the default audio device when it changes, such as when headphones are plugged in
+- Under smart approve, starting or messaging another session is judged by the classifier instead of always asking.
+- Smart approve always asks before a command prints, or a file read returns, a whole shell startup file, git config, `~/.vibe/.env`, Vibe's logs or prompt history, or a file your `sensitive_patterns` cover (a project `.env` by default), and before it prints a git remote URL with credentials in it; filtered reads such as `grep -n PORT .env`, `git config --get user.email` or a file read of up to 50 lines still run on their own. `~/.git-credentials` and `~/.netrc` ask for any read of their contents. Templates such as `.env.example`, copying with `cp`, `--env-file` and `source` (without tracing) do not ask on that account
+- `jq` runs without approval by default, like `cat` and `grep`; `sed` asks before editing a file in place or running a script that writes or runs commands, even when allowlisted; an approved `rg` command no longer covers `rg --pre`; an allowed `sed`, `rg` or `tree` still asks before reading sensitive files or outside the working directory, like `cat`
+- Answered questions show one row per answer and sit outside `Worked for` groups, like your own messages; click to fold them to a short summary
+- A model list that arrives after the session started (network back, or turned on by your organization) no longer delays your first message; its models show in `/model` once it arrives
+- Goal tool calls that set or end the goal are no longer shown, since the goal notice already reports them; a refused one still shows
+- Subagents no longer ask you questions directly: they ask the agent that started them, which answers or asks you itself
+- Vibe starts faster, especially with many stored sessions, and the first session list no longer waits on resuming turns left running at the last exit
+- Shell commands and the project list no longer stall the app server while many sessions run.
+- The app server spends less CPU on garbage collection and pauses less when many sessions run at once.
+- An idle app server holding many sessions now uses almost no CPU: checking which turns are still running no longer reads every open session
+- Stop spawning or keeping idle background housekeeping processes open for every session
+- Avoid starting pull-request cache watcher threads in sessions with no tracked pull requests
+- New sessions start faster and their first message reaches the model sooner
+- Plugins whose `connectors.json` gives a connector's `server` URL now load; connectors still resolve by `id`.
+- Status rail windows grow up to a third of the screen.
+- Resuming a long session reads only its recent history and the model's context, so it opens faster however old the session is
+- Rewinding while background processes run now offers to stop them and rewind, instead of refusing
+- Busy sessions write much less to disk, and the session list no longer re-reads whole histories, so opening and listing sessions stay fast while others run
+- Opening a session no longer waits on `git status`. With automatic worktrees on, the agent runs `git status` before its first edit and keeps editing the checkout in place when the request is about its work in progress
+- Answers default to concise prose and use trees, tables or flows only when they make the answer easier to read
+- The prompt pinned at the top of the transcript now takes a single row, cut with `…`
+
+### Fixed
+
+- A worktree kept because its repository's Git filters or submodules are untrusted is no longer retried and logged again on every new session; the warning now says which repository to trust so Vibe can clean it up
+- Deleting a session now also removes its plugin data and its subagents' plugin data, and no longer leaves its folder behind.
+- Resuming a session that used tools shows all of its recent history again, not fewer entries
+- A session's saved settings (pin, archive, title) are no longer lost when its metadata file is damaged or was written by a newer Vibe; a damaged file is kept aside as meta.json.unreadable-<time>
+- GLM 5.3 Flash and DeepSeek V4.1 Flash get their 1,048,576-token context window, image input and thinking levels, and thinking `off` now lowers their reasoning instead of being ignored
+- A transient Mistral API error in the middle of a response is now retried instead of failing the turn with a validation error
+- A session's reply to the session that started it no longer says the user stopped its turn when the turn was stopped for another reason
+- A local session's failed or stopped turn now reaches its Vibebot thread as failed or cancelled, not as completed
+- ACP editors no longer show a failed tool's error twice when reopening a session
+- ACP editors no longer show your prompt twice
+- Editors connected through ACP now show hook output, live and when loading a session
+- Voice dictation and read-aloud work again on Linux with the standard install, with no audio development packages to install
+- When account services cannot be reached, as in air-gapped and self-hosted installs, Vibe's startup waits 5 seconds for them instead of 10
+- `/mcp login` now works with MCP servers that only require authentication after the initial handshake
+- "Always allow" for a shell command now saves only that command, as `allowlist_extra`, instead of copying the whole default allowlist into `config.toml`. A shell allowlist in your user config that holds the whole default is turned back into your additions, so you get later changes to the defaults.
+- A command reading a glob such as `cat **/*.txt` no longer stalls the approval check on a large tree; past a walk limit it asks for the exact command.
+- Smart approve no longer asks before shell commands that only read your shell startup files, `.vibe` config or git hooks: a line made only of reading commands (`cat`, `grep`, `head`, `sed -n`, `jq`, `ls`, `find`, `sort`, `git log` and the like, with no redirect but to `/dev/null`) or a `python3 -` script that only reads; any other command that mentions those paths still asks, as do writes to `~/.gitconfig`, `~/.ssh/config`, `.envrc` and `.husky/`, and setting `core.hooksPath`
+- Keys typed before the `--resume` session picker opens no longer send a message to a new session
+- Hook messages shown before a turn now sit under the prompt they ran on, and long ones wrap under their own text
+- Adding a block such as `[[models]]` to a `config.toml` that Vibe saved no longer makes the file fail to load, or makes Vibe ignore the thinking levels it saved there. A file that already shows `models.<name>.models is not a Vibe setting` still needs that nested `models = [...]` removed by hand.
+- Models your organization allows but you have not configured no longer show a warning at startup
+- Goal notices now wrap to show the whole objective, and stay visible outside "Worked for" groups
+- Starting on a model from your organization's managed config without its API key keeps the managed config and names the variable to set, instead of dropping the whole config
+- Rewinding to an earlier message no longer stalls on long sessions
+- Held prompts you send while `/retry` runs are no longer held again when the retry fails; interrupting the retry still holds them
+- Requests no longer fail with "maximum recursion depth exceeded" when `pip-system-certs` is installed alongside Vibe
+- Each subagent view now shows that subagent's own final answer instead of the answer of the subagent viewed first.
+- On Linux, a corporate intermediate CA in `SSL_CERT_FILE` or `SSL_CERT_DIR` is trusted again with the system trust store, on by default since 3.1.4
+- Parallel Vibe sessions no longer log each other out of OAuth MCP servers that rotate refresh tokens, such as Buildkite
+- A subagent's question now closes when the subagent stops, instead of staying open and failing every answer with `callback_closed`
+- `vibe-acp` now advertises HTTP MCP server support, so ACP clients can pass their MCP servers to sessions
+- Text in the `vibe --setup` onboarding UI is now selectable and copyable without structural border characters, with a clipboard copy notice.
+- Vibe skills now appear in the `$` menu of ACP editors that have one, and run when picked
+- Standalone `vibe-acp` builds can start terminal commands on macOS and Linux
+- `vibe-acp` reports running out of Vibe allowance as a rate-limit error with the reset date, instead of an internal error
+- `vibe-acp` reports rate limits without provider details as a rate-limit error, instead of an internal error
+- `vibe-acp` context-too-long errors suggest `/compact` or a new session instead of `/rewind`, which editors lack
+- `vibe-acp` prompt responses now report the tokens used by that turn instead of the session total
+- ACP editors such as Zed now show the thinking level selector, which uses the standard `thought_level` category
+- Quitting over SSH no longer leaves mouse codes like `^[[<35;…M` typed into the shell
+- Everything in the conversation, prompts and tool output included, now ends one column before the scrollbar instead of running into it, and no longer shifts when the scrollbar appears
+- Large images no longer break a session: files over about 7.5 MiB are refused with a clear message when read, attached or pasted, others are scaled down to what the model accepts, and stuck sessions work again
+- A slash or shell command refused during a running turn now leaves the input, cursor and completion list as typed
+- Mistral Large 4 no longer appears twice in the model picker, once as `mistral-large-4-0-3`, when a config file still uses that old name: Vibe renames it to `mistral-large-4-0` and keeps its settings, such as the thinking level
+- A session's own message to the session that started it, such as a loop reporting CI, no longer gets that session's next reply, written for its user, sent back to it
+- Opening a session the app server keeps running on its own, such as a turn it resumed after a restart, now marks it as read instead of failing with "Another process has the session open"
+- A session's first message no longer waits for a failing MCP server, and waits at most a few seconds for MCP servers or connectors with nothing cached; tools that load later join at the next message
+- Session folders left by a session that ended before its first save no longer fill the log with warnings on every session list, and are removed after an hour
+- Signing in to another account no longer applies its organization's admin settings to the sessions of the account you left
+- Images pasted in a session that was mid-turn when the app quit are no longer refused with 'Image file is outside the workspace or session attachments'
+- A turn the app carries on by itself after a restart now runs with the project settings, trust and folders the session was opened with
+- When a provider refuses images for a model configured to accept them, the error now says how to fix it instead of showing the provider's raw error
+- An app server client that cannot show the agent's question, or that answers it with a malformed answer, keeps its connection and its session: the question is declined, or the bad answer refused so the question can be answered again
+- A session left mid-turn by an update now resumes and takes messages again; the new build's tools reach it once that turn ends
+- A session left mid-turn shows one "Resumed after a restart" entry per turn, however many times its reopening is retried
+- `/rewind`: confirming twice before the rewind answers no longer sends a second rewind and shows an error after it succeeded
+- A session the app runs with no window open, such as one carried on after a restart or kept open for its loops, can now list, read, message and manage other sessions
+- A message to a large session that is not open is now delivered once it opens, instead of being dropped after 20 seconds
+- A message to another session sent again after it was not confirmed in time is no longer delivered twice
+- A session's id from before a /clear now reaches the conversation the clear started, whether or not that session is open
+- A session that reports back to the session that gave it work with `send_to_session` no longer sends the same report twice, nor makes the other session reply back to it: while a turn owes a session its final message, `send_to_session` to that session is refused
+- A tool group header no longer flickers between running and settled wording while calls stream in: only its count changes
+- Up on the first row of the subagent list wraps to the last subagent instead of closing the list
+- An agent waiting on a subagent when the app restarts now keeps waiting and reads its answer, instead of moving on without it
+- A session or subagent open in a client when the app server restarts now shows its new events, instead of staying on its last state
+
 ## [3.1.5] - 2026-11-24
 
 ### Added

@@ -43,6 +43,10 @@ from vibe.app_server._goal_store import (
     UnifiedGoalStore,
 )
 from vibe.app_server._session_backend_port import SessionBackendError
+from vibe.app_server._session_projection import (
+    APPROVAL_CANCEL_TURN_REASON,
+    USER_INTERRUPT_REASONS,
+)
 from vibe.app_server._time import now_ms
 from vibe.app_server.models import (
     GoalStatus,
@@ -51,6 +55,7 @@ from vibe.app_server.models import (
     PublicEffectEntry,
     PublicGoal,
     PublicHistoryEntry,
+    PublicSession,
     PublicSessionState,
     PublicTurn,
     PublicTurnStatus,
@@ -60,9 +65,8 @@ from vibe.app_server.protocol import ProtocolErrorCode
 from vibe.observability.logging import logger
 
 __all__ = [
-    "CLIENT_INTERRUPT",
+    "APPROVAL_CANCEL_TURN_REASON",
     "GOAL_TOOL_ROUTES",
-    "USER_INTERRUPT_REASONS",
     "GoalSessionHooks",
     "GoalTurnClock",
     "UnifiedGoalHost",
@@ -783,11 +787,6 @@ def goal_patch(goal: PublicGoal | None) -> tuple[JsonPatchOperation, ...]:
 
 GOAL_TOOL_ROUTES = frozenset(f"vibe.{name}" for name in GOAL_TOOL_NAMES)
 
-# The runtime's reason for an interrupt a client asked for.
-CLIENT_INTERRUPT = "client interrupt"
-# Interrupts the user asked for. A restart or a disconnect is not one.
-USER_INTERRUPT_REASONS = frozenset({CLIENT_INTERRUPT, "approval cancel_turn"})
-
 
 @dataclass(slots=True)
 class _ClockedTurn:
@@ -851,11 +850,11 @@ class GoalTurnClock:
         self.turns.pop(turn_id, None)
 
 
-def billable_tokens(
-    root: PublicSessionState, children: Iterable[PublicSessionState]
-) -> int:
+def billable_tokens(root: PublicSessionState, children: Iterable[PublicSession]) -> int:
     """Prompt minus cached plus completion tokens, root and subagents together."""
-    return sum(_billable(state.session.token_usage) for state in (root, *children))
+    return _billable(root.session.token_usage) + sum(
+        _billable(child.token_usage) for child in children
+    )
 
 
 def _billable(usage: TokenUsage | None) -> int:

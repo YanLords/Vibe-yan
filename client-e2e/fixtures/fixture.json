@@ -6,7 +6,8 @@
       "serverInfo": {
         "name": "vibe-app-server",
         "version": "0.0.0-eval"
-      }
+      },
+      "cliAuthMechanism": "api_key"
     },
     "setup/status": {
       "provider": {
@@ -25,7 +26,8 @@
       "hasApiKey": true
     },
     "setup/store-credential": {
-      "outcome": "completed"
+      "outcome": "completed",
+      "cliAuthMechanism": "api_key"
     },
     "setup/submit-choices": {
       "outcome": "completed",
@@ -1027,22 +1029,6 @@
           "description": "A list of agent names/patterns to disable. Ignored if 'enabled_agents' is set. Supports glob patterns and regex with 're:' prefix.",
           "value": [],
           "path": "/disabled_agents",
-          "popular": false,
-          "enumChoices": [],
-          "valueLabels": {},
-          "layerValues": [
-            {
-              "layer": "default",
-              "value": []
-            }
-          ]
-        },
-        {
-          "name": "installed_agents",
-          "kind": "list",
-          "description": "A list of opt-in builtin agent names that have been explicitly installed.",
-          "value": [],
-          "path": "/installed_agents",
           "popular": false,
           "enumChoices": [],
           "valueLabels": {},

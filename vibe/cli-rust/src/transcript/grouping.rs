@@ -17,20 +17,31 @@ pub struct Group<'a> {
     pub first: bool,
     pub last: bool,
     pub finalized: bool,
-    /// Settled calls per kind; empty except on the group's first entry.
+    /// Settled calls, and every call of a finalized group; empty except on the group's first entry.
     pub kinds: KindCounts<'a>,
-    /// Calls still running per kind; empty except on the group's first entry.
+    /// Calls of a live group still running; empty except on the group's first entry.
     pub running: KindCounts<'a>,
     pub reasoning: bool,
     /// A reasoning row of the live group is still streaming.
     pub thinking: bool,
     /// Hook lines in the group: the header counts them when it has nothing else.
     pub hooks: usize,
+    /// How long the settled group took; `None` while a call has no result, off its first entry, under a second,
+    /// or without a real end (no timestamps, or history rebuilt with each entry stamped once).
+    pub elapsed_ms: Option<u64>,
 }
 
 impl Group<'_> {
-    /// Running calls, then settled ones, then reasoning: `Calling 1 tool, called 2 tools, thought`.
+    /// Running calls, then settled ones, then reasoning, then the settled duration: `Called 2 tools, thought · 12s`.
     pub fn label(&self) -> String {
+        let label = self.summary();
+        match self.elapsed_ms {
+            Some(ms) => format!("{label} · {}", crate::utils::datetime::elapsed(ms)),
+            None => label,
+        }
+    }
+
+    fn summary(&self) -> String {
         let mut labels = segments(&self.running, true);
         labels.extend(segments(&self.kinds, false));
         if self.reasoning {
@@ -99,11 +110,20 @@ pub fn groups_with_tools(entry: &HistoryEntry) -> bool {
             let Some(detail) = effect.detail.as_ref() else {
                 return true;
             };
-            detail.tool_name.as_deref() != Some("shell")
-                && detail.kind.as_deref() != Some("user_question")
+            detail.tool_name.as_deref() != Some("shell") && !effect.is_question()
         }
         _ => false,
     }
+}
+
+/// An `ask_user_question` call, which shows open by default.
+pub fn is_question(entry: &HistoryEntry) -> bool {
+    matches!(entry, HistoryEntry::Effect(effect) if effect.is_question())
+}
+
+/// Answered questions: the user's input, which sits outside `Worked for` groups like a steer.
+pub fn is_answered_question(entry: &HistoryEntry) -> bool {
+    matches!(entry, HistoryEntry::Effect(effect) if effect.is_answered())
 }
 
 pub fn effect_kind(entry: &HistoryEntry) -> Option<&str> {
@@ -134,6 +154,8 @@ pub fn renders_nothing(entry: &HistoryEntry, local: bool) -> bool {
         }
         // A fired loop paints on its prompt; goal notices are the only server notices with a row.
         HistoryEntry::Notice(_) => !local && !super::goal_notice::is_goal(entry),
+        // A subagent's answer attaches to its effect; only a Turn that ended early has a row.
+        HistoryEntry::AgentResult(result) => !result.ended_early(),
         _ => false,
     }
 }
@@ -161,6 +183,23 @@ pub fn compaction_failed(checkpoint: &CheckpointEntry) -> bool {
         .is_some_and(|error| !error.is_null())
 }
 
+/// Milliseconds from the earliest member's creation to the latest member's last update.
+/// `None` unless a member was updated after its creation: history rebuilt from stored
+/// messages stamps every entry once, with no real end.
+pub(super) fn span_ms<'a>(members: impl Iterator<Item = &'a StoredEntry>) -> Option<u64> {
+    let (mut start, mut end, mut updated) = (u64::MAX, 0, false);
+    for stored in members {
+        let (Some(created), Some(last)) = (
+            stored.raw["createdAt"].as_u64(),
+            stored.raw["updatedAt"].as_u64(),
+        ) else {
+            continue;
+        };
+        (start, end, updated) = (start.min(created), end.max(last), updated || last > created);
+    }
+    updated.then(|| end.saturating_sub(start))
+}
+
 /// The kind a group counts an effect under: unknown or missing kinds share `tool`.
 pub fn label_kind(kind: Option<&str>) -> &str {
     match kind {
@@ -169,9 +208,7 @@ pub fn label_kind(kind: Option<&str>) -> &str {
     }
 }
 
-/// Kinds in first-seen order, as `(running, settled)`: a call runs while its
-/// group is `live` and it has no verdict. File kinds count distinct paths, the
-/// rest count calls.
+/// Kinds in first-seen order, as `(running, settled)`: a live group's call runs until it settles.
 pub(super) fn count_kinds<'a>(
     effects: impl Iterator<Item = &'a EffectEntry>,
     live: bool,
@@ -184,13 +221,11 @@ pub(super) fn count_kinds<'a>(
             true => "wait",
             false => label_kind(effect.kind()),
         };
-        let is_running = live && !effect.is_terminal();
-        let kinds = match is_running {
+        let kinds = match live && !effect.is_terminal() {
             true => &mut running,
             false => &mut settled,
         };
-        let repeat =
-            file_path(kind, effect).is_some_and(|path| !paths.insert((is_running, kind, path)));
+        let repeat = file_path(kind, effect).is_some_and(|path| !paths.insert((kind, path)));
         match kinds.iter_mut().find(|(seen, _)| *seen == kind) {
             Some((_, count)) => *count += usize::from(!repeat),
             None => kinds.push((kind, 1)),

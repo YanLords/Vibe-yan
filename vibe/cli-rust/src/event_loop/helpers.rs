@@ -18,13 +18,16 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
     let id = format!("rs-command-{}", app.view.transcript.revision());
     match command {
         CommandEvent::Plugins(event) => crate::plugins::apply_event(app, *event),
+        CommandEvent::PluginMentions(loaded) => {
+            crate::completion_manager::plugin_entries::apply(app, *loaded)
+        }
         CommandEvent::TrustedFolders(event) => crate::trusted_folders::apply_event(app, *event),
+        CommandEvent::Hooks(event) => crate::hooks::apply_event(app, *event),
         CommandEvent::Skills(event) => crate::skills_browser::apply_event(app, client, *event),
         CommandEvent::Context(event) => {
             let (generation, event) = *event;
             crate::context_app::apply_event(app, generation, event)
         }
-        CommandEvent::Leanstall(event) => crate::commands::leanstall::apply_event(app, *event),
         CommandEvent::Result(text) => {
             local::add_command_result(&mut app.view.transcript, &id, &text)
         }
@@ -116,6 +119,9 @@ pub(super) fn apply_command(app: &mut App, client: &Arc<Client>, command: Comman
         CommandEvent::RetryFailed { error } => {
             // No turn/completed will arrive; clear the busy state.
             app.set_status(Status::Ready);
+            crate::thinking_picker::turn_ended(app);
+            app.user_hints
+                .on_turn_completed(None, false, crate::user_hints::context(app), false);
             // The interrupted retry never started, so no later turn inherits its interrupt.
             app.queue.interrupt_on_start = None;
             crate::rewind::give_up_take_back(app);
@@ -168,6 +174,7 @@ pub(super) fn draw_synchronized(terminal: &mut crate::terminal::Tui, app: &mut A
     std::io::stdout().sync_update(|_| crate::terminal::draw(terminal, app))??;
     crate::pointer::sync(app);
     crate::terminal_notifier::flush(app);
+    crate::program_resume::flush(app);
     Ok(())
 }
 
@@ -191,7 +198,10 @@ pub(super) fn redraw_frame(
         crate::usage_gauge::follow_model(app, client);
     }
     completion_manager::sync_files(app);
+    completion_manager::plugin_entries::follow(app, client);
     crate::rail::prune(app);
+    // Back on the bare rail from what a letter or a click opened: the cursor returns where it was.
+    crate::rail::nav::restore(app);
     let mounting = app
         .view
         .transcript_cache

@@ -38,7 +38,14 @@ from .content import ContentBlock, TextContentBlock, refuse_unsupported_blocks
 type FileChangeStatus = Literal["proposed", "approved", "denied", "applied", "failed"]
 type NoticeLevel = Literal["info", "warning", "error"]
 type NoticeKind = Literal["tool_discovery", "operation_progress"]
-type CheckpointKind = Literal["compaction", "rollback", "resume", "custom", "model_change"]
+type RelocationCheckpointKind = Annotated[
+    Literal["relocation"], Field(json_schema_extra=EXPERIMENTAL)
+]
+"""Experimental: a minor release may change or remove it. Only a local session manager that
+binds the working folder writes it."""
+type CheckpointKind = (
+    Literal["compaction", "rollback", "resume", "custom", "model_change"] | RelocationCheckpointKind
+)
 type HistoryEntryType = Annotated[
     Literal[
         "message",
@@ -192,7 +199,9 @@ class InputContextMessageHistoryEntry(HistoryEntryBase):
     """A context message sent with a user message: what the model was told with it.
 
     The model gets it just before the user message of a Turn start or a steer; history
-    records it after that message. The user does not see it as their own message.
+    records it after that message. The user does not see it as their own message. Context
+    sent alone that starts a Turn is recorded too, as that Turn's first entries, before
+    the Turn starts.
     """
 
     type: Literal["message"] = "message"
@@ -332,7 +341,9 @@ class ResourceHistoryEntry(HistoryEntryBase):
 class CheckpointHistoryEntry(HistoryEntryBase):
     """A marker in the history that is not conversation content.
 
-    A ``model_change`` checkpoint has ``details`` ``{"model": <the new model>}``.
+    A ``model_change`` checkpoint has ``details`` ``{"model": <the new model>}``. A
+    ``relocation`` checkpoint has ``details`` ``{"workdir": <the new working folder>,
+    "previousWorkdir": <the folder it left, or null when it had none>}``.
     """
 
     type: Literal["checkpoint"] = "checkpoint"

@@ -71,9 +71,8 @@ pub fn suggested_estimate(snapshot: &StorageSnapshot, kind: ReviewKind) -> Estim
             at_least: suggestion.reclaimable_at_least,
         },
         None => {
-            let offered = review_order(snapshot, kind, None, false)
-                .into_iter()
-                .collect();
+            let offered =
+                default_selection(snapshot, kind, &review_order(snapshot, kind, None, false));
             Estimate {
                 bytes: snapshot.leftover_cleanup.reclaimable_bytes,
                 at_least: leftovers::estimate(snapshot, &offered).at_least,
@@ -82,22 +81,55 @@ pub fn suggested_estimate(snapshot: &StorageSnapshot, kind: ReviewKind) -> Estim
     }
 }
 
-/// The ids a new snapshot still offers the open review, in the review's order.
+/// What a review checks when it opens and on `a`: every offered id except unchecked folders and broken worktrees.
+pub fn default_selection(
+    snapshot: &StorageSnapshot,
+    kind: ReviewKind,
+    order: &[String],
+) -> HashSet<String> {
+    let unchecked = match kind {
+        ReviewKind::Cleanup => unchecked_cleanup_ids(snapshot),
+        _ => HashSet::new(),
+    };
+    order
+        .iter()
+        .filter(|id| !unchecked.contains(*id))
+        .cloned()
+        .collect()
+}
+
+/// The ids a new snapshot still offers the open review, in visual section order for cleanup.
 pub fn still_offered(
     snapshot: &StorageSnapshot,
     kind: ReviewKind,
     order: &[String],
 ) -> Vec<String> {
-    let offered: HashSet<String> = match suggestion(snapshot, kind) {
-        Some(suggestion) => suggestion.session_ids.iter().cloned().collect(),
-        None => leftovers::items(snapshot)
-            .into_iter()
-            .map(|i| i.id)
-            .collect(),
-    };
-    order
-        .iter()
-        .filter(|id| offered.contains(*id))
-        .cloned()
+    match suggestion(snapshot, kind) {
+        Some(suggestion) => {
+            let offered: HashSet<&str> =
+                suggestion.session_ids.iter().map(String::as_str).collect();
+            order
+                .iter()
+                .filter(|id| offered.contains(id.as_str()))
+                .cloned()
+                .collect()
+        }
+        None => {
+            let existing: HashSet<&str> = order.iter().map(String::as_str).collect();
+            leftovers::items(snapshot)
+                .into_iter()
+                .map(|i| i.id)
+                .filter(|id| existing.contains(id.as_str()))
+                .collect()
+        }
+    }
+}
+
+/// Offered cleanup ids that are unchecked by default (`broken` or `unverified`).
+pub fn unchecked_cleanup_ids(snapshot: &StorageSnapshot) -> HashSet<String> {
+    leftovers::items(snapshot)
+        .into_iter()
+        .filter(|i| i.unverified || i.broken)
+        .map(|i| i.id)
         .collect()
 }

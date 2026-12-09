@@ -21,6 +21,7 @@ fn creation_rejects_both_a_conversation_seed_and_initial_history() {
         messages: vec![ConversationMessage {
             message: Message::user_text("inherited request"),
             turn_index: Some(0),
+            turn_id: None,
             source: ConversationSource::History,
         }],
     };
@@ -35,8 +36,140 @@ fn creation_rejects_both_a_conversation_seed_and_initial_history() {
 
     // Assert
     assert_eq!(
-        result.err().as_deref(),
-        Some("initial history and conversation seed cannot both be supplied")
+        result.err(),
+        Some(RestoreError::Invalid(
+            "initial history and conversation seed cannot both be supplied".to_string()
+        ))
+    );
+}
+
+/// A seed of a user message of about 75,000 tokens and its answer.
+fn large_conversation_seed() -> ConversationSeed {
+    let message = |message, turn_index| ConversationMessage {
+        message,
+        turn_index: Some(turn_index),
+        turn_id: None,
+        source: ConversationSource::History,
+    };
+    ConversationSeed {
+        messages: vec![
+            message(Message::user_text(large_text()), 0),
+            message(crate::core::testing::assistant_text("Noted."), 0),
+        ],
+    }
+}
+
+///
+/// *Prepare*: A conversation seed of about 75,000 tokens, and a 32,000-token model with
+/// compaction disabled.
+/// *Do*: Create a Session from the seed on the default model, then on the small model.
+/// *Assert*: The default model takes the seed. The small model is refused with
+/// `ContextDoesNotFit` on its model facts, since nothing would shrink the context.
+///
+#[test]
+fn a_seed_its_model_cannot_carry_is_refused_at_creation() {
+    // Prepare
+    let mut small = small_model_config();
+    small.settings.context.compaction =
+        crate::core::features::compaction::CompactionPolicy::Disabled;
+
+    // Do
+    let fits = HarnessSession::create_with_conversation(
+        crate::core::testing::config(),
+        Vec::new(),
+        Some(large_conversation_seed()),
+    );
+    let refused = HarnessSession::create_with_conversation(
+        small,
+        Vec::new(),
+        Some(large_conversation_seed()),
+    );
+
+    // Assert
+    assert!(fits.is_ok(), "{:?}", fits.err());
+    let Err(RestoreError::ContextDoesNotFit { field, detail }) = refused else {
+        panic!(
+            "expected the model facts to be refused, got {:?}",
+            refused.err()
+        );
+    };
+    assert_eq!(field, "settings.context.model_facts");
+    assert!(
+        detail.starts_with(
+            "the Session's context cannot move to a model with a 32000-token context window \
+             and compaction disabled: "
+        ),
+        "{detail}"
+    );
+}
+
+/// A seed past a 32,000-token model's compaction threshold.
+fn seed_past_small_model_threshold() -> ConversationSeed {
+    let message = |message| ConversationMessage {
+        message,
+        turn_index: Some(0),
+        turn_id: None,
+        source: ConversationSource::History,
+    };
+    ConversationSeed {
+        messages: vec![
+            message(Message::user_text("word ".repeat(20_000))),
+            message(crate::core::testing::assistant_text("Read.")),
+        ],
+    }
+}
+
+/// `small_model_config` with a separate compaction model of `context_window`
+/// tokens and a summary budget of half of it.
+fn small_model_with_compaction_window(context_window: u64) -> HarnessConfig {
+    let mut config = small_model_config();
+    config.settings.context.compaction_model_window =
+        Some(crate::core::config::CompactionModelWindow {
+            context_window,
+            summary_budget: context_window / 2,
+        });
+    config
+}
+
+///
+/// *Prepare*: A seed past a 32,000-token model's compaction threshold.
+/// *Do*: Create a Session from it on that model with a 64,000-token compaction model,
+/// then with a 500-token compaction model.
+/// *Assert*: The first is created. The second is refused with `ContextDoesNotFit` on the
+/// compaction model's window, since the compaction would fit on the agent model.
+///
+#[test]
+fn a_seed_its_compaction_model_cannot_compact_is_refused_by_its_own_field() {
+    // Prepare
+    let seed = seed_past_small_model_threshold();
+
+    // Do
+    let fits = HarnessSession::create_with_conversation(
+        small_model_with_compaction_window(64_000),
+        Vec::new(),
+        Some(seed.clone()),
+    );
+    let refused = HarnessSession::create_with_conversation(
+        small_model_with_compaction_window(500),
+        Vec::new(),
+        Some(seed),
+    );
+
+    // Assert
+    assert!(fits.is_ok(), "{:?}", fits.err());
+    let Err(RestoreError::ContextDoesNotFit { field, detail }) = refused else {
+        panic!(
+            "expected the compaction window to be refused, got {:?}",
+            refused.err()
+        );
+    };
+    assert_eq!(field, "settings.context.compaction_model_window");
+    assert!(
+        detail.starts_with(
+            "the Session's context cannot move to a compaction model with a 500-token \
+             context window: "
+        ),
+        "{detail}"
     );
 }
 
@@ -185,7 +318,7 @@ fn moved_to(session: &HarnessSession, config: HarnessConfig) -> Result<HarnessSe
         config,
         session.checkpoint().unwrap(),
         0,
-        Some(&automatic_compaction_config()),
+        Some(&automatic_compaction_config().settings.context),
     )
     .map_err(|error| error.to_string())
 }
@@ -290,6 +423,16 @@ fn context_no_compaction_can_fit_is_refused() {
 
     // Assert
     let error = result.expect_err("context no compaction can fit is refused");
+    assert!(
+        matches!(
+            error,
+            CoreError::ContextDoesNotFit {
+                field: "settings.context.model_facts",
+                ..
+            }
+        ),
+        "{error:?}"
+    );
     assert!(
         error.detail().starts_with(
             "the Session's context cannot move to a model with a 32000-token context window \
@@ -471,12 +614,12 @@ fn context_larger_than_a_smaller_window_without_compaction_is_refused() {
         config,
         session.checkpoint().unwrap(),
         0,
-        Some(&crate::core::testing::config()),
+        Some(&crate::core::testing::config().settings.context),
     )
     .map(drop);
 
     // Assert
-    let Err(RestoreError::InvalidConfiguration { field, detail }) = result else {
+    let Err(RestoreError::ContextDoesNotFit { field, detail }) = result else {
         panic!("expected the model facts to be refused, got {result:?}")
     };
     assert_eq!(field, "settings.context.model_facts");
@@ -490,21 +633,27 @@ fn context_larger_than_a_smaller_window_without_compaction_is_refused() {
 }
 
 ///
-/// *Prepare*: A Core invariant error and a Core configuration error.
+/// *Prepare*: A Core invariant error, a Core configuration error and a context that does
+/// not fit.
 /// *Do*: Convert each to a restore error.
 /// *Assert*: The invariant error becomes `Invalid` with the same detail; the configuration
-/// error keeps its field and detail.
+/// error and the context that does not fit keep their kind, field and detail.
 ///
 #[test]
 fn core_errors_convert_to_restore_errors_keeping_a_configuration_field() {
     // Prepare
     let invariant = CoreError::invariant("checkpoint breaks an invariant");
-    let configuration =
-        CoreError::invalid_configuration("settings.context.model_facts", "context does not fit");
+    let configuration = CoreError::invalid_configuration(
+        "settings.context.instructions",
+        "instructions limits are invalid",
+    );
+    let unfit =
+        CoreError::context_does_not_fit("settings.context.model_facts", "context does not fit");
 
     // Do
     let invalid = RestoreError::from(invariant);
     let refused = RestoreError::from(configuration);
+    let does_not_fit = RestoreError::from(unfit);
 
     // Assert
     assert_eq!(
@@ -514,6 +663,13 @@ fn core_errors_convert_to_restore_errors_keeping_a_configuration_field() {
     assert_eq!(
         refused,
         RestoreError::InvalidConfiguration {
+            field: "settings.context.instructions",
+            detail: "instructions limits are invalid".to_string(),
+        }
+    );
+    assert_eq!(
+        does_not_fit,
+        RestoreError::ContextDoesNotFit {
             field: "settings.context.model_facts",
             detail: "context does not fit".to_string(),
         }
@@ -596,12 +752,16 @@ fn a_compaction_window_no_compaction_can_fit_is_refused_by_its_own_field() {
         });
 
     // Do
-    let result =
-        HarnessSession::restore_moved_from(next, session.checkpoint().unwrap(), 0, Some(&current))
-            .map(drop);
+    let result = HarnessSession::restore_moved_from(
+        next,
+        session.checkpoint().unwrap(),
+        0,
+        Some(&current.settings.context),
+    )
+    .map(drop);
 
     // Assert
-    let Err(RestoreError::InvalidConfiguration { field, detail }) = result else {
+    let Err(RestoreError::ContextDoesNotFit { field, detail }) = result else {
         panic!("a compaction window no compaction fits is refused: {result:?}");
     };
     assert_eq!(field, "settings.context.compaction_model_window");
@@ -747,6 +907,100 @@ fn reconfiguring_onto_a_smaller_model_forgets_the_old_counts() {
         )
         .unwrap()
     );
+}
+
+/// The large-model settings under other system instructions and another
+/// iteration limit: a configuration that differs from both models' outside its
+/// context settings.
+fn config_differing_outside_its_context() -> HarnessConfig {
+    let mut config = automatic_compaction_config();
+    config.system_instructions = "Answer in French.".into();
+    config.settings.turn.max_iterations = Some(3);
+    config
+}
+
+///
+/// *Prepare*: A short exchange whose provider reported a 100,000-token context and whose
+/// requests were counted at 1.5 times their estimate, under a configuration whose system
+/// instructions and iteration limit differ from those of the configurations it moves to.
+/// *Do*: Move it onto the same model and onto a 32,000-token model, each in two ways:
+/// restore its checkpoint moved from its context settings alone, and reconfigure the live
+/// Session, which holds its whole configuration.
+/// *Assert*: Both ways keep the same measurements: the same model keeps them, and the
+/// smaller one starts them over. The move rule reads nothing of the configuration a
+/// Session moves from but its context settings, so a restore needs only those.
+///
+#[test]
+fn a_move_from_the_context_settings_alone_matches_a_reconfiguration_from_the_whole_config() {
+    for (next, reported, correction) in [
+        (
+            automatic_compaction_config(),
+            Some(100_000),
+            crate::core::testing::correction(1.5),
+        ),
+        (
+            small_model_config(),
+            None,
+            crate::core::features::compaction::EstimateCorrection::NONE,
+        ),
+    ] {
+        // Prepare
+        let previous = config_differing_outside_its_context();
+        let mut session = HarnessSession::create_with_history(
+            previous.clone(),
+            vec![
+                Message::user_text("Hello."),
+                crate::core::testing::assistant_text("Hi."),
+            ],
+        )
+        .unwrap();
+        session.state.last_reported_context_tokens = Some(100_000);
+        session.state.estimate_correction = crate::core::testing::correction(1.5);
+        let checkpoint = session.checkpoint().unwrap();
+
+        // Do
+        let restored = HarnessSession::restore_moved_from(
+            next.clone(),
+            checkpoint,
+            0,
+            Some(&previous.settings.context),
+        )
+        .expect("the move is accepted");
+        let reconfigured = session.apply(input(
+            1,
+            HarnessCommand::Reconfigure {
+                changes: vec![
+                    HarnessConfigurationChange::SystemInstructions {
+                        value: next.system_instructions.clone(),
+                    },
+                    HarnessConfigurationChange::Settings {
+                        value: Box::new(next.settings.clone()),
+                    },
+                ],
+            },
+        ));
+
+        // Assert
+        assert!(
+            matches!(reconfigured, HarnessApplyResult::Accepted { .. }),
+            "{reconfigured:?}"
+        );
+        assert_eq!(session.state.config(), restored.state.config());
+        assert_eq!(restored.state.last_reported_context_tokens, reported);
+        assert_eq!(restored.state.estimate_correction, correction);
+        assert_eq!(
+            restored.state.last_reported_context_tokens,
+            session.state.last_reported_context_tokens
+        );
+        assert_eq!(
+            restored.state.estimate_correction,
+            session.state.estimate_correction
+        );
+        assert_eq!(
+            restored.state.rebuilt_since_reply,
+            session.state.rebuilt_since_reply
+        );
+    }
 }
 
 fn context_message(text: &str) -> HarnessCommand {
@@ -963,5 +1217,290 @@ fn a_move_whose_instructions_leave_no_room_for_a_summary_is_refused() {
              take about 15532 tokens and leave no room for a compaction summary"
         ),
         "{error}"
+    );
+}
+
+fn queue_turn(turn_id: &str, text: &str) -> HarnessCommand {
+    HarnessCommand::UserMessage {
+        turn_id: turn_id.to_string(),
+        content: vec![ContentBlock::text(text)],
+        mode: UserMessageMode::Queue,
+        output_type: None,
+    }
+}
+
+fn steer(turn_id: &str, text: &str) -> HarnessCommand {
+    HarnessCommand::UserMessage {
+        turn_id: turn_id.to_string(),
+        content: vec![ContentBlock::text(text)],
+        mode: UserMessageMode::Steer,
+        output_type: None,
+    }
+}
+
+fn process_notification(id: &str) -> HarnessCommand {
+    use crate::core::features::notifications::{
+        Notification, NotificationLevel, NotificationSource, ProcessTerminalStatus,
+    };
+    HarnessCommand::Notification {
+        notification: Notification {
+            id: id.to_string(),
+            source: NotificationSource::BackgroundProcess {
+                process_id: "process".to_string(),
+                status: ProcessTerminalStatus::Completed,
+                exit_code: None,
+            },
+            level: NotificationLevel::Info,
+            message: "done".to_string(),
+            content: Vec::new(),
+        },
+    }
+}
+
+fn stop_completion(action_id: String, text: &str) -> HarnessCommand {
+    use crate::core::wire::completion::{
+        CompletionFinishReason, CompletionResult, CompletionResultPart,
+    };
+    HarnessCommand::CompletionSucceeded {
+        action_id,
+        result: CompletionResult {
+            parts: vec![CompletionResultPart::Content(ContentBlock::text(text))],
+            finish_reason: CompletionFinishReason::Stop,
+            usage: crate::core::testing::test_usage(),
+        },
+    }
+}
+
+fn dispatched_completion(result: HarnessApplyResult) -> (String, ModelMessageUpdate) {
+    let HarnessApplyResult::Accepted { transition } = result else {
+        panic!("expected accepted transition, got {result:?}");
+    };
+    let HarnessNextAction::Actions { directives } = transition.next else {
+        panic!("expected dispatched actions, got {:?}", transition.next);
+    };
+    let [
+        HarnessActionDirective::Dispatch {
+            action:
+                Action::Completion {
+                    effect_id,
+                    model_input,
+                    ..
+                },
+        },
+    ] = directives.as_slice()
+    else {
+        panic!("expected a single completion dispatch, got {directives:?}");
+    };
+    (effect_id.clone(), model_input.messages.clone())
+}
+
+///
+/// *Prepare*: A Turn whose first completion is out, then context, a steer, a notification and
+/// more context, all admitted before the model's next call.
+/// *Do*: Read `pending_model_input()`, complete the first completion, and then finish the Turn.
+/// *Assert*: Nothing is pending while idle; during the Turn `pending_model_input()` is read-only
+/// and matches the exact order Core appends to the next completion (modulo the notification);
+/// committing drains it and finishing the Turn leaves it empty.
+///
+#[test]
+fn pending_model_input_matches_commit_order_and_drains_on_commit_and_finish() {
+    // Prepare
+    let mut session = HarnessSession::create(crate::core::testing::config()).unwrap();
+    assert!(session.pending_model_input().is_empty());
+
+    let (first_action_id, _) =
+        dispatched_completion(session.apply(input(1, queue_turn("turn-1", "tidy the docs"))));
+    for (input_id, command) in [
+        (2, context_message("alone")),
+        (3, steer("turn-1", "only the README")),
+        (4, process_notification("process-done")),
+        (5, context_message("after the steer")),
+    ] {
+        let result = session.apply(input(input_id, command));
+        assert!(
+            matches!(result, HarnessApplyResult::Accepted { .. }),
+            "{result:?}"
+        );
+    }
+    let before = session.inspect();
+
+    // Do
+    let pending = session.pending_model_input();
+
+    // Assert read-only & expected pending messages before commit
+    assert_eq!(
+        pending,
+        vec![
+            Message::User {
+                content: vec![ContentBlock::text("alone")],
+                context: true,
+            },
+            Message::user_text("only the README"),
+            Message::User {
+                content: vec![ContentBlock::text("after the steer")],
+                context: true,
+            },
+        ]
+    );
+    assert_eq!(
+        serde_json::to_value(session.inspect()).unwrap(),
+        serde_json::to_value(before).unwrap()
+    );
+
+    // Complete the first completion -> commits pending input in order and dispatches second completion
+    let (second_action_id, next_messages) = dispatched_completion(
+        session.apply(input(6, stop_completion(first_action_id, "First reply."))),
+    );
+    assert!(session.pending_model_input().is_empty());
+
+    let ModelMessageUpdate::Append { messages, .. } = next_messages else {
+        panic!("expected appended model messages on second completion, got {next_messages:?}");
+    };
+    assert_eq!(messages.len(), 5, "{messages:?}");
+    assert!(matches!(messages[0], Message::Assistant { .. }));
+    assert_eq!(messages[1], pending[0]);
+    assert_eq!(messages[2], pending[1]);
+    assert!(matches!(
+        &messages[3],
+        Message::User { content, .. } if content.iter().any(|block| matches!(
+            block,
+            ContentBlock::Text(text) if text.text.contains("process")
+        ))
+    ));
+    assert_eq!(messages[4], pending[2]);
+
+    // Queue context that does not extend the Turn, then finish -> finish_turn drains it
+    let late = session.apply(input(7, context_message("late context")));
+    assert!(
+        matches!(late, HarnessApplyResult::Accepted { .. }),
+        "{late:?}"
+    );
+    assert_eq!(
+        session.pending_model_input(),
+        vec![Message::User {
+            content: vec![ContentBlock::text("late context")],
+            context: true,
+        }]
+    );
+    assert!(session.state.has_pending_model_input());
+
+    let finished = session.apply(input(8, stop_completion(second_action_id, "Done.")));
+    assert!(
+        matches!(finished, HarnessApplyResult::Accepted { .. }),
+        "{finished:?}"
+    );
+    assert!(session.state.active().is_none());
+    assert!(session.pending_model_input().is_empty());
+    assert!(!session.state.has_pending_model_input());
+}
+
+#[test]
+fn pending_model_input_drains_context_and_steering_on_interrupt() {
+    let mut session = HarnessSession::create(crate::core::testing::config()).unwrap();
+    let _ = dispatched_completion(session.apply(input(1, queue_turn("turn-1", "tidy the docs"))));
+    for (input_id, command) in [
+        (2, context_message("before steer")),
+        (3, steer("turn-1", "only the README")),
+        (4, context_message("after steer")),
+    ] {
+        let result = session.apply(input(input_id, command));
+        assert!(
+            matches!(result, HarnessApplyResult::Accepted { .. }),
+            "{result:?}"
+        );
+    }
+    assert_eq!(session.pending_model_input().len(), 3);
+    assert!(session.state.has_pending_model_input());
+
+    let interrupted = session.apply(input(
+        5,
+        HarnessCommand::Interrupt {
+            expected_turn_id: "turn-1".to_string(),
+            reason: Some("cancelled".to_string()),
+        },
+    ));
+    assert!(
+        matches!(interrupted, HarnessApplyResult::Accepted { .. }),
+        "{interrupted:?}"
+    );
+    assert!(session.state.active().is_none());
+    assert!(session.pending_model_input().is_empty());
+    assert!(!session.state.has_pending_model_input());
+
+    let _ = dispatched_completion(session.apply(input(6, queue_turn("turn-2", "fresh start"))));
+    assert!(session.pending_model_input().is_empty());
+}
+
+#[test]
+fn pending_model_input_is_empty_for_idle_session_with_queued_notification() {
+    let mut session = HarnessSession::create(crate::core::testing::config()).unwrap();
+    let result = session.apply(input(1, process_notification("idle-done")));
+    assert!(
+        matches!(result, HarnessApplyResult::Accepted { .. }),
+        "{result:?}"
+    );
+
+    assert!(session.state.has_pending_model_input());
+    assert!(session.pending_model_input().is_empty());
+}
+
+#[test]
+fn pending_model_input_tracks_context_buffered_during_pre_agent_hook_and_drains_on_commit() {
+    use crate::core::hooks::{HookPoint, HookResult, PreAgentTurnOutput};
+
+    let mut config = crate::core::testing::config();
+    crate::core::testing::add_always_hook(&mut config, HookPoint::PreAgentTurn);
+    let mut session = HarnessSession::create(config).unwrap();
+
+    let started = session.apply(input(1, queue_turn("turn-1", "tidy the docs")));
+    let HarnessApplyResult::Accepted { transition } = started else {
+        panic!("expected turn start to be accepted, got {started:?}");
+    };
+    let HarnessNextAction::Actions { directives } = transition.next else {
+        panic!("expected hook dispatch, got {:?}", transition.next);
+    };
+    let [
+        HarnessActionDirective::Dispatch {
+            action: Action::Hook { effect_id, .. },
+        },
+    ] = directives.as_slice()
+    else {
+        panic!("expected a single pre-agent hook dispatch, got {directives:?}");
+    };
+    let hook_action_id = effect_id.clone();
+
+    assert!(session.pending_model_input().is_empty());
+
+    let accepted = session.apply(input(2, context_message("hook context")));
+    assert!(
+        matches!(accepted, HarnessApplyResult::Accepted { .. }),
+        "{accepted:?}"
+    );
+    let expected_context = Message::User {
+        content: vec![ContentBlock::text("hook context")],
+        context: true,
+    };
+    assert_eq!(
+        session.pending_model_input(),
+        vec![expected_context.clone()]
+    );
+
+    let (_, model_messages) = dispatched_completion(session.apply(input(
+        3,
+        HarnessCommand::HookCompleted {
+            action_id: hook_action_id,
+            result: HookResult::PreAgentTurn(PreAgentTurnOutput::Continue {
+                user_content: vec![ContentBlock::text("tidy the docs")],
+            }),
+        },
+    )));
+    assert!(session.pending_model_input().is_empty());
+
+    let ModelMessageUpdate::Replace { messages, .. } = model_messages else {
+        panic!("expected full model input on first completion, got {model_messages:?}");
+    };
+    assert_eq!(
+        &messages[messages.len() - 2..],
+        &[expected_context, Message::user_text("tidy the docs")]
     );
 }

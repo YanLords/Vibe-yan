@@ -10,7 +10,7 @@ import pytest
 
 from vibe.acp.agent import VibeAcpAgent as VibeAcpAgentLoop
 from vibe.acp.exceptions import InvalidRequestError
-from vibe.core.config import ProviderConfig
+from vibe.core.config import ProviderConfig, VibeConfigSchema
 from vibe.core.types import Backend
 from vibe.setup.auth import BrowserSignInAttempt, BrowserSignInError
 from vibe.setup.auth.api_key_persistence import (
@@ -980,25 +980,92 @@ class TestACPBrowserAuthWithExistingKey:
 
 class TestACPAuthStatusCustomDomain:
     @pytest.mark.asyncio
-    async def test_status_reports_configured_custom_domain(self) -> None:
-        acp_agent_loop, _, _ = build_acp_agent(
-            provider=build_mistral_provider(
-                browser_auth_base_url="https://console.acme.internal",
-                browser_auth_api_base_url="https://console.acme.internal/api",
-            )
-        )
-
-        response = await acp_agent_loop.ext_method("auth/status", {})
-
-        assert response["customDomain"] == "https://console.acme.internal"
-
-    @pytest.mark.asyncio
     async def test_status_reports_no_custom_domain_for_default_urls(self) -> None:
         acp_agent_loop, _, _ = build_acp_agent()
 
         response = await acp_agent_loop.ext_method("auth/status", {})
 
         assert response["customDomain"] is None
+
+
+class TestACPAuthenticateConfiguredConsole:
+    @pytest.mark.asyncio
+    async def test_start_without_target_signs_in_on_the_configured_console(
+        self,
+    ) -> None:
+        captured: list[ProviderConfig] = []
+
+        def factory(provider: ProviderConfig) -> FakeBrowserSignInService:
+            captured.append(provider)
+            return FakeBrowserSignInService()
+
+        async def context_loader() -> OnboardingContext:
+            return OnboardingContext.from_config(
+                VibeConfigSchema.model_construct(
+                    console_base_url="https://console.acme.internal"
+                )
+            )
+
+        acp_agent_loop = VibeAcpAgentLoop(
+            onboarding_context_loader=context_loader,
+            browser_sign_in_service_factory=factory,
+        )
+
+        await acp_agent_loop.authenticate("browser-auth-delegated")
+        status = await acp_agent_loop.ext_method("auth/status", {})
+
+        assert captured[0].browser_auth_base_url == "https://console.acme.internal"
+        assert captured[0].browser_auth_api_base_url == (
+            "https://console.acme.internal/api"
+        )
+        assert status["customDomain"] == "https://console.acme.internal"
+
+    @pytest.mark.asyncio
+    async def test_completion_on_the_configured_console_resolves_the_tenant(
+        self,
+    ) -> None:
+        credentials_persister = InMemoryCredentialsPersister()
+        resolver_calls: list[str] = []
+
+        async def context_loader() -> OnboardingContext:
+            return OnboardingContext.from_config(
+                VibeConfigSchema.model_construct(
+                    console_base_url="https://console.acme.internal"
+                )
+            )
+
+        async def _resolver(
+            _provider: ProviderConfig, console: str, _key: str, _current_vibe: str
+        ) -> tuple[ProviderConfig, str]:
+            resolver_calls.append(console)
+            return (
+                _provider.model_copy(
+                    update={"api_base": "https://api.acme.internal/v1"}
+                ),
+                "https://chat.acme.internal",
+            )
+
+        acp_agent_loop = VibeAcpAgentLoop(
+            onboarding_context_loader=context_loader,
+            browser_sign_in_service_factory=lambda _: FakeBrowserSignInService(),
+            api_key_persister=InMemoryApiKeyPersister().persist,
+            credentials_persister=credentials_persister.persist,
+            tenant_domain_resolver=_resolver,
+        )
+        start_response = await acp_agent_loop.authenticate("browser-auth-delegated")
+        attempt_id = require_auth_meta(start_response, "browser-auth-delegated")[
+            "attemptId"
+        ]
+
+        await acp_agent_loop.authenticate(
+            "browser-auth-delegated", action="complete", attemptId=attempt_id
+        )
+
+        assert resolver_calls == ["https://console.acme.internal"]
+        request = credentials_persister.saved[0]
+        assert request.provider.api_base == "https://api.acme.internal/v1"
+        assert request.console_base_url is None
+        assert request.vibe_base_url == "https://chat.acme.internal"
 
 
 PINNED_CONSOLE_URL = "https://console.acme.internal"

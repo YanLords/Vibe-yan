@@ -14,7 +14,7 @@ pub mod sign_in;
 pub mod submit;
 
 pub use self::provider_choice::ProviderChoice;
-pub use self::sign_in::{BrowserSignInState, SignInStep, SignInVariant};
+pub use self::sign_in::{BrowserSignInState, DeviceCodeInfo, SignInStep, SignInVariant};
 
 use crate::clock::UiInstant;
 
@@ -176,7 +176,7 @@ pub enum Action {
     Cancel,
     SelectTheme(usize),
     SubmitApiKey(String),
-    CompleteOidc,
+    CompleteOidc(Option<crate::server::CliAuthMechanism>),
     StartBrowserSignIn,
     RetrySignIn,
     /// Switch to the API key screen, cancelling any in-flight sign-in flow

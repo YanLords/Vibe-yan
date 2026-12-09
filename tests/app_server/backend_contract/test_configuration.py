@@ -4,7 +4,6 @@ import asyncio
 import base64
 from collections.abc import AsyncIterator, Callable
 import contextlib
-import importlib
 import json
 from pathlib import Path
 import tomllib
@@ -15,7 +14,10 @@ import pytest
 import respx
 import tomli_w
 
-from tests.app_server.backend_contract.conftest import connect_backend_contract_host
+from tests.app_server.backend_contract.conftest import (
+    add_alternate_model,
+    connect_backend_contract_host,
+)
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._unified_harness_backend_adapter import saved_selection
 from vibe.app_server.events import ServerWarning, TurnCompleted
@@ -453,6 +455,52 @@ async def test_a_model_picked_mid_turn_is_pinned_by_the_turn_queued_behind_it(
 
 @pytest.mark.both_paths
 @pytest.mark.asyncio
+async def test_a_queued_turn_that_pins_the_model_announces_runtime_updated(
+    config_dir: Path,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A fresh idle session whose active model is not pinned yet.
+    *Do*: Start the first turn through the prompt queue (``turn/enqueue``).
+    *Assert*: Clients receive a ``runtime/updated`` notification reflecting the
+    pinned model once the queued turn starts.
+    """
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    config["active_model"] = ""
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    backend_contract_mistral_api.mock(
+        side_effect=[backend_contract_mistral_response("queued-first")]
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    session = await connection.host.open_session()
+    announced = asyncio.Event()
+    dispatch = connection.client._dispatch
+
+    async def record(message: dict[str, Any]) -> None:
+        if message.get("method") == "runtime/updated":
+            runtime = RuntimeUpdatedParams.model_validate(message["params"]).runtime
+            if runtime.config.active_model_pinned:
+                announced.set()
+        await dispatch(message)
+
+    connection.client._dispatch = record  # type: ignore[method-assign]
+    try:
+        assert session.resources.config.current.active_model_pinned is False
+        await session.enqueue("hello from queue")
+        await asyncio.wait_for(_next_turn_completed(session), timeout=5)
+        await asyncio.wait_for(announced.wait(), timeout=2)
+    finally:
+        await session.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
 async def test_a_model_picked_mid_turn_runs_the_next_turn(
     config_dir: Path,
     session_api_path: bool,
@@ -545,7 +593,7 @@ async def test_a_turn_ends_while_a_move_holds_the_configuration(
     the configuration is free, the pick lands once and the next turn runs on it.
     """
     config_writes = _record_config_writes(monkeypatch)
-    _add_alternate_model(config_dir)
+    add_alternate_model(config_dir)
     started = asyncio.Event()
     release = asyncio.Event()
     models: list[str] = []
@@ -601,24 +649,11 @@ async def test_a_turn_ends_while_a_move_holds_the_configuration(
     assert len(config_writes) == (1 if session_api_path else 0)
 
 
-def _add_alternate_model(config_dir: Path) -> None:
-    """Add a model with the alias ``alternate`` to the user config."""
-    # GitPython's first import puts its executable in the environment for a
-    # moment; a derivation taken then differs by more than the model, which
-    # sends the switch past ``config/write``. Imported first, so it cannot.
-    importlib.import_module("vibe.core.git.repository")
-    config_file = config_dir / "config.toml"
-    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
-    config["models"].append({
-        "name": "alternate-model",
-        "provider": "mistral",
-        "alias": "alternate",
-    })
-    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
-
-
 def _record_config_writes(monkeypatch: pytest.MonkeyPatch) -> list[object]:
-    """The ``config/write`` requests the Session API accepted."""
+    """The ``config/write`` requests the Session API accepted that switch to the
+    alternate model. The app server also writes its tools when the session
+    opens, which are not counted.
+    """
     from mistralai_vibe_local_harness.vibe._session_api_transport import (
         LocalSessionApiTransport,
     )
@@ -630,7 +665,10 @@ def _record_config_writes(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         self: LocalSessionApiTransport, method: str, params: Any, result_type: Any
     ) -> Any:
         response = await request(self, method, params, result_type)
-        if method == "app_server/session/config/write":
+        if (
+            method == "app_server/session/config/write"
+            and params.config.completion.get("model") == "alternate-model"
+        ):
             writes.append(params)
         return response
 
@@ -650,7 +688,7 @@ async def _pick_a_model_mid_turn(
 
     Fails unless ``runtime/updated`` announces the pick once the turn ends.
     """
-    _add_alternate_model(config_dir)
+    add_alternate_model(config_dir)
     started = asyncio.Event()
     release = asyncio.Event()
     models: list[str] = []
@@ -767,6 +805,74 @@ async def test_removed_session_active_model_falls_back_to_default(
         _ = [event async for event in resumed.act("pin the default model")]
         assert resumed.resources.config.current.active_model_pinned is True
         assert _stored_active_model(session_root, session_id) == fallback_model
+    finally:
+        await resumed.close()
+
+
+@pytest.mark.both_paths
+@pytest.mark.asyncio
+async def test_a_removed_session_model_pin_is_not_matched_by_a_models_name(
+    config_dir: Path,
+    tmp_path: Path,
+    backend_contract_mistral_api: respx.Route,
+    backend_contract_mistral_response: Callable[[str], httpx.Response],
+    process_services: ProcessServices,
+) -> None:
+    """A pin naming a removed model is dropped, even when it is another model's
+    provider name: only a target Session's pin is looked up by name.
+    """
+    # Prepare
+    config_file = config_dir / "config.toml"
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    fallback_model = (
+        VibeConfigSchema(active_model="removed-model").get_active_model().alias
+    )
+    config["active_model"] = "removed-model"
+    config["models"].append({
+        "name": "removed-model",
+        "provider": "mistral",
+        "alias": "removed-model",
+    })
+    session_root = tmp_path / "sessions"
+    config["session_logging"] = {"enabled": True, "save_dir": str(session_root)}
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+    backend_contract_mistral_api.mock(
+        return_value=backend_contract_mistral_response("stored")
+    )
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    session = await connection.host.open_session()
+    try:
+        _ = [event async for event in session.act("pin the removed model")]
+        session_id = session.session_id
+    finally:
+        await session.close()
+    config = tomllib.loads(config_file.read_text(encoding="utf-8"))
+    del config["active_model"]
+    config["models"] = [
+        model for model in config["models"] if model["alias"] != "removed-model"
+    ]
+    config["models"].append({
+        "name": "removed-model",
+        "provider": "mistral",
+        "alias": "renamed",
+    })
+    config_file.write_text(tomli_w.dumps(config), encoding="utf-8")
+
+    # Do
+    resumed_connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+    )
+    resumed = await resumed_connection.host.resume_session(session_id)
+
+    # Assert
+    try:
+        assert resumed.resources.config.current.active_model.alias == fallback_model
     finally:
         await resumed.close()
 
@@ -927,62 +1033,6 @@ async def test_proxy_settings_save_while_a_turn_is_running(
 
     settings = await config.read_proxy()
     assert settings.values["HTTP_PROXY"] == "http://proxy.example.com:8080"
-
-
-@pytest.mark.both_paths
-@pytest.mark.asyncio
-async def test_agent_install_and_uninstall_round_trip_through_the_backend(
-    backend_contract_session: AppServerSession,
-) -> None:
-    def agent_names() -> set[str]:
-        return {agent.name for agent in backend_contract_session.resources.agents.all}
-
-    assert "lean" not in agent_names()
-
-    await backend_contract_session.resources.agents.set_installed(
-        "lean", installed=True
-    )
-    await backend_contract_session.resources.runtime.refresh()
-
-    assert "lean" in agent_names()
-
-    await backend_contract_session.resources.agents.set_installed(
-        "lean", installed=False
-    )
-    await backend_contract_session.resources.runtime.refresh()
-
-    assert "lean" not in agent_names()
-
-
-@pytest.mark.asyncio
-async def test_agent_install_rejects_unknown_agent_names(
-    backend_contract_session: AppServerSession,
-) -> None:
-
-    with pytest.raises(AppServerResponseError) as exc_info:
-        await backend_contract_session.resources.agents.set_installed(
-            "no-such-agent", installed=True
-        )
-
-    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
-    assert "no-such-agent" in exc_info.value.error.message
-
-
-@pytest.mark.both_paths
-@pytest.mark.asyncio
-async def test_agent_uninstall_switches_away_from_the_active_agent(
-    backend_contract_session: AppServerSession,
-) -> None:
-
-    resources = backend_contract_session.resources
-    await resources.agents.set_installed("lean", installed=True)
-    active = await resources.agents.switch("lean")
-    assert active.name == "lean"
-
-    await resources.agents.set_installed("lean", installed=False)
-
-    assert "lean" not in {agent.name for agent in resources.agents.all}
-    assert resources.agents.active.name != "lean"
 
 
 # A small model's window: its compaction threshold (16,384 tokens) still fits

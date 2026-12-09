@@ -1,11 +1,12 @@
-use crate::core::capabilities;
 use crate::core::config::{HarnessConfig, HarnessConfigUpdate};
 use crate::core::features::background_processes;
+use crate::core::features::catalogs::{self, CatalogPlacement};
 use crate::core::features::model_wait;
 use crate::core::features::skills;
 use crate::core::features::subagents;
 #[cfg(test)]
 use crate::core::prompt::PromptSettings;
+use crate::core::tools::resolved::offers_discovery;
 
 pub(crate) fn configuration_update_changes_system_prompt(
     current: &HarnessConfig,
@@ -15,7 +16,8 @@ pub(crate) fn configuration_update_changes_system_prompt(
         || update.capabilities.is_some()
         || update.plugins.is_some()
         || update.settings.as_ref().is_some_and(|settings| {
-            current.settings.prompts.guidance != settings.prompts.guidance
+            current.settings.context.catalogs != settings.context.catalogs
+                || current.settings.prompts.guidance != settings.prompts.guidance
                 || current.settings.prompts.programs != settings.prompts.programs
                 || current.settings.prompts.agent_tools != settings.prompts.agent_tools
                 || current
@@ -39,35 +41,57 @@ pub(crate) fn configuration_update_changes_system_prompt(
         })
 }
 
-pub(crate) fn build_system_prompt(
+/// The system prompt the model reads: [`budgeted_system_prompt`], without the
+/// catalogs when they are held as instructions.
+pub(crate) fn generated_system_prompt(
     config: &HarnessConfig,
     tool_group_inventory_prompt_section: &str,
 ) -> String {
+    match config.settings.context.catalogs {
+        CatalogPlacement::SystemPrompt => {
+            budgeted_system_prompt(config, tool_group_inventory_prompt_section)
+        }
+        CatalogPlacement::Instructions => base_sections(config).join("\n\n"),
+    }
+}
+
+/// The base sections (generic prompt and use-case instructions), then the
+/// catalogs, the connector inventory last. Size checks use it in every mode, so
+/// a configuration fits the same budgets wherever its catalogs go.
+pub(crate) fn budgeted_system_prompt(
+    config: &HarnessConfig,
+    tool_group_inventory_prompt_section: &str,
+) -> String {
+    let mut sections = base_sections(config);
+    sections.extend(catalogs::render_for_system_prompt(
+        config,
+        tool_group_inventory_prompt_section,
+    ));
+    sections.join("\n\n")
+}
+
+fn base_sections(config: &HarnessConfig) -> Vec<String> {
     let mut sections = vec![build_generic_system_prompt(config)];
     let system_instructions = config.system_instructions.trim();
     if !system_instructions.is_empty() {
         sections.push(format!("## Use-case instructions\n\n{system_instructions}"));
     }
-    if !tool_group_inventory_prompt_section.is_empty() {
-        sections.push(tool_group_inventory_prompt_section.to_string());
-    }
-    if let Some(section) = skills::catalog_prompt_section(config.skills()) {
-        sections.push(section);
-    }
-    sections.extend(capabilities::render_sections(config));
     sections.retain(|section| !section.trim().is_empty());
-    sections.join("\n\n")
+    sections
 }
 
 fn build_generic_system_prompt(config: &HarnessConfig) -> String {
     let prompts = &config.settings.prompts;
     let programmatic = config.settings.tools.programmatic.is_enabled();
+    let discovery = offers_discovery(config);
     let skill_mode = config.settings.tools.skills;
     // Name the `skill` tool only when the Session exposes it.
     let skills_on = skill_mode.exposes(config.skills());
-    let mut sections = prompts.guidance.sections(skills_on, programmatic);
-    if programmatic {
+    let mut sections = prompts.guidance.sections(skills_on, discovery);
+    if discovery {
         sections.push(prompts.programs.tool_use.clone());
+    } else if programmatic {
+        sections.push(prompts.programs.tool_use_without_discovery.clone());
     }
     if config.settings.tools.background_processes.is_enabled() {
         let command_profile = config
@@ -79,6 +103,11 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
         sections.push(background_processes::prompt_section(
             command_profile,
             model_wait::is_offered(&config.settings.tools),
+            config
+                .settings
+                .tools
+                .background_processes
+                .ends_wake_idle_agent(),
         ));
     }
     // An agent that cannot create children reads only the guidance for the tools it has.
@@ -90,6 +119,12 @@ fn build_generic_system_prompt(config: &HarnessConfig) -> String {
             guidance.push(&prompts.list_configs_guidance);
         }
         guidance.push(&prompts.guidance);
+        guidance.push(if agent_tools.children_wake_idle_parent() {
+            &prompts.results_wake_guidance
+        } else {
+            &prompts.wait_guidance
+        });
+        guidance.push(&prompts.closing_guidance);
         let mut section = guidance.join(" ");
         if agent_tools.can_list_configs()
             && let Some(catalog) = subagents::catalog_prompt_section(
@@ -141,7 +176,7 @@ mod tests {
             path: "/skills/research/SKILL.md".to_string(),
         });
         let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-        build_system_prompt(
+        budgeted_system_prompt(
             &config,
             resolved_tools.tool_group_inventory_prompt_section(),
         )
@@ -255,7 +290,7 @@ mod tests {
 
         assert!(with_prompt.contains(&format!(
             "{}\n\n{}\n- `researcher`: Looks up prices.\n- `billing`: Lists invoices.",
-            prompts.guidance, prompts.config_catalog
+            prompts.closing_guidance, prompts.config_catalog
         )));
         assert!(!without_prompt.contains("`researcher`"));
         assert!(!with_prompt.contains("finance:researcher"));
@@ -329,9 +364,9 @@ mod tests {
             .expect("knowledge folders");
         assert!(tool_use < current_time);
         assert!(current_time < product_instructions);
-        assert!(product_instructions < connector_inventory);
-        assert!(connector_inventory < skill_catalog);
+        assert!(product_instructions < skill_catalog);
         assert!(skill_catalog < knowledge_folders);
+        assert!(knowledge_folders < connector_inventory);
         assert!(system_prompt.contains("<available-knowledge-folders>"));
         assert!(system_prompt.contains("</available-knowledge-folders>"));
         assert!(
@@ -405,7 +440,7 @@ mod tests {
             config.settings.tools.skills = mode;
 
             let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-            let prompt = build_system_prompt(
+            let prompt = budgeted_system_prompt(
                 &config,
                 resolved_tools.tool_group_inventory_prompt_section(),
             );
@@ -435,7 +470,7 @@ mod tests {
         config.system_instructions = "Product instructions.".to_string();
 
         let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-        let prompt = build_system_prompt(
+        let prompt = budgeted_system_prompt(
             &config,
             resolved_tools.tool_group_inventory_prompt_section(),
         );
@@ -455,7 +490,7 @@ mod tests {
         };
 
         let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-        let prompt = build_system_prompt(
+        let prompt = budgeted_system_prompt(
             &config,
             resolved_tools.tool_group_inventory_prompt_section(),
         );
@@ -498,6 +533,10 @@ mod tests {
             &current,
             &update(&|settings| settings.prompts.guidance = GuidanceSettings::Stock)
         ));
+        assert!(configuration_update_changes_system_prompt(
+            &current,
+            &update(&|settings| settings.context.catalogs = CatalogPlacement::Instructions)
+        ));
         assert!(!configuration_update_changes_system_prompt(
             &current,
             &update(&|_| {})
@@ -529,7 +568,7 @@ mod tests {
                 path: format!("/skills/{skill_name}/SKILL.md"),
             });
             let resolved_tools = ResolvedTools::compile(&config).expect("tools resolve");
-            build_system_prompt(
+            budgeted_system_prompt(
                 &config,
                 resolved_tools.tool_group_inventory_prompt_section(),
             )
@@ -551,7 +590,7 @@ mod tests {
         let prompt = |background: bool, wait: bool| {
             let mut config = config();
             if background {
-                config.settings.tools.background_processes = BackgroundProcessMode::Enabled;
+                config.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
             }
             if wait {
                 config.settings.tools.model_wait = model_wait::Mode::Enabled {
@@ -559,7 +598,7 @@ mod tests {
                 };
             }
             let tools = ResolvedTools::compile(&config).expect("tools resolve");
-            build_system_prompt(&config, tools.tool_group_inventory_prompt_section())
+            budgeted_system_prompt(&config, tools.tool_group_inventory_prompt_section())
         };
         let guidance = "until a process ends, call `wait`";
 
@@ -575,7 +614,7 @@ mod tests {
     #[test]
     fn turning_wait_on_or_off_rebuilds_the_system_prompt() {
         let mut current = config();
-        current.settings.tools.background_processes = BackgroundProcessMode::Enabled;
+        current.settings.tools.background_processes = BackgroundProcessMode::ENABLED;
         let mut settings = current.settings.clone();
         settings.tools.model_wait = model_wait::Mode::Enabled {
             external_input: true,

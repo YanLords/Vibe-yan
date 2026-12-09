@@ -9,7 +9,6 @@ use ratatui::Frame;
 use super::{hint_line, list_hover, theme};
 use crate::app::App;
 use crate::focus::Focus;
-use crate::hints::{action, key};
 use crate::rail::{self, Item};
 
 /// Columns the loading text keeps at least before the rail takes the rest of its row.
@@ -61,6 +60,12 @@ pub fn width_beside(app: &App, row: u16, others: u16) -> u16 {
     self::width(app, needed.min(free.saturating_sub(floor)))
 }
 
+/// The `e ` that leads a title or footer target in navigation mode; the text after it shifts.
+pub fn chrome_letter(app: &App, chrome: rail::nav::Chrome) -> Option<Span<'static>> {
+    let letter = format!("{} ", chrome.letter());
+    rail::nav::letters(app).then(|| Span::styled(letter, hint_line::key_style()))
+}
+
 /// Subagents and PRs stay on the rail: the other chips drop before them.
 fn pinned(item: Item) -> bool {
     matches!(item, Item::Agents | Item::Prs)
@@ -82,15 +87,17 @@ pub fn draw_in(app: &mut App, f: &mut Frame, column: Rect) {
 /// Paint the rail into `area` and record where each item landed.
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus() == Focus::Rail;
-    let keyboard = focused.then(|| rail::selected(app)).flatten();
+    let keyboard = rail::nav::chip(app);
     let active = keyboard.or_else(|| rail::open_item(app));
     app.rail.hits.clear();
     app.rail.area = area;
     app.rail.hidden = rail::items(app);
+    app.rail.hint_painted = false;
     if area.is_empty() {
         return;
     }
-    let (hint, groups, _) = layout(app, area.width, focused && app.rail.letters);
+    let (hint, groups, _) = layout(app, area.width, focused);
+    app.rail.hint_painted = hint && !groups.is_empty();
     app.rail
         .hidden
         .retain(|item| !groups.iter().any(|(painted, _)| painted == item));
@@ -137,7 +144,7 @@ fn separator(index: usize) -> Span<'static> {
 
 /// The dimmed `Ctrl+X to navigate` that leads the rail, then its separator.
 fn hint() -> Vec<Span<'static>> {
-    let mut spans = hint_line::inline_spans(&[(key::CTRL_X, action::NAVIGATE)]);
+    let mut spans = hint_line::inline_spans(&[crate::hints::NAVIGATION_MODE]);
     for span in &mut spans {
         span.style = span.style.add_modifier(Modifier::DIM);
     }

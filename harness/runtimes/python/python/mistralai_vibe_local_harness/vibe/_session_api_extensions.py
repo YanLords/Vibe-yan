@@ -2,10 +2,10 @@
 """Session data that Session API events cannot carry, as ``vibe.*`` stream items.
 
 The Session API's ``Event`` accepts only the payload types the API defines. This
-Runtime has more to say: token usage, the title source, the Turn queue,
-provider retries, background processes, notices with a level, subagent
-registrations, and the few Turn and callback fields the API lacks.
-``VibeExtensionProducer`` turns the Runtime's updates into ``vibe.*`` items.
+Runtime has more to say: the Turn queue, background processes, notices with a
+level, subagent registrations, and the few Turn and callback fields the API
+lacks. ``VibeExtensionProducer`` turns the Runtime's updates into ``vibe.*``
+items.
 The event log stores them next to the API events, with the same ID sequence,
 so one ID orders both.
 
@@ -39,10 +39,7 @@ from mistralai_vibe_local_harness.session_protocol import (
     TurnQueue,
 )
 
-USAGE_UPDATED = "vibe.usage_updated"
-TITLE_SOURCE_UPDATED = "vibe.title_source_updated"
 TURN_QUEUE_UPDATED = "vibe.turn_queue_updated"
-RETRYING_UPDATED = "vibe.retrying_updated"
 BACKGROUND_PROCESSES_UPDATED = "vibe.background_processes_updated"
 TURN_DETAILS = "vibe.turn_details"
 """Turn fields the API's ``TurnState`` lacks: input entry, queue item, ``length`` stop."""
@@ -52,6 +49,7 @@ question request."""
 NOTICE = "vibe.notice"
 AUTHORIZATION_REQUIRED = "vibe.authorization_required"
 TOOL_CLASSIFICATION = "vibe.tool_classification"
+TOOL_GATE = "vibe.tool_gate"
 SUBAGENT_REGISTERED = "vibe.subagent_registered"
 
 VIBE_SESSION_READ = "vibe/session/read"
@@ -60,6 +58,7 @@ _PASSED_THROUGH = {
     "mcp_authorization_required": AUTHORIZATION_REQUIRED,
     "connector_authorization_required": AUTHORIZATION_REQUIRED,
     "tool_classification": TOOL_CLASSIFICATION,
+    "tool_gate": TOOL_GATE,
 }
 """Runtime events carried whole, their ``type`` kept inside ``data``."""
 
@@ -87,6 +86,13 @@ class StreamBatch:
     """
 
     events: tuple[StreamEvent, ...]
+    dropped_event_ids: tuple[str, ...] = ()
+    """The IDs of live output the log dropped before this batch's first event.
+
+    Each one is behind this batch and will never arrive: a follower waiting for
+    one of them acknowledges it before applying this batch. A hole inside the
+    batch is not named: a bookmark is always the last event of an append.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,15 +253,8 @@ class VibeExtensionProducer:
 
 def _state_values(state: PublicSessionState) -> dict[str, dict[str, JsonValue]]:
     """Every state-carrying item's ``data``, in the order items are produced."""
-    session = state.session
     return {
-        USAGE_UPDATED: {
-            "tokenUsage": _json(session.token_usage),
-            "contextUsage": _json(session.context_usage),
-        },
-        TITLE_SOURCE_UPDATED: {"titleSource": session.title_source},
         TURN_QUEUE_UPDATED: {"queue": _json(state.turn_queue)},
-        RETRYING_UPDATED: {"retrying": _json(state.retrying)},
         BACKGROUND_PROCESSES_UPDATED: {
             "processes": [_json(process) for process in state.background_processes]
         },
@@ -300,11 +299,14 @@ def _callback_details(callback: JsonObject) -> dict[str, JsonValue] | None:
     opened_at = callback.get("createdAt")
     if isinstance(opened_at, int):
         details["openedAt"] = opened_at
-    if detail["kind"] == "user_input":
-        details["request"] = detail.get("request")
-        details["relatedEntryId"] = detail.get("relatedEntryId")
-    elif detail.get("requiredPermissions"):
+    if detail.get("requiredPermissions"):
         details["requiredPermissions"] = detail["requiredPermissions"]
+    if detail.get("kind") != "user_input":
+        # The API callback has no choices, and a prompt may offer only some.
+        if isinstance(choices := detail.get("choices"), list):
+            details["choices"] = choices
+        if isinstance(gate := detail.get("gate"), str):
+            details["gate"] = gate
     return details if len(details) > 1 else None
 
 
@@ -331,13 +333,11 @@ __all__ = [
     "BACKGROUND_PROCESSES_UPDATED",
     "CALLBACK_DETAILS",
     "NOTICE",
-    "RETRYING_UPDATED",
     "SUBAGENT_REGISTERED",
-    "TITLE_SOURCE_UPDATED",
     "TOOL_CLASSIFICATION",
+    "TOOL_GATE",
     "TURN_DETAILS",
     "TURN_QUEUE_UPDATED",
-    "USAGE_UPDATED",
     "VIBE_SESSION_READ",
     "StreamBatch",
     "StreamEvent",

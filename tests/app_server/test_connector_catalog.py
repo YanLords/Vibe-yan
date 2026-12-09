@@ -53,6 +53,7 @@ from vibe.core.config import (
 from vibe.core.config.layers.growthbook import GrowthbookLayer
 from vibe.core.experiments.active import ExperimentName
 from vibe.core.identity import IdentityResult
+from vibe.core.identity_cache import IdentityCache
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
     PlatformCredentialProvider,
@@ -60,7 +61,12 @@ from vibe.core.platform_auth import (
     PlatformCredentialTarget,
 )
 from vibe.core.platform_auth._api_key import api_key_principal
-from vibe.setup.auth.whoami import WhoAmIResult, store_cached_whoami
+from vibe.setup.auth.whoami import (
+    HttpAccountGateway,
+    SharedAccountGateway,
+    WhoAmIResult,
+    store_cached_whoami,
+)
 
 
 def _service(
@@ -72,7 +78,11 @@ def _service(
 ) -> ConnectorCatalogService:
     """A channel's service over a process catalog of its own."""
     shared = SharedConnectorCatalog(
-        cache_path=cache_path, fetch_bootstrap=fetch_bootstrap, clock=clock or time.time
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
+        cache_path=cache_path,
+        fetch_bootstrap=fetch_bootstrap,
+        clock=clock or time.time,
     )
     return ConnectorCatalogService(
         shared, implicit_source_enabled=implicit_source_enabled
@@ -107,9 +117,10 @@ async def test_manage_connectors_url_builds_console_share_link(monkeypatch) -> N
         lambda _config, _credentials=None: provider,
     )
     resolve = AsyncMock(return_value=identity)
-    monkeypatch.setattr(connector_catalog._IDENTITY_CACHE, "resolve", resolve)
+    identity_cache = IdentityCache()
+    monkeypatch.setattr(identity_cache, "resolve", resolve)
 
-    url = await connector_catalog._manage_connectors_url(config)
+    url = await connector_catalog._manage_connectors_url(config, identity_cache)
 
     # Identity must be fetched from the versioned API base (.../v1/users/me),
     # not the bare connectors bootstrap server root.
@@ -138,7 +149,9 @@ async def test_manage_connectors_url_none_without_mistral_provider(monkeypatch) 
         connector_catalog, "_resolve_provider", lambda _config, _credentials=None: None
     )
 
-    assert await connector_catalog._manage_connectors_url(config) is None
+    assert (
+        await connector_catalog._manage_connectors_url(config, IdentityCache()) is None
+    )
 
 
 @pytest.mark.asyncio
@@ -156,11 +169,12 @@ async def test_manage_connectors_url_none_when_identity_incomplete(monkeypatch) 
         "_resolve_provider",
         lambda _config, _credentials=None: provider,
     )
-    monkeypatch.setattr(
-        connector_catalog._IDENTITY_CACHE, "resolve", AsyncMock(return_value=identity)
-    )
+    identity_cache = IdentityCache()
+    monkeypatch.setattr(identity_cache, "resolve", AsyncMock(return_value=identity))
 
-    assert await connector_catalog._manage_connectors_url(config) is None
+    assert (
+        await connector_catalog._manage_connectors_url(config, identity_cache) is None
+    )
 
 
 @pytest.mark.asyncio
@@ -185,20 +199,33 @@ async def test_private_connectors_hidden_from_account_context(
         plan_name="FREE",
         can_access_private_resources=can_access_private_resources,
     )
-    resolve = AsyncMock(return_value=whoami)
-    monkeypatch.setattr(connector_catalog._WHOAMI_CACHE, "resolve", resolve)
-    monkeypatch.setattr(connector_catalog, "_WHOAMI_FAILED_AT", {})
+    from vibe.setup.auth.whoami import SharedAccountGateway
 
-    assert await connector_catalog._private_connectors_hidden(config) is expected
-    assert resolve.await_args is not None
-    assert resolve.await_args.kwargs["base_url"] == config.console_base_url
-    assert resolve.await_args.kwargs["timeout"] == 2.0
+    read = AsyncMock(return_value=whoami)
+
+    class _FakeGateway:
+        async def read(self, **kwargs: object) -> WhoAmIResult:
+            return await read(**kwargs)
+
+    account_reads = SharedAccountGateway(_FakeGateway())
+
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is expected
+    )
+    assert read.await_args is not None
+    assert read.await_args.kwargs["base_url"] == config.console_base_url
+    assert read.await_args.kwargs["timeout"] == 2.0
 
 
 @pytest.mark.asyncio
 async def test_private_connectors_hidden_retries_whoami_only_after_cooldown(
     monkeypatch,
 ) -> None:
+    from vibe.setup.auth.whoami import AccountGatewayUnavailable, SharedAccountGateway
+
     config = build_test_vibe_config(enable_connectors=True)
     provider = connector_catalog._ConnectorProvider(
         fingerprint="fp", base_url="https://api.mistral.ai", credentials=_key("k")
@@ -208,34 +235,58 @@ async def test_private_connectors_hidden_retries_whoami_only_after_cooldown(
         "_resolve_provider",
         lambda _config, _credentials=None: provider,
     )
-    resolve = AsyncMock(return_value=None)
-    monkeypatch.setattr(connector_catalog._WHOAMI_CACHE, "resolve", resolve)
-    failed_at: dict[tuple[str, str], float] = {}
-    monkeypatch.setattr(connector_catalog, "_WHOAMI_FAILED_AT", failed_at)
+    now = [1000.0]
+    read = AsyncMock(side_effect=AccountGatewayUnavailable("down"))
 
-    assert await connector_catalog._private_connectors_hidden(config) is False
-    assert await connector_catalog._private_connectors_hidden(config) is False
-    assert resolve.await_count == 1
+    class _FakeGateway:
+        async def read(self, **kwargs: object) -> WhoAmIResult:
+            return await read(**kwargs)
+
+    account_reads = SharedAccountGateway(_FakeGateway(), clock=lambda: now[0])
+
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is False
+    )
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is False
+    )
+    assert read.await_count == 1
 
     # Keyed by the account's cache identity, never by the key itself.
-    key = (config.console_base_url, "fp")
-    assert "k" not in {part for entry in failed_at for part in entry}
-    failed_at[key] -= connector_catalog._WHOAMI_RETRY_SECONDS + 1
-    resolve.return_value = WhoAmIResult(
+    key = (config.console_base_url, api_key_principal("k"))
+    assert "k" not in {
+        part for entry in account_reads._whoami_failed_at for part in entry
+    }
+    now[0] += connector_catalog._WHOAMI_RETRY_SECONDS + 1
+    read.side_effect = None
+    read.return_value = WhoAmIResult(
         plan_type=AccountPlanKind.API,
         plan_name="FREE",
         can_access_private_resources=False,
     )
 
-    assert await connector_catalog._private_connectors_hidden(config) is True
-    assert resolve.await_count == 2
-    assert key not in failed_at
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is True
+    )
+    assert read.await_count == 2
+    assert key not in account_reads._whoami_failed_at
 
 
 @pytest.mark.asyncio
 async def test_private_connectors_hidden_reads_disk_cache_during_cooldown(
     monkeypatch,
 ) -> None:
+    from vibe.setup.auth.whoami import AccountGatewayUnavailable, SharedAccountGateway
+
     config = build_test_vibe_config(enable_connectors=True)
     provider = connector_catalog._ConnectorProvider(
         fingerprint="fp", base_url="https://api.mistral.ai", credentials=_key("k")
@@ -245,12 +296,20 @@ async def test_private_connectors_hidden_reads_disk_cache_during_cooldown(
         "_resolve_provider",
         lambda _config, _credentials=None: provider,
     )
-    resolve = AsyncMock(return_value=None)
-    monkeypatch.setattr(connector_catalog._WHOAMI_CACHE, "resolve", resolve)
-    failed_at: dict[tuple[str, str], float] = {}
-    monkeypatch.setattr(connector_catalog, "_WHOAMI_FAILED_AT", failed_at)
+    read = AsyncMock(side_effect=AccountGatewayUnavailable("down"))
 
-    assert await connector_catalog._private_connectors_hidden(config) is False
+    class _FakeGateway:
+        async def read(self, **kwargs: object) -> WhoAmIResult:
+            return await read(**kwargs)
+
+    account_reads = SharedAccountGateway(_FakeGateway())
+
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is False
+    )
     store_cached_whoami(
         api_key_principal("k"),
         WhoAmIResult(
@@ -260,21 +319,34 @@ async def test_private_connectors_hidden_reads_disk_cache_during_cooldown(
         ),
     )
 
-    assert await connector_catalog._private_connectors_hidden(config) is True
-    assert resolve.await_count == 1
-    assert failed_at == {}
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is True
+    )
+    assert read.await_count == 1
+    assert account_reads._whoami_failed_at == {}
 
 
 @pytest.mark.asyncio
 async def test_private_connectors_hidden_false_without_mistral_provider(
     monkeypatch,
 ) -> None:
+    from vibe.setup.auth.whoami import HttpAccountGateway, SharedAccountGateway
+
     config = build_test_vibe_config(enable_connectors=True)
     monkeypatch.setattr(
         connector_catalog, "_resolve_provider", lambda _config, _credentials=None: None
     )
+    account_reads = SharedAccountGateway(HttpAccountGateway())
 
-    assert await connector_catalog._private_connectors_hidden(config) is False
+    assert (
+        await connector_catalog._private_connectors_hidden(
+            config, account_reads=account_reads
+        )
+        is False
+    )
 
 
 def test_resolve_provider_gates_document_library_connector(monkeypatch) -> None:
@@ -866,6 +938,8 @@ async def test_a_failed_bootstrap_answers_another_service_in_the_process(
 
     orchestrator = _orchestrator()
     shared = SharedConnectorCatalog(
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
         cache_path=tmp_path / "connectors.json",
         fetch_bootstrap=fetch,
         clock=lambda: 1_000,
@@ -911,7 +985,10 @@ async def test_concurrent_first_fetches_share_one_bootstrap_request(
     orchestrator = _orchestrator()
 
     shared = SharedConnectorCatalog(
-        cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
+        cache_path=tmp_path / "connectors.json",
+        fetch_bootstrap=fetch,
     )
 
     def service(_name: str) -> ConnectorCatalogService:
@@ -2390,7 +2467,10 @@ async def test_a_refresh_from_one_channel_reaches_every_session_following_it(
         return {"connectors": [_connector(ready=connected[0])]}
 
     shared = SharedConnectorCatalog(
-        cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+        identity=IdentityCache(),
+        account_reads=SharedAccountGateway(HttpAccountGateway()),
+        cache_path=tmp_path / "connectors.json",
+        fetch_bootstrap=fetch,
     )
     orchestrator = _orchestrator()
 
@@ -2513,7 +2593,10 @@ async def test_a_sessionless_refresh_fetches_every_account_a_session_follows(
 
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
         sessionless_catalog_factory=sessionless,
@@ -2558,7 +2641,10 @@ async def test_a_released_account_is_not_refetched(
 
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
         sessionless_catalog_factory=sessionless,
@@ -2718,7 +2804,10 @@ async def test_a_sessionless_refresh_without_an_api_key_still_fetches_followed_a
 
     service = ConnectorCatalogService(
         SharedConnectorCatalog(
-            cache_path=tmp_path / "connectors.json", fetch_bootstrap=fetch
+            identity=IdentityCache(),
+            account_reads=SharedAccountGateway(HttpAccountGateway()),
+            cache_path=tmp_path / "connectors.json",
+            fetch_bootstrap=fetch,
         ),
         implicit_source_enabled=False,
         sessionless_catalog_factory=sessionless,
