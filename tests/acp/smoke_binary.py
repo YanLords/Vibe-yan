@@ -163,14 +163,24 @@ async def _app_server_request(
     while True:
         line = await asyncio.wait_for(proc.stdout.readline(), timeout=15)
         if not line:
-            proc.kill()
+            # EOF on stdout: the process is exiting. Let it finish so its stderr
+            # is fully flushed before we read it — killing early truncates the
+            # traceback mid-line.
             try:
-                stderr = await asyncio.wait_for(proc.stderr.read(), timeout=5)
+                await asyncio.wait_for(proc.wait(), timeout=10)
+            except Exception:
+                proc.kill()
+            try:
+                stderr = (
+                    await asyncio.wait_for(proc.stderr.read(), timeout=5)
+                    if proc.stderr
+                    else b""
+                )
             except Exception:
                 stderr = b""
             _fail(
                 f"--setup-app-server closed before answering {method}\n"
-                f"stderr: {(stderr or b'').decode(errors='replace')[-2000:]}"
+                f"stderr: {(stderr or b'').decode(errors='replace')[-4000:]}"
             )
         response = json.loads(line)
         if not isinstance(response, dict) or response.get("id") != request_id:
