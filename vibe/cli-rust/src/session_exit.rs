@@ -74,17 +74,17 @@ pub fn session_resume_message(
     match orange {
         Some(code) => {
             text.push_str(&format!(
-                "To continue this session, run: {code}vibe --continue{RESET}\n"
+                "To continue this session, run: {code}vibeyan --continue{RESET}\n"
             ));
             text.push_str(&format!(
-                "Or: {code}vibe --resume {}{RESET}\n",
+                "Or: {code}vibeyan --resume {}{RESET}\n",
                 sessions_page::short_id(session_id)
             ));
         }
         None => {
-            text.push_str("To continue this session, run: vibe --continue\n");
+            text.push_str("To continue this session, run: vibeyan --continue\n");
             text.push_str(&format!(
-                "Or: vibe --resume {}\n",
+                "Or: vibeyan --resume {}\n",
                 sessions_page::short_id(session_id)
             ));
         }

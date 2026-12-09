@@ -33,6 +33,7 @@ from vibe.app_server.protocol import (
 from vibe.app_server.session import AppServerSession
 from vibe.app_server.transport import memory_transport_pair
 from vibe.core.config import VibeConfigSchema
+from vibe.core.config.vibe_schema import OPENCODE_GO_API_KEY_ENV_VAR
 from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.utils.keyring import clear_api_key_keyring_cache
 
@@ -133,9 +134,12 @@ async def test_a_key_stored_for_an_admin_provider_clears_its_missing_mark(
     assert before["gateway-model"] == MissingApiKeyView(
         provider="gateway", env_var="GATEWAY_TEST_KEY"
     )
-    # Mistral models send the connection's credential: never marked.
+    # Mistral models send the connection's credential: never marked. The fork's
+    # opencode-go* providers expect OPENCODE_API_KEY, absent in tests: marked.
     assert all(
-        missing is None for alias, missing in before.items() if alias != "gateway-model"
+        missing is None or missing.env_var == OPENCODE_GO_API_KEY_ENV_VAR
+        for alias, missing in before.items()
+        if alias != "gateway-model"
     )
     assert response.outcome == "completed"
     assert stored_keys == [("GATEWAY_TEST_KEY", "gateway-secret")]
