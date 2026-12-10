@@ -136,7 +136,10 @@ class TestAdditionalDirsAgentsMd:
 
         mgr = HarnessFilesManager(sources=("user",), _additional_dirs=(extra,))
         docs = mgr.load_project_docs()
-        assert any(d == extra and "Extra project" in content for d, content in docs)
+        assert any(
+            d == extra / AGENTS_MD_FILENAME and "Extra project" in content
+            for d, content in docs
+        )
 
     def test_load_project_docs_skips_missing_agents_md(self, tmp_path: Path) -> None:
         extra = tmp_path / "no_agents_md"
@@ -144,7 +147,7 @@ class TestAdditionalDirsAgentsMd:
 
         mgr = HarnessFilesManager(sources=("user",), _additional_dirs=(extra,))
         docs = mgr.load_project_docs()
-        assert not any(d == extra for d, _ in docs)
+        assert not any(d.parent == extra for d, _ in docs)
 
     def test_load_project_docs_skips_empty_agents_md(self, tmp_path: Path) -> None:
         extra = tmp_path / "empty_agents_md"
@@ -153,7 +156,7 @@ class TestAdditionalDirsAgentsMd:
 
         mgr = HarnessFilesManager(sources=("user",), _additional_dirs=(extra,))
         docs = mgr.load_project_docs()
-        assert not any(d == extra for d, _ in docs)
+        assert not any(d.parent == extra for d, _ in docs)
 
     def test_find_subdirectory_agents_md_in_additional_dir(
         self, tmp_path: Path
@@ -249,7 +252,9 @@ class TestAdditionalDirsAreImplicitlyTrusted:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Untrusted cwd: primary workdir contributes nothing.
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
 
         extra = tmp_path / "extra_project"
         extra.mkdir()
@@ -266,7 +271,9 @@ class TestAdditionalDirsAreImplicitlyTrusted:
     def test_project_tools_dirs_skip_trust_check_for_additional_dir(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(trusted_folders_manager, "is_trusted", lambda _: False)
+        monkeypatch.setattr(
+            trusted_folders_manager, "is_trusted", lambda _, **__: False
+        )
 
         extra = tmp_path / "extra_project"
         tools_dir = extra / ".vibe" / "tools"
@@ -297,9 +304,9 @@ class TestLoadProjectDocsDedupe:
         )
         docs = mgr.load_project_docs()
 
-        emitted_dirs = [d for d, _ in docs]
-        assert emitted_dirs.count(extra) == 1
-        assert sub.resolve() in emitted_dirs
+        emitted_files = [d for d, _ in docs]
+        assert emitted_files.count(extra / AGENTS_MD_FILENAME) == 1
+        assert sub.resolve() / AGENTS_MD_FILENAME in emitted_files
 
 
 class TestHookFilesAdditionalDirs:

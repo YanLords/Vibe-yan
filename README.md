@@ -17,495 +17,135 @@
 ██████████████████░░
 ```
 
-**Mistral's open-source CLI coding assistant.**
+Mistral Vibe is an open-source coding agent for your terminal. Describe what you want, and it reads your code, edits files and runs commands, asking before it does anything risky.
 
-Mistral Vibe is a command-line coding assistant powered by Mistral's models. It provides a conversational interface to your codebase, allowing you to use natural language to explore, modify, and interact with your projects through a powerful set of tools.
+**Read the [documentation](https://docs.mistral.ai/vibe/code/overview) to learn more.**
 
-> [!WARNING]
-> Mistral Vibe works on Windows, but we officially support and target UNIX environments.
+## Get started
 
-### One-line install (recommended)
-
-**Linux and macOS**
+Install Vibe on macOS or Linux:
 
 ```bash
 curl -LsSf https://mistral.ai/vibe/install.sh | bash
 ```
 
-**Windows**
+On Windows, install [uv](https://docs.astral.sh/uv/) first:
 
-First, install uv
-
-```bash
+```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 ```
 
-Then, use uv command below.
+Then, in a new terminal:
 
-### Using uv
-
-```bash
-uv tool install mistral-vibe
+```powershell
+uv tool install --python 3.14 mistral-vibe
 ```
 
-### Using pip
+If you already use uv, `uv tool install --python 3.14 mistral-vibe` works on any platform.
+
+Once installed, run `vibeyan` in your project and sign in with your Mistral account or an API key. Type `/help` to see every command.
+
+<details>
+<summary>Install troubleshooting</summary>
+
+If a new terminal says `vibeyan` is not found, run `uv tool update-shell` and open a new terminal.
+
+`--python 3.14` keeps uv off Python versions some of Vibe's dependencies don't ship wheels for yet, such as 3.15. uv downloads Python 3.14 if you don't have it. If an existing install hangs or fails while upgrading, the install is likely running on such a Python version; reinstall it on 3.14 with `uv tool install --force --python 3.14 mistral-vibe`.
+
+Vibe needs a GIL-enabled build of Python 3.12 or later. If uv still picks a free-threaded (no-GIL) Python and the install fails, use the GIL build of Python 3.14:
 
 ```bash
-pip install mistral-vibe
+uv python install cpython-3.14
+uv tool install --python cpython-3.14+gil mistral-vibe
 ```
 
-## Table of Contents
+</details>
 
-- [Features](#features)
-  - [Built-in Agents](#built-in-agents)
-  - [Subagents and Task Delegation](#subagents-and-task-delegation)
-  - [Interactive User Questions](#interactive-user-questions)
-- [Terminal Requirements](#terminal-requirements)
-- [Quick Start](#quick-start)
-- [Usage](#usage)
-  - [Interactive Mode](#interactive-mode)
-  - [Trust Folder System](#trust-folder-system)
-  - [Programmatic Mode](#programmatic-mode)
-- [Voice Mode](#voice-mode)
-- [Slash Commands](#slash-commands)
-  - [Built-in Slash Commands](#built-in-slash-commands)
-  - [Custom Slash Commands via Skills](#custom-slash-commands-via-skills)
-- [Skills System](#skills-system)
-  - [Creating Skills](#creating-skills)
-  - [Skill Discovery](#skill-discovery)
-  - [Managing Skills](#managing-skills)
-- [Configuration](#configuration)
-  - [Configuration File Location](#configuration-file-location)
-  - [API Key Configuration](#api-key-configuration)
-  - [OpenTelemetry Tracing](#opentelemetry-tracing)
-  - [Custom System Prompts](#custom-system-prompts)
-  - [Custom Agent Configurations](#custom-agent-configurations)
-  - [Tool Management](#tool-management)
-  - [MCP Server Configuration](#mcp-server-configuration)
-  - [Session Management](#session-management)
-  - [Update Settings](#update-settings)
-  - [Custom Vibe Home Directory](#custom-vibe-home-directory)
-- [Editors/IDEs](#editorsides)
-- [Resources](#resources)
-- [Data collection & usage](#data-collection--usage)
-- [License](#license)
+### Providers and Models
 
-## Features
-
-- **Interactive Chat**: A conversational AI agent that understands your requests and breaks down complex tasks.
-- **Powerful Toolset**: A suite of tools for file manipulation, code searching, version control, and command execution, right from the chat prompt.
-  - Read, write, and patch files (`read`, `write_file`, `edit`).
-  - Execute shell commands, with managed shell sessions, polling, and stdin helpers available during rollout.
-  - Recursively search code with `grep` (with `ripgrep` support).
-  - Manage a `todo` list to track the agent's work.
-  - Ask interactive questions to gather user input (`ask_user_question`).
-  - Delegate tasks to subagents for parallel work (`task`).
-- **Project-Aware Context**: Vibe automatically provides your project's location, Git branch, and recent commit history to the agent, improving its understanding of your codebase.
-- **Advanced CLI Experience**: Built with modern libraries for a smooth and efficient workflow.
-  - Autocompletion for slash commands (`/`) and file paths (`@`).
-  - Image attachments via `@` mentions — `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp` files are sent to vision-capable models (e.g. Mistral Medium 3.5) as native multimodal content.
-  - Persistent command history.
-  - Beautiful Themes.
-- **Highly Configurable**: Customize models, providers, tool permissions, and UI preferences through a simple `config.toml` file.
-- **Safety First**: Features tool execution approval.
-- **Multiple Built-in Agents**: Choose from different agent profiles tailored for specific workflows.
-
-### Built-in Agents
-
-Vibe comes with several built-in agent profiles, each designed for different use cases:
-
-- **`ask`**: Requires approval for tool executions.
-- **`plan`**: Read-only agent for exploration and planning. Auto-approves safe tools like `grep` and `read`.
-- **`accept-edits`**: The default agent. Auto-approves file edits only (`write_file`, `edit`). Useful for code refactoring.
-- **`auto-approve`**: Auto-approves all tool executions. Use with caution.
-
-Use the `--agent` flag to select a different agent:
-
-```bash
-vibe --agent plan
-```
-
-To change the default agent used when `--agent` is not passed, set
-`default_agent` in your `config.toml`:
+Vibe is not tied to a single provider. It can call any OpenAI-compatible, OpenAI
+Responses, or Anthropic Messages endpoint. A **provider** says where and how to
+call it; a **model** says which provider serves it. Both live in `config.toml`
+and merge by name, so a project file adds to your user file.
 
 ```toml
-default_agent = "plan"
+[[providers]]
+name = "my-gateway"
+api_base = "https://gateway.example.com/v1"
+api_key_env_var = "MY_GATEWAY_API_KEY"
+api_style = "openai"
+
+[[models]]
+name = "some-model-id"     # the id sent to the API
+provider = "my-gateway"
+alias = "gw"               # what you type in `/model`
+display_name = "My Gateway"
+input_price = 1.0          # USD per million tokens
+output_price = 3.0
 ```
 
-Valid values are `ask`, `plan`, `accept-edits`, `auto-approve`,
-`lean` (only when listed in `installed_agents`), or the name of any
-custom agent file in `~/.vibe/agents/` or the project's `.vibe/agents/`
-directory. Subagents such as `explore` are not accepted.
+`backend` selects the transport: `"mistral"` uses the native Mistral SDK, while
+`"generic"` (the default) uses HTTP adapters chosen by `api_style`.
 
-> Note: `default_agent` applies in both interactive and programmatic
-> (`-p` / `--prompt`) sessions. Pass `--auto-approve` or `--yolo` with any
-> agent when a run should approve all tool calls without prompting.
+`api_style` decides both the path appended to `api_base` and the auth header:
 
-### Subagents and Task Delegation
+| `api_style` | Path appended to `api_base` | Auth header |
+| --- | --- | --- |
+| `openai` (default) | `/chat/completions` | `Authorization: Bearer` |
+| `reasoning` | `/chat/completions` | `Authorization: Bearer` |
+| `openai-responses` | `/responses` | `Authorization: Bearer` |
+| `anthropic` | `/v1/messages` | `x-api-key` |
+| `vertex-anthropic` | `/v1/messages` | Google ADC token |
 
-Vibe supports subagents for delegating tasks. Subagents run independently and can perform specialized work without user interaction, preventing the context from being overloaded.
+> [!IMPORTANT]
+> `api_base` is concatenated with that path verbatim. Because the Anthropic
+> adapter appends `/v1/messages` itself, an Anthropic-style provider sets
+> `api_base` **without** a trailing `/v1` — `https://opencode.ai/zen/go`, not
+> `https://opencode.ai/zen/go/v1`.
 
-The `task` tool allows the agent to delegate work to subagents:
+Provider values are literal: `config.toml` does not expand environment
+variables. Secrets therefore reach a request only through `api_key_env_var`, and
+`extra_headers` is for non-secret headers.
 
-```
-> Can you explore the codebase structure while I work on something else?
+#### OpenCode Go
 
-🤖 I'll use the task tool to delegate this to the explore subagent.
-
-> task(task="Analyze the project structure and architecture", agent="explore")
-```
-
-Create custom subagents by adding `agent_type = "subagent"` to your agent configuration. Vibe comes with a built-in subagent called `explore`, a read-only subagent for codebase exploration and skill loading used internally for delegation.
-
-When the Unified Harness is active, the interactive prompt shows each known
-subagent's name, type, live status, and latest measured context size. Opening a
-subagent also shows its active status above the prompt and its context use in the
-bottom-right gauge. With an empty or locally edited prompt, press Down from its
-last line to focus the list;
-unsent text stays in the prompt. Use Up and Down to highlight a row, then press
-Enter to open it; with the mouse, hover to highlight and click to open. Select **Main
-conversation** to return, or press Escape from a subagent view. Ctrl+C adds a
-local-only, error-styled user message explaining that subagents cannot be
-controlled directly; return to Main and ask the main agent to stop one. Press
-Ctrl+C again to quit Vibe. After
-opening Main conversation, press Up from its row to focus the prompt. While a
-subagent view is open, Up stops at the Main row. Idle subagents remain listed as
-**ready** because the main agent can send them more instructions. Explicitly
-stopped subagents leave the list after you return to Main. The first subagent
-update does not add a local information message. When a subagent becomes ready,
-its transcript shows a local information message explaining how to give it a
-new goal or stop it from Main. Set `show_subagent_status_list = false` in
-`config.toml`, or change it through `/config`, to hide this UI.
-
-### Interactive User Questions
-
-The `ask_user_question` tool allows the agent to ask you clarifying questions during its work. This enables more interactive and collaborative workflows.
-
-```
-> Can you help me refactor this function?
-
-🤖 I need to understand your requirements better before proceeding.
-
-> ask_user_question(questions=[{
-    "question": "What's the main goal of this refactoring?",
-    "options": [
-        {"label": "Performance", "description": "Make it run faster"},
-        {"label": "Readability", "description": "Make it easier to understand"},
-        {"label": "Maintainability", "description": "Make it easier to modify"}
-    ]
-}])
-```
-
-The agent can ask multiple questions at once, displayed as tabs. Each question supports 2-4 options plus an automatic "Other" option for free text responses.
-
-## Terminal Requirements
-
-Vibe's interactive interface requires a modern terminal emulator. Recommended terminal emulators include:
-
-- **WezTerm** (cross-platform)
-- **Alacritty** (cross-platform)
-- **Ghostty** (Linux and macOS)
-- **Kitty** (Linux and macOS)
-
-Most modern terminals should work, but older or minimal terminal emulators may have display issues.
-
-## Quick Start
-
-1. Navigate to your project's root directory:
-
-   ```bash
-   cd /path/to/your/project
-   ```
-
-2. Run Vibe:
-
-   ```bash
-   vibe
-   ```
-
-3. If this is your first time running Vibe, it will:
-   - Use built-in defaults without creating a configuration file until you
-     save a setting
-   - Prompt you to enter your API key if it's not already configured
-   - Save your API key to `~/.vibe/.env` for future use
-
-   Alternatively, you can configure your API key separately using `vibe --setup`.
-
-4. Start interacting with the agent!
-
-   ```
-   > Can you find all instances of the word "TODO" in the project?
-
-   🤖 The user wants to find all instances of "TODO". The `grep` tool is perfect for this. I will use it to search the current directory.
-
-   > grep(pattern="TODO", path=".")
-
-   ... (grep tool output) ...
-
-   🤖 I found the following "TODO" comments in your project.
-   ```
-
-## Usage
-
-### Interactive Mode
-
-Simply run `vibe` to enter the interactive chat loop.
-
-- **Multi-line Input**: Press `Ctrl+J` or `Shift+Enter` for select terminals to insert a newline.
-- **File Paths**: Reference files in your prompt using the `@` symbol for smart autocompletion (e.g., `> Read the file @src/agent.py`). A bare `@` quickly lists immediate non-hidden entries; after a path character, Git workspaces suggest tracked and non-ignored files. Pasting a standalone existing absolute or home-relative file or folder also creates a mention.
-- **Shell Commands**: Prefix any command with `!` to execute it directly in your shell, bypassing the agent (e.g., `> !ls -l`).
-- **External Editor**: Press `Ctrl+G` to edit your current input in an external editor.
-- **Tool Output Toggle**: Press `Ctrl+O` to toggle the tool output view.
-- **Todo View Toggle**: Press `Ctrl+T` to toggle the todo list view.
-- **Debug Console**: Press `Ctrl+\` to toggle the debug console.
-- **Agent Selection**: Press `Shift+Tab` to cycle through agents (ask, plan, ...).
-- **Queueing**: Prompts submitted while the agent is working are queued by the app server. Empty `Enter` or `Ctrl+Enter` steers the queued prompts into the active turn; on Unified Harness sessions, this atomically consumes the stored queue item. `Ctrl+C` removes the newest queued prompt. `Escape` interrupts the active turn and pauses remaining prompts, and `Enter` resumes a paused queue. Shell commands and non-side-channel slash commands require an idle session.
-- **Exit**: Type `/exit`, `exit`, `quit`, `:q`, or `:quit` in the input box, or press `Ctrl+C` / `Ctrl+D` twice within ~1 second. Set `ask_confirmation_on_exit = false` (or toggle it in `/config`) to make `Ctrl+D` quit on the first press; `Ctrl+C` always requires confirmation.
-
-### Copying & Text Selection
-
-- **Copy**: Use `Ctrl+Y` or `Ctrl+Shift+C` to copy the current selection to clipboard. With autocopy enabled (default via `autocopy_to_clipboard = true`), mouse selection automatically copies on release and shows a brief confirmation.
-- **Multi-click selection**: Double-click selects a word, triple-click selects the paragraph. Dragging extends the selection at the same granularity.
-
-You can start Vibe with a prompt using the following command:
+Vibe ships [OpenCode Go](https://opencode.ai/docs/go/) presets, so an API key is
+all you need:
 
 ```bash
-vibe "Refactor the main function in cli/main.py to be more modular."
+export OPENCODE_API_KEY="your_opencode_api_key"
+vibeyan --model kimi-k2.7-code
 ```
 
-### Trust Folder System
+OpenCode Go serves one catalogue over three API families under a single key, so
+the preset declares three providers that share `OPENCODE_API_KEY`:
 
-Vibe includes a trust folder system to ensure you only run the agent in directories you trust. When you first run Vibe in a new directory which contains a `.vibe` subfolder, it may ask you to confirm whether you trust the folder.
+| Provider | `api_style` | Models |
+| --- | --- | --- |
+| `opencode-go` | `openai` | GLM-5.3(-Flash)/5.2, Kimi K3 / K2.7 Code / K2.6, LongCat, DeepSeek V4, MiMo, Hy3, … |
+| `opencode-go-responses` | `openai-responses` | Grok 4.7/4.6, GPT 6 Luna, GPT 5.6 Luna, Muse Spark |
+| `opencode-go-anthropic` | `anthropic` | Qwen3.8 Max/Flash, Qwen3.7 Plus, MiniMax M3/M2.7 |
 
-Trusted folders are remembered for future sessions. You can manage trusted folders through its configuration file `~/.vibe/trusted_folders.toml`. In the trust prompt, use Up/Down or the mouse wheel to scroll the detected-file list. Text is selectable there too: double-click selects a word, triple-click selects a paragraph, and dragging near the list edges scrolls while extending the selection.
+Each model's OpenCode Go id doubles as its alias, so `/model kimi-k2.7-code`
+selects Kimi K2.7 Code. Run `/model` to browse them all, or read the catalogue at
+`https://opencode.ai/zen/go/v1/models`.
 
-This safety feature helps prevent accidental execution in sensitive directories.
-
-### Programmatic Mode
-
-You can run Vibe non-interactively by piping input or using the `--prompt` flag. This is useful for scripting.
-
-```bash
-vibe --prompt "Refactor the main function in cli/main.py to be more modular."
-```
-
-By default, it uses your configured `default_agent` (`accept-edits` unless changed).
-To approve all tool calls without prompting, pass `--auto-approve` or `--yolo`
-(also available for interactive sessions):
-
-```bash
-vibe --prompt "Refactor the main function in cli/main.py to be more modular." --auto-approve
-```
-
-#### Programmatic Mode Options
-
-When using `--prompt`, you can specify additional options:
-
-- **`--max-turns N`**: Limit the maximum number of assistant turns. The session will stop after N turns.
-- **`--max-price DOLLARS`**: Set a maximum cost limit in dollars. The session will be interrupted if the cost exceeds this limit.
-- **`--max-tokens N`**: Set a maximum cumulative LLM token budget for the session, counting both prompt and completion tokens. The session will be interrupted if usage exceeds this limit.
-- **`--agent NAME`**: Select the agent profile for this run.
-- **`--auto-approve`, `--yolo`**: Approves all tool calls without prompting, including in interactive sessions. Can be combined with any `--agent` value.
-- **`--enabled-tools TOOL`**: Enable specific tools. In programmatic mode, this disables all other tools. Can be specified multiple times. Supports exact names, glob patterns (e.g., `bash*`), or regex with `re:` prefix (e.g., `re:^serena_.*$`).
-- **`--disabled-tools TOOL`**: Disable specific tools after `--enabled-tools` filtering. Can be specified multiple times. Supports exact names, glob patterns (e.g., `bash*`), or regex with `re:` prefix (e.g., `re:^serena_.*$`).
-- **`--output FORMAT`**: Set the output format. Options:
-  - `text` (default): Human-readable text output
-  - `json`: All messages as JSON at the end
-  - `streaming`: Newline-delimited JSON per message
-
-Example:
-
-```bash
-vibe --prompt "Analyze the codebase" --max-turns 5 --max-price 1.0 --max-tokens 50000 --output json
-```
-
-## Voice Mode
-
-> [!WARNING]
-> Voice mode is experimental and may change in future releases.
-
-Voice mode allows you to dictate input using your microphone instead of typing.
-
-### Activating Voice Mode
-
-Toggle voice mode on or off with the `/voice` slash command:
-
-```
-> /voice
-```
-
-### Recording Shortcuts
-
-| Shortcut | Action           |
-| -------- | ---------------- |
-| `Ctrl+R` | Start recording  |
-| Any key  | Stop recording   |
-| `Escape` | Cancel recording |
-| `Ctrl+C` | Cancel recording |
-
-## Slash Commands
-
-Use slash commands for meta-actions and configuration changes during a session.
-
-### Built-in Slash Commands
-
-Vibe provides several built-in slash commands. Use slash commands by typing them in the input box:
-
-```
-> /help
-```
-
-If a model response is interrupted by a backend error, use `/retry` to continue
-from the partial response. Add optional guidance after the command, for example
-`/retry keep the conclusion concise`.
-
-Use `/mcp` or `/connectors` to browse configured MCP servers and workspace
-connectors. The browser starts on the first item; press Up or Left to focus its
-fuzzy search bar, then Up again to wrap to the last item.
-
-### Custom Slash Commands via Skills
-
-You can define your own slash commands through the skills system. Skills are reusable components that extend Vibe's functionality.
-
-To create a custom slash command:
-
-1. Create a skill directory with a `SKILL.md` file
-2. Set `user-invocable = true` in the skill metadata
-3. Define the command logic in your skill
-
-Example skill metadata:
-
-```markdown
----
-name: my-skill
-description: My custom skill with slash commands
-user-invocable: true
----
-```
-
-Custom slash commands appear in the autocompletion menu alongside built-in commands.
-
-## Skills System
-
-Vibe's skills system allows you to extend functionality through reusable components. Skills can add new tools, slash commands, and specialized behaviors.
-
-Vibe follows the [Agent Skills specification](https://agentskills.io/specification) for skill format and structure.
-
-### Creating Skills
-
-Skills are defined in directories with a `SKILL.md` file containing metadata in YAML frontmatter. For example, `~/.vibe/skills/code-review/SKILL.md`:
-
-```markdown
----
-name: code-review
-description: Perform automated code reviews
-license: MIT
-compatibility: Python 3.12+
-user-invocable: true
-allowed-tools:
-  - read
-  - grep
-  - ask_user_question
----
-
-# Code Review Skill
-
-This skill helps analyze code quality and suggest improvements.
-```
-
-By default, both the user and the model can invoke a skill. Invocation controls
-are independent:
-
-- `user-invocable: false` hides the skill from the `/` menu and prevents direct
-  `/skill-name` invocation while still allowing the model to load it.
-- `disable-model-invocation: true` follows the Claude Code convention and makes
-  the skill explicit-only: users can still invoke `/skill-name`, but the model
-  does not see or invoke it automatically.
-- Skills using OpenAI's `agents/openai.yaml` convention can express the same
-  explicit-only behavior. Vibe applies this policy regardless of active model or provider:
-
-  ```yaml
-  policy:
-    allow_implicit_invocation: false
-  ```
-
-  If the policy metadata is malformed or contains an unknown policy field,
-  Vibe reports the issue and keeps the skill explicit-only.
-
-### Skill Discovery
-
-Vibe discovers skills from multiple locations:
-
-1. **Custom paths**: Configured in `config.toml` via `skill_paths`
-2. **Standard Agent Skills path** (project root, trusted folders only): `.agents/skills/` — [Agent Skills](https://agentskills.io) standard
-3. **Local project skills** (project root, trusted folders only): `.vibe/skills/` in your project
-4. **Global skills directories**: `~/.vibe/skills/` and `~/.agents/skills/`
+OpenCode Go asks agent clients to identify themselves with their own User-Agent
+rather than a generic SDK name. Vibe sends its own by default; if the gateway
+throttles you, pin one per provider:
 
 ```toml
-skill_paths = ["/path/to/custom/skills"]
+[[providers]]
+name = "opencode-go"
+api_base = "https://opencode.ai/zen/go/v1"
+api_key_env_var = "OPENCODE_API_KEY"
+api_style = "openai"
+extra_headers = { "User-Agent" = "vibeyan/2.25.8" }
 ```
 
-### Managing Skills
-
-Enable or disable skills using patterns in your configuration:
-
-```toml
-# Enable specific skills
-enabled_skills = ["code-review", "test-*"]
-
-# Disable specific skills
-disabled_skills = ["experimental-*"]
-```
-
-Skills support the same pattern matching as tools (exact names, glob patterns, and regex).
-
-## Configuration
-
-### Configuration File Location
-
-Vibe is configured via a `config.toml` file. It looks for this file first in `./.vibe/config.toml` and then falls back to `~/.vibe/config.toml`.
-
-### Theme
-
-The default `auto` theme follows the terminal background when it can be detected, then the operating-system light/dark preference. Choose another theme with `/theme` or set it explicitly:
-
-```toml
-theme = "dracula"
-```
-
-### API Key Configuration
-
-To use Vibe, you'll need a Mistral API key. You can obtain one by signing up at [https://console.mistral.ai](https://console.mistral.ai).
-
-You can configure your API key using `vibe --setup`, or through one of the methods below.
-
-Vibe supports multiple ways to configure your API keys:
-
-1. **Interactive Setup (Recommended for first-time users)**: When you run Vibe for the first time or if your API key is missing, Vibe will prompt you to enter it. The key will be securely saved to `~/.vibe/.env` for future sessions.
-
-2. **Environment Variables**: Set your API key as an environment variable:
-
-   ```bash
-   export MISTRAL_API_KEY="your_mistral_api_key"
-   ```
-
-3. **`.env` File**: Create a `.env` file in `~/.vibe/` and add your API keys:
-
-   ```bash
-   MISTRAL_API_KEY=your_mistral_api_key
-   ```
-
-   Vibe automatically loads API keys from `~/.vibe/.env` on startup. Environment variables take precedence over the `.env` file if both are set.
-
-**Note**: The `.env` file is specifically for API keys and other provider credentials. General Vibe configuration should be done in `config.toml`.
-
-### Custom Domains
-
-If you use a Mistral-compatible deployment instead of the default `console.mistral.ai` / `api.mistral.ai`, you can point browser sign-in at it. The credential is still a Mistral API key.
-
-Run `vibe --setup`, choose **Launch browser** then **Other**, enter your login domain, and sign in through the browser. A bare domain is prefixed with `https://`, and the auth API base is derived as `DOMAIN/api`. The overridden `mistral` provider is saved to your user config so subsequent runs reuse it.
-
-**Note**: the wizard reads any custom `browser_auth_base_url` already set in `config.toml`. Choosing **Other** pre-fills that configured domain so you can confirm or edit it. Choosing **Mistral AI** while a custom domain is configured warns you first — press **Enter** again to confirm the reset to the default domain, which is then persisted.
+OpenCode Go also asks for a stable `x-opencode-session` per conversation. Vibe
+cannot set that from `config.toml` — config values are literal, so the header
+would carry one id for every session.
 
 ### TLS and Corporate Certificate Authorities
 
@@ -544,13 +184,18 @@ Use `none` only when the collector is trusted to receive potentially sensitive p
 
 ### Custom System Prompts
 
-You can create `AGENTS.md` files to add custom instructions. You can also replace the entire system prompt.
+You can create instruction files to add custom instructions. You can also replace the entire system prompt.
 
-Place `AGENTS.md` files in:
-- `~/.vibe/AGENTS.md` — user-level instructions for all projects
+Vibe loads the first of these it finds in a directory, in this order:
+`AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`. It is the
+same set other coding agents read, so an existing `CLAUDE.md` works unchanged, and
+an `AGENTS.override.md` replaces the `AGENTS.md` sitting beside it.
+
+Place instruction files in:
+- `~/.vibe/` — user-level instructions for all projects
 - Project directories — project-specific instructions, loaded from cwd up to the trust root
 
-Priority: closer directories override more distant ones. Instructions in `AGENTS.md` override the default system prompt. Files are only loaded for trusted folders.
+Priority: closer directories override more distant ones. Instructions override the default system prompt. Files are only loaded for trusted folders.
 
 Custom system prompts entirely replace the default one (`prompts/cli.md`). Create a markdown file in the `~/.vibe/prompts/` directory with your custom prompt content.
 
@@ -588,7 +233,7 @@ You can create custom agent configurations for specific use cases (e.g., red-tea
 To use a custom agent, run Vibe with the `--agent` flag:
 
 ```bash
-vibe --agent my_custom_agent
+vibeyan --agent my_custom_agent
 ```
 
 Vibe will look for a file named `my_custom_agent.toml` in the agents directory and apply its configuration.
@@ -685,30 +330,30 @@ is selected when `--api-key-env` or `--header` is provided; otherwise the
 server uses OAuth and starts browser login by default.
 
 ```bash
-vibe mcp add mistralai \
+vibeyan mcp add mistralai \
   --url https://api.mistral.ai/mcp \
   --transport streamable-http \
   --api-key-env MISTRAL_API_KEY
 
-vibe mcp add linear \
+vibeyan mcp add linear \
   --url https://mcp.linear.app/mcp
 
-vibe mcp remove mistralai
+vibeyan mcp remove mistralai
 ```
 
 Use `--no-login` to persist an OAuth server without starting login. Static auth
 also supports repeatable `--header`, `--api-key-header`, `--api-key-format`,
-`--startup-timeout-sec`, and `--tool-timeout-sec`. Run `vibe mcp add --help`
-for the complete command reference. `vibe mcp remove <name>` removes the server
+`--startup-timeout-sec`, and `--tool-timeout-sec`. Run `vibeyan mcp add --help`
+for the complete command reference. `vibeyan mcp remove <name>` removes the server
 from the user configuration. Removing an OAuth server also deletes its stored
 tokens, client information, and configuration fingerprint when available.
 
 With `VIBE_CLI=rust`, shell `mcp add` uses the OAuth-only `/mcp add` syntax:
-`vibe mcp add https://mcp.linear.app/mcp --name linear --no-login`.
+`vibeyan mcp add https://mcp.linear.app/mcp --name linear --no-login`.
 It accepts `--scope` (repeatable), `--transport`, and `--allow-insecure-http`;
 without `--no-login`, it starts browser login. Both `add` and `remove NAME`
 update the user configuration without opening a chat session. For stdio or
-static-auth additions, use `VIBE_CLI=python vibe mcp add` with the flags above.
+static-auth additions, use `VIBE_CLI=python vibeyan mcp add` with the flags above.
 
 Hosted OAuth MCP servers can also be added from inside Vibe:
 
@@ -894,13 +539,13 @@ Vibe supports continuing from previous sessions:
 
 ```bash
 # Continue from last session
-vibe --continue
+vibeyan --continue
 
 # Open session picker
-vibe --resume
+vibeyan --resume
 
 # Resume specific session
-vibe --resume abc123
+vibeyan --resume abc123
 ```
 
 Session logging must be enabled in your configuration for these features to work.
@@ -919,7 +564,7 @@ to the current default model.
 Use the `--workdir` option to specify a working directory:
 
 ```bash
-vibe --workdir /path/to/project
+vibeyan --workdir /path/to/project
 ```
 
 This is useful when you want to run Vibe from a different location than your current directory.
@@ -927,7 +572,7 @@ This is useful when you want to run Vibe from a different location than your cur
 Use `--add-dir` (repeatable) to make additional directories available to the agent for the duration of the session:
 
 ```bash
-vibe --add-dir /path/to/other-project --add-dir /path/to/library
+vibeyan --add-dir /path/to/other-project --add-dir /path/to/library
 ```
 
 Each path is implicitly trusted (no trust prompt) and contributes its `AGENTS.md` and `.vibe/` configuration (tools, skills, agents, prompts, hooks) to the session. File-tool permissions treat each `--add-dir` path the same way as your primary working directory — reads and writes inside them don't require the "outside workdir" prompt. Nested paths collapse: passing `/repo` and `/repo/sub` is equivalent to passing just `/repo`.
@@ -935,7 +580,7 @@ Each path is implicitly trusted (no trust prompt) and contributes its `AGENTS.md
 Use `--worktree NAME` to create (or reuse) a [git worktree](https://git-scm.com/docs/git-worktree) and run inside it:
 
 ```bash
-vibe --worktree my-feature
+vibeyan --worktree my-feature
 ```
 
 The worktree lives under `$VIBE_HOME/worktrees/<repo-name>-<repo-hash>/NAME` and is checked out on a branch named `NAME` (created if it doesn't exist, attached if it does). Vibe `cd`s into it before the session starts and trusts it for the session (no trust prompt). If you start Vibe from a subdirectory, Vibe enters the matching subdirectory inside the worktree.
@@ -945,19 +590,19 @@ Existing worktrees are reused only when they belong to the same git repository a
 Pass `--worktree` with no name to have Vibe name one for you:
 
 ```bash
-vibe "Fix the login bug" --worktree     # -> fix-the-login-bug, on vibe/fix-the-login-bug
-vibe --worktree                         # no prompt -> a random slug, e.g. brave-quiet-otter
+vibeyan "Fix the login bug" --worktree     # -> fix-the-login-bug, on vibe/fix-the-login-bug
+vibeyan --worktree                         # no prompt -> a random slug, e.g. brave-quiet-otter
 ```
 
 The name comes from your prompt, shortened to whole words. Without a prompt — or when the prompt has nothing usable in it, such as emoji only — Vibe generates a random slug instead. Unlike the named form, this never reuses an existing worktree: Vibe claims a free name, adding `-2`, `-3` and so on if needed, so two sessions started at once can never land in the same checkout. The branch is always `vibe/<name>`, matching the worktrees Le Chat Desktop creates.
 
-Order matters, because `--worktree` takes an optional value: `vibe --worktree "Fix the login bug"` reads the prompt as the *name*. Put the prompt first, or separate it with `--`:
+Order matters, because `--worktree` takes an optional value: `vibeyan --worktree "Fix the login bug"` reads the prompt as the *name*. Put the prompt first, or separate it with `--`:
 
 ```bash
-vibe --worktree -- "Fix the login bug"
+vibeyan --worktree -- "Fix the login bug"
 ```
 
-Automatic cleanup only applies to worktrees Vibe created this run, and only after a session actually started — a startup failure (bad config, `--continue` with no sessions) never deletes anything, and a reused worktree is always left in place. When an interactive session exits, Vibe removes the worktree directory automatically if there are no uncommitted changes, untracked files, or commits beyond the commit where the worktree session started. If any of those exist, Vibe asks whether to keep or remove the worktree. When Vibe created the branch it is deleted alongside the worktree; a branch that already existed and was merely attached is kept unless you confirm its deletion. Keeping preserves the directory and branch so you can return later; removing force-deletes them, discarding changes, untracked files, and commits. Programmatic runs (`vibe -p ... --worktree NAME`) do not clean up automatically because there is no exit prompt; remove them manually with `git worktree remove`. `--worktree` is ignored with `--setup` and `--check-upgrade`.
+Automatic cleanup only applies to worktrees Vibe created this run, and only after a session actually started — a startup failure (bad config, `--continue` with no sessions) never deletes anything, and a reused worktree is always left in place. When an interactive session exits, Vibe removes the worktree directory automatically if there are no uncommitted changes, untracked files, or commits beyond the commit where the worktree session started. If any of those exist, Vibe asks whether to keep or remove the worktree. When Vibe created the branch it is deleted alongside the worktree; a branch that already existed and was merely attached is kept unless you confirm its deletion. Keeping preserves the directory and branch so you can return later; removing force-deletes them, discarding changes, untracked files, and commits. Programmatic runs (`vibeyan -p ... --worktree NAME`) do not clean up automatically because there is no exit prompt; remove them manually with `git worktree remove`. `--worktree` is ignored with `--setup` and `--check-upgrade`.
 
 Sessions are scoped per directory, so `-c`/`--continue` and the `--resume` picker only see sessions started inside that worktree. To carry a session across worktrees, resume it explicitly by ID with `--resume <ID>`.
 
@@ -983,7 +628,7 @@ only Git-dependent metadata and features are unavailable.
 
 Vibe checks PyPI at most once per day during a session. When a newer version is found, the next launch shows an update prompt before opening the chat, offering to either update immediately (via `uv tool upgrade mistral-vibe` or `brew upgrade mistral-vibe`) or continue with the current version.
 
-Run `vibe --check-upgrade` to check PyPI immediately, prompt to install a newer version if one exists, and exit.
+Run `vibeyan --check-upgrade` to check PyPI immediately, prompt to install a newer version if one exists, and exit.
 
 To disable the daily check entirely, add this to your `config.toml`:
 
@@ -1032,31 +677,24 @@ Precedence: session override > `LOG_LEVEL` env var > `log_level` in config.toml 
 
 The `LOG_LEVEL` environment variable overrides the config value at startup. Use `DEBUG_MODE=true` to force `DEBUG` at startup.
 
-## Editors/IDEs
+## Documentation
 
-Mistral Vibe can be used in text editors and IDEs that support [Agent Client Protocol](https://agentclientprotocol.com/overview/clients). See the [ACP Setup documentation](docs/acp-setup.md) for setup instructions for various editors and IDEs.
+- [Work with the CLI](https://docs.mistral.ai/vibe/code/cli/work-with-cli)
+- [Configuration](https://docs.mistral.ai/vibe/code/cli/configuration)
+- [Commands and shortcuts](https://docs.mistral.ai/vibe/code/cli/commands-shortcuts)
+- [Safety, approvals and permissions](https://docs.mistral.ai/vibe/code/safety-approvals-permissions)
+- [Use Vibe in other IDEs](https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides)
+- [Programmatic mode, managed shell tools and proxy setup](https://github.com/mistralai/mistral-vibe/blob/main/docs/README.md)
+- [Changelog](https://github.com/mistralai/mistral-vibe/blob/main/CHANGELOG.md)
 
-## Resources
+## Feedback
 
-- [CHANGELOG](CHANGELOG.md) - See what's new in each version
-- [CONTRIBUTING](CONTRIBUTING.md) - Guidelines for feature requests, feedback and bug reports
+Bug reports and feature requests are welcome; we do not accept pull requests. See [CONTRIBUTING](https://github.com/mistralai/mistral-vibe/blob/main/CONTRIBUTING.md).
 
-## Data collection & usage
+## Data collection and usage
 
-Use of Vibe is subject to our [Privacy Policy](https://legal.mistral.ai/terms/privacy-policy) and may include the collection and processing of data related to your use of the service, such as usage data, to operate, maintain, and improve Vibe. You can disable telemetry and crash reporting in your `config.toml` by setting `enable_telemetry = false`.
-
+Use of Vibe is subject to our [Privacy Policy](https://legal.mistral.ai/terms/privacy-policy). Set `enable_telemetry = false` in `config.toml` to turn off telemetry and crash reporting.
 
 ## License
 
-Copyright 2025 Mistral AI
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the [LICENSE](LICENSE) file for the full license text.
+Copyright 2025 Mistral AI. Licensed under the [Apache License, Version 2.0](https://github.com/mistralai/mistral-vibe/blob/main/LICENSE).
