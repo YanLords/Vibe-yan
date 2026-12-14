@@ -9,6 +9,7 @@
 - Vérifications : `make fmt` + `make lint` (clippy `-D warnings`) propres ; 818 tests `isolated` et 3807 tests `units` verts ; 277 tests Python config/trusted folders, 244 tests projection/config/télémétrie verts.
 - Goldens : 30 scénarios impactés par le dock todo du fork régénérés (`store_golden` par scénario + `--lock`), 1475 scénarios verts.
 - **Reste 7 scénarios rouges** (`context_click_over_rail_window`, `rail_chip_over_context`, `todo_panel_escape`, `todo_panel_question`, `agents_list_expand`, `question_click`, `question_letters`) : capture finale avec `┌ Todos · 1/3 done ┐` ouvert et rail absent. Expérience : dock du fork désactivé → toujours rouge, donc cause dans le routage clavier/rail d'upstream v3.2.3. Tâche #7.
+- **Préparation de la réparation** (`.pi/research/e2e-goldens-repair.md`) : les 7 échouent à l'identique avec le client pré-merge (`b753a6dc`), avec le dock désactivé, et avec les fixtures upstream ; `crossterm` et les requêtes RPC sont identiques à upstream. Cause restante : géométrie de la rail (colonne vs footer) et notifications post-setup. Plan en 4 étapes écrit, tâche #7.
 
 ## 2026-12-14 — [Initialisation Pi]
 

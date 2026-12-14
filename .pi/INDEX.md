@@ -68,11 +68,12 @@ Dépendances Python notables : `mistralai-vibe-harness==0.1.40` (moteur externe,
 | `app-server-ports.md` | `SessionBackend` → adapter harness → harness/core | À écrire |
 | `harness-core.md` | Compaction, checkpoint, features du moteur PyO3 | À écrire |
 | `fork-teleport.md` | Différence du téléport fork vs upstream v3.1.1 | À écrire |
+| `e2e-goldens-repair.md` | Diagnostic + plan de réparation des 7 scénarios rouges | **Écrit** (2026-12-14) |
 
 ## 5. Code mort & Dettes techniques identifiées
 
 1. **Fiction documentaire** : `docs/adr/0016` + `vibe/cli-rust/AGENTS.md` annoncent `Action -> reduce -> Vec<Effect>` ; aucun `fn reduce`, aucun `enum Action` global dans tout l'historique git. À traiter soit en corrigeant l'ADR, soit en introduisant réellement le reducer (décision non prise).
-2. **7 scénarios client-e2e rouges** (détail : tâche #7). Capture finale = `┌ Todos · 1/3 done ┐` ouvert, le rail attendu est absent ; `SETUP` envoie `\x1b[92;9u` pendant que le tour génère. Désactiver le dock du fork ne corrige pas → cause dans le routage clavier/rail d'upstream v3.2.3, pas dans le dock seul.
+2. **7 scénarios client-e2e rouges** (tâche #7 ; diagnostic et plan complets : `.pi/research/e2e-goldens-repair.md`). Mesuré : échec identique sur le client pré-merge (`b753a6dc`), dock désactivé, et fixtures upstream ; `git diff upstream/main -- vibe/cli-rust` = 13 lignes (hint de reprise). Cause restante : géométrie de la rail (colonne vs footer) et/ou notifications post-setup ignorées.
 3. **Violations de la règle 300 LOC** (upstream) : `app.rs` 1345, `event_handler.rs` 1136, `transcript.rs` 1004, `input.rs` 1004, `server/types.rs` 999, `bin/replay.rs` 687.
 4. **`thiserror` absent** alors que la règle fork l'exige pour les erreurs typées : `anyhow` seul aujourd'hui. À appliquer aux nouveaux modules uniquement, pas de refactor massif.
 5. **`ruff` local (0.17.7) vs pre-commit (0.15.13)** : la règle `context-manager-iterator` sort 10 erreurs sur du code upstream intact ; autorité = pre-commit, ne pas « corriger » sans rebuild du pin.
