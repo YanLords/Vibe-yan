@@ -3,9 +3,10 @@
 ## 🎯 Objectif du Fork
 
 Fork personnel de `mistralai/mistral-vibe` (branche `vibeyan-3.1.5`, base upstream
-**v3.2.1 / 0634fdb8**). Objectifs : CLI invocable en `vibeyan`, téléport de session
-restauré, todo panel docké, et à terme purge du code mort hérité de l'upstream.
-Signature : efficience et minimalisme — tout surplus est un bug.
+**v3.2.3 / 35af0100**, GLM 5.4 inclus). Objectifs : CLI invocable en `vibeyan`,
+téléport de session restauré, todo panel docké, et à terme purge du code mort
+hérité de l'upstream. Signature : efficience et minimalisme — tout surplus est
+un bug.
 
 ## 🛠️ Architecture réelle (4 couches, mesurée le 2026-12-14)
 
@@ -48,14 +49,14 @@ Depuis la racine : `uv run vibeyan`, `uv run vibe-acp`, `uv run vibe-app-server`
 ## 📌 Divergences majeures avec l'Upstream
 
 8 commits d'avance sur `upstream/main` (`git log upstream/main..HEAD`) :
-
 - CLI principal renommé `vibe` → **`vibeyan`** (packaging + docs ; `vibe-acp` et `vibe-app-server` inchangés).
 - **`vibe/core/teleport/`** restauré (git, nuage, orchestrator, télémetrie, ~1,1 k lignes + tests).
 - Todo panel docké à chaque `todo` write ; signatures de commit désactivées par défaut.
 - `vibe/core/vibe_code_project/` étendu (client, picker_service, selection, project_store).
 - Schéma de config élargi (`core/config/vibe_schema.py`), conventions de paths, télémétrie, trusted folders.
+- **Catalogue `opencode-go`** ajouté dans `DEFAULT_MODELS` (24 modèles sur 3 familles API).
 - `tomli-w` déclaré en dépendance runtime ; correctifs CI (zstandard, smoke_binary).
-- Côté Rust, le fork ne touche que **2 fichiers** : `src/event_handler.rs`, `src/session_exit.rs`.
+- Côté Rust, le fork ne touche que **2 fichiers** : `src/event_handler.rs` (dock du panneau todo à chaque todo write), `src/session_exit.rs` (`vibeyan --resume`).
 
 ## 🚨 Invariants à ne pas casser
 

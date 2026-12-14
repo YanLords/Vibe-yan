@@ -4,10 +4,10 @@
 
 ## 1. État du Fork
 
-- **Phase actuelle :** Audit de l'existant terminé (cartographie initiale).
-- **Dernière action :** Création de `agent.md`, `.pi/INDEX.md`, `.pi/changelog.md` ; mesures de taille et vérification de l'historique du reducer.
-- **Prochaine étape logique :** Fiche `.pi/research/vibe-rs-loop.md` (boucle d'événements + canaux bornés) puis `.pi/research/vibe-rs-server-rpc.md` (framing NDJSON, corrélation `pending`).
-- **Base upstream :** v3.2.1 (`0634fdb8`) · branche `vibeyan-3.1.5` · 8 commits d'avance.
+- **Phase actuelle :** Merge upstream **v3.2.3** intégré (commit `2c28da15`) ; 7 scénarios `client-e2e` rouges à réparer (tâche #7).
+- **Dernière action :** Merge de `upstream/main` (`35af0100`) dans `vibeyan-3.1.5`, résolution des 5 conflits, `uv lock`/`sync` (harness `0.1.40`), goldens régénérés, suite Rust verte.
+- **Prochaine étape logique :** `.pi/research/vibe-rs-loop.md`, puis la tâche #7 (dock todo vs routage clavier/rail d'upstream).
+- **Base upstream :** v3.2.3 (`35af0100`) · 8 commits d'avance · sauvegarde pré-merge : branche `backup/pre-3.2.3-vibeyan`.
 
 ## 2. Cartographie des modules (Upstream vs Fork)
 
@@ -57,6 +57,8 @@ Déjà dans `vibe/cli-rust/Cargo.toml` — rien à ajouter pour l'instant.
 | nucleo-matcher / ignore | 0.3 / 0.4 | Conservée | Pickers, index de fichiers |
 | — Blaze, Mocha, Rig, Hyper | — | **Rejetées** | Redondantes : cargo, std, reqwest/tokio, `Cargo.lock` couvrent déjà |
 
+Dépendances Python notables : `mistralai-vibe-harness==0.1.40` (moteur externe, bumpé par v3.2.3), `tomli-w` et `zstandard` (ajouts fork).
+
 ## 4. Analyses & Recherches (`.pi/research/`)
 
 | Fiche | Sujet | État |
@@ -70,7 +72,8 @@ Déjà dans `vibe/cli-rust/Cargo.toml` — rien à ajouter pour l'instant.
 ## 5. Code mort & Dettes techniques identifiées
 
 1. **Fiction documentaire** : `docs/adr/0016` + `vibe/cli-rust/AGENTS.md` annoncent `Action -> reduce -> Vec<Effect>` ; aucun `fn reduce`, aucun `enum Action` global dans tout l'historique git. À traiter soit en corrigeant l'ADR, soit en introduisant réellement le reducer (décision non prise).
-2. **Violations de la règle 300 LOC** (upstream) : `app.rs` 1345, `event_handler.rs` 1136, `transcript.rs` 1004, `input.rs` 1004, `server/types.rs` 999, `bin/replay.rs` 687.
-3. **`thiserror` absent** alors que la règle fork l'exige pour les erreurs typées : `anyhow` seul aujourd'hui. À appliquer aux nouveaux modules uniquement, pas de refactor massif.
-4. **`src/lib.rs`** expose ~160 modules racine sans regroupement : dette de navigation, pas de bug.
-5. Aucun code mort confirmé à ce stade — ne rien supprimer sans fiche de recherche ni test.
+2. **7 scénarios client-e2e rouges** (détail : tâche #7). Capture finale = `┌ Todos · 1/3 done ┐` ouvert, le rail attendu est absent ; `SETUP` envoie `\x1b[92;9u` pendant que le tour génère. Désactiver le dock du fork ne corrige pas → cause dans le routage clavier/rail d'upstream v3.2.3, pas dans le dock seul.
+3. **Violations de la règle 300 LOC** (upstream) : `app.rs` 1345, `event_handler.rs` 1136, `transcript.rs` 1004, `input.rs` 1004, `server/types.rs` 999, `bin/replay.rs` 687.
+4. **`thiserror` absent** alors que la règle fork l'exige pour les erreurs typées : `anyhow` seul aujourd'hui. À appliquer aux nouveaux modules uniquement, pas de refactor massif.
+5. **`ruff` local (0.17.7) vs pre-commit (0.15.13)** : la règle `context-manager-iterator` sort 10 erreurs sur du code upstream intact ; autorité = pre-commit, ne pas « corriger » sans rebuild du pin.
+6. **`src/lib.rs`** expose ~160 modules racine sans regroupement : dette de navigation, pas de bug.
