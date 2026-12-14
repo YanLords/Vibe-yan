@@ -13,6 +13,7 @@ pub use super::pending::Pending;
 use crate::server::Request;
 use crate::server::RpcError;
 
+mod initialized;
 mod replay;
 mod stub;
 mod wire;
@@ -126,6 +127,8 @@ pub struct Client {
     server_pid: AtomicU32,
     /// Server-bound CLI auth mechanism: 0 unset, 1 `api_key`, 2 `oidc`.
     cli_auth_mechanism: AtomicU8,
+    /// The `!` shell's quoting syntax from `initialize`: 0 unnamed, else `ShellSyntax`.
+    shell_syntax: AtomicU8,
 }
 
 /// How to launch the backend; defaults to `uv run --quiet --python
@@ -275,8 +278,7 @@ impl Client {
         self.shutdown_requested.load(Ordering::Relaxed)
     }
 
-    /// Close child stdin after queued frames, so the server sees EOF and exits.
-    /// The writer queue is unbounded, so this never blocks shutdown.
+    /// Close the transport after queued frames: a private server exits, a shared one drops this client.
     pub async fn close_stdin(&self) {
         self.shutdown_requested.store(true, Ordering::Relaxed);
         let _ = self.to_writer.send(None);

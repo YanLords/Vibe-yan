@@ -61,8 +61,8 @@ fn resume_lines_carry_richs_sgr_spans() {
             Some(ORANGE)
         ),
         "\nTotal tokens used this session: input=1,000 output=250 (total=1,250)\n\n\
-         To continue this session, run: \u{1b}[1;38;5;208mvibe --continue\u{1b}[0m\n\
-         Or: \u{1b}[1;38;5;208mvibe --resume efgh5678\u{1b}[0m\n"
+         To continue this session, run: \u{1b}[1;38;5;208mvibeyan --continue\u{1b}[0m\n\
+         Or: \u{1b}[1;38;5;208mvibeyan --resume efgh5678\u{1b}[0m\n"
     );
 }
 
@@ -74,8 +74,8 @@ fn without_color_the_lines_are_plain() {
             None
         ),
         "\nTotal tokens used this session: input=0 output=0 (total=0)\n\n\
-         To continue this session, run: vibe --continue\n\
-         Or: vibe --resume 1234efgh\n"
+         To continue this session, run: vibeyan --continue\n\
+         Or: vibeyan --resume 1234efgh\n"
     );
 }
 
@@ -85,7 +85,7 @@ fn a_short_session_id_stays_whole() {
         Some(&summary(Some("abc"), TokenUsage::default())),
         Some(ORANGE)
     )
-    .ends_with(&format!("Or: {ORANGE}vibe --resume abc{RESET}\n")));
+    .ends_with(&format!("Or: {ORANGE}vibeyan --resume abc{RESET}\n")));
 }
 
 #[test]
