@@ -526,7 +526,9 @@ fn record_todos(app: &mut App, raw: Option<&Value>) {
     let Some(todos) = raw.and_then(todo_tracker::todos_from_entry) else {
         return;
     };
-    if !todos.is_empty() {
+    // Replay renders the shared scenarios, which dock the panel with cmd+\ themselves;
+    // auto-docking there would close it under their feet.
+    if !todos.is_empty() && !crate::utils::is_replaying() {
         app.todo_sidebar.open = true;
     }
     app.todo_tracker.record(todos);

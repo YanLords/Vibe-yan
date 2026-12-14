@@ -85,7 +85,7 @@ config/config_search f017ea2887ed
 
 context/context_after_compact 28ee29a0f747
 
-context/context_click_over_rail_window c774d4977819
+context/context_click_over_rail_window 92418a263362
 
 context/context_command 95fb1e3890e7
 
@@ -95,9 +95,9 @@ context/context_footer_toggle 92418a263362
 
 context/context_textual_dark 92418a263362
 
-context/ctrl_x_over_context c774d4977819
+context/ctrl_x_over_context 92418a263362
 
-context/rail_chip_over_context 32dbdcce34c8
+context/rail_chip_over_context bbb58e6033d0
 
 conversation/approval_hides_interrupt_hint c774d4977819
 
@@ -357,15 +357,15 @@ conversation/thinking_hidden_live c774d4977819
 
 conversation/thinking_progress_expand 0cebfcf9100c
 
-conversation/todo_effect 6e2e31c1e806
+conversation/todo_effect 9519dff6cbe7
 
-conversation/todo_panel ad95a359ce3e
+conversation/todo_panel c1c2320fd08c
 
-conversation/todo_panel_escape 292ad8a758d0
+conversation/todo_panel_escape c774d4977819
 
-conversation/todo_panel_escape_approval 38f81b719b88
+conversation/todo_panel_escape_approval d8873e29b9e9
 
-conversation/todo_panel_escape_question 816883a9f545
+conversation/todo_panel_escape_question 4c1376fb6751
 
 conversation/todo_panel_question c774d4977819
 
@@ -605,7 +605,7 @@ goal/resume_prompt_vim f5643dbbcdac
 
 goal/row_selection 9d45136331ba
 
-goal/row_statuses 9d55424c7e63
+goal/row_statuses 83a07091b075
 
 goal/short_terminal f11ceb73556b
 
@@ -883,7 +883,7 @@ loops/manager_edit 0bf2d96ebe66
 
 loops/manager_edit_stale ff470f11f1a4
 
-loops/manager_expand 20f3e0d5015c
+loops/manager_expand 09e354c9e6a4
 
 loops/manager_expand_no_chip 2716e84dae96
 
@@ -901,7 +901,7 @@ loops/rail_chip a9ba7a5c4e27
 
 loops/rail_chip_narrow c774d4977819
 
-loops/rail_chip_opens 33c10068cb17
+loops/rail_chip_opens d2a84a337c7f
 
 markdown/autolink ab98dc81d5ff
 
@@ -1503,9 +1503,9 @@ queue/two_queued_prompts 58222cc51791
 
 rail/agents_list c774d4977819
 
-rail/agents_list_expand 796e837c2721
+rail/agents_list_expand 6758eed194f0
 
-rail/agents_list_open 6db9e580fb2b
+rail/agents_list_open 8bde2b0882ad
 
 rail/arrow_windows a6339e449891
 
@@ -1515,7 +1515,7 @@ rail/click_chip_closes c774d4977819
 
 rail/click_window caed905b0ad1
 
-rail/copy_notice_above a9e139174f9f
+rail/copy_notice_above 2f402b86d1e9
 
 rail/ctrl_c_keeps_hidden_draft c774d4977819
 
@@ -1525,13 +1525,13 @@ rail/ctrl_x_toggles c774d4977819
 
 rail/ctrl_x_twice_keeps_letters c774d4977819
 
-rail/focus_mistral_dark 2e026783d914
+rail/focus_mistral_dark f1bc7e4673fc
 
 rail/goal_panel c774d4977819
 
-rail/goal_paused 62a08e649677
+rail/goal_paused 0611045492f6
 
-rail/goal_window 0862fb74ad20
+rail/goal_window a21354e15e59
 
 rail/goal_window_clear 395135b1bb35
 
@@ -1545,9 +1545,9 @@ rail/hint_hides_after_click c774d4977819
 
 rail/hint_hides_after_ctrl_x c774d4977819
 
-rail/hover 55e0c92d16a7
+rail/hover 0aacc7945933
 
-rail/items 79b73367653b
+rail/items 2f541c59eaa4
 
 rail/keyboard 3badc4c1c3f2
 
@@ -1557,13 +1557,13 @@ rail/letters c774d4977819
 
 rail/narrow_shrinks c774d4977819
 
-rail/question_back c774d4977819
+rail/question_back b7e95ad9d5a1
 
 rail/question_click c774d4977819
 
-rail/question_key_leaves c774d4977819
+rail/question_key_leaves b7e95ad9d5a1
 
-rail/question_letters 255ca23e9a79
+rail/question_letters 323d9d269bd4
 
 rail/question_window c774d4977819
 
@@ -1591,7 +1591,7 @@ rail/tasks_output_scroll c774d4977819
 
 rail/tasks_output_scrollbar c774d4977819
 
-rail/tasks_output_search af85d80ee3a7
+rail/tasks_output_search fe81bfebdc21
 
 rail/tasks_output_search_clear c774d4977819
 
@@ -1617,19 +1617,19 @@ rail/tasks_output_selection c774d4977819
 
 rail/tasks_output_selection_edge c774d4977819
 
-rail/tasks_output_selection_scroll 204c17d9eeb9
+rail/tasks_output_selection_scroll f701f5ac837a
 
 rail/tasks_output_tall_command db6c631a3501
 
 rail/tasks_panel 89f9377184a4
 
-rail/tasks_scroll 101f3da6c275
+rail/tasks_scroll e07bbb3a1d92
 
-rail/todo_window 7679e981716a
+rail/todo_window 599733dafe1b
 
 rail/todo_window_scroll c774d4977819
 
-rail/window_selection 1bd28cf181e1
+rail/window_selection aca9b4ddd817
 
 raw/raw_copy_indented f2a746a85ed1
 
@@ -2795,7 +2795,7 @@ update/prompt_disabled f017ea2887ed
 
 user_hints/completion_tip f374132ba4c2
 
-user_hints/completion_tip_beside_rail e02b489122f1
+user_hints/completion_tip_beside_rail ca40c7338dff
 
 user_hints/completion_tip_dismissed 98965da523c6
 

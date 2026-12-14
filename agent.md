@@ -56,7 +56,7 @@ Depuis la racine : `uv run vibeyan`, `uv run vibe-acp`, `uv run vibe-app-server`
 - Schéma de config élargi (`core/config/vibe_schema.py`), conventions de paths, télémétrie, trusted folders.
 - **Catalogue `opencode-go`** ajouté dans `DEFAULT_MODELS` (24 modèles sur 3 familles API).
 - `tomli-w` déclaré en dépendance runtime ; correctifs CI (zstandard, smoke_binary).
-- Côté Rust, le fork ne touche que **2 fichiers** : `src/event_handler.rs` (dock du panneau todo à chaque todo write), `src/session_exit.rs` (`vibeyan --resume`).
+- Côté Rust, le fork ne touche que **2 fichiers** : `src/event_handler.rs` (dock du panneau todo à chaque todo write, **inactif sous replay** via `is_replaying()`) et `src/session_exit.rs` (`vibeyan --resume`). `client-e2e/` est identique à upstream.
 
 ## 🚨 Invariants à ne pas casser
 
