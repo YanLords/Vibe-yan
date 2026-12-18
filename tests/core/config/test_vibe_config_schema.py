@@ -338,10 +338,15 @@ def test_built_in_models_carry_the_sourced_values() -> None:
     from vibe.core.config.vibe_schema import (
         DEFAULT_ACTIVE_MODEL_CONFIG,
         DEFAULT_MODELS,
+        MISTRAL_5_MODEL_CONFIGS,
         OPENCODE_GO_MODELS,
     )
 
-    assert DEFAULT_MODELS == [DEFAULT_ACTIVE_MODEL_CONFIG, *OPENCODE_GO_MODELS]
+    assert DEFAULT_MODELS == [
+        DEFAULT_ACTIVE_MODEL_CONFIG,
+        *MISTRAL_5_MODEL_CONFIGS,
+        *OPENCODE_GO_MODELS,
+    ]
     large = DEFAULT_ACTIVE_MODEL_CONFIG
     assert (large.name, large.alias) == ("mistral-large-4-0", "mistral-large-4-0")
     assert large.display_name == "Mistral Large 4"
@@ -356,6 +361,25 @@ def test_built_in_models_carry_the_sourced_values() -> None:
     assert large.max_context_length == 1048576
     assert large.auto_compact_threshold == 400000
     assert large.supports_images is True
+
+
+def test_fork_mistral_5_models_are_built_in() -> None:
+    from vibe.core.config.vibe_schema import DEFAULT_MODELS
+
+    by_alias = {model.alias: model for model in DEFAULT_MODELS}
+    for alias, display in (
+        ("mistral-5-flash", "Mistral 5 Flash"),
+        ("mistral-5-nano", "Mistral 5 Nano"),
+    ):
+        model = by_alias[alias]
+        assert model.name == alias
+        assert model.provider == "mistral"
+        assert model.display_name == display
+        assert model.thinking == "medium"
+        assert list(model.thinking_levels) == ["low", "medium", "high"]
+        assert model.supports_images is True
+        assert model.input_price == model.output_price == 0.0
+        assert model.max_context_length is None
 
 
 def test_a_pin_on_the_removed_medium_3_5_runs_large_4_with_a_notice() -> None:

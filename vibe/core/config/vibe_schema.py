@@ -370,7 +370,35 @@ DEFAULT_ACTIVE_MODEL_CONFIG = ModelConfig(
     auto_compact_threshold=400000,
 )
 
-DEFAULT_MODELS = [DEFAULT_ACTIVE_MODEL_CONFIG, *OPENCODE_GO_MODELS]
+# [Fork] Mistral 5 Flash and Nano: built-in picks of the fork, next to the
+# upstream default. No price or window is assumed: the model catalog or the
+# known-model table supplies them when it knows the model.
+MISTRAL_5_MODEL_CONFIGS = [
+    ModelConfig(
+        name="mistral-5-flash",
+        provider="mistral",
+        alias="mistral-5-flash",
+        display_name="Mistral 5 Flash",
+        thinking="medium",
+        supports_images=True,
+        thinking_levels=["low", "medium", "high"],
+    ),
+    ModelConfig(
+        name="mistral-5-nano",
+        provider="mistral",
+        alias="mistral-5-nano",
+        display_name="Mistral 5 Nano",
+        thinking="medium",
+        supports_images=True,
+        thinking_levels=["low", "medium", "high"],
+    ),
+]
+
+DEFAULT_MODELS = [
+    DEFAULT_ACTIVE_MODEL_CONFIG,
+    *MISTRAL_5_MODEL_CONFIGS,
+    *OPENCODE_GO_MODELS,
+]
 
 # Sentinel ``active_model`` value meaning "not pinned": the config resolves it to
 # the default model (see ``get_active_model``). Kept distinct from pinning the
