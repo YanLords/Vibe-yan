@@ -70,7 +70,7 @@ if [[ -z "$QUALIFICATION" ]]; then
     uv venv --python "/opt/python/cp$version-cp$version/bin/python" "$environment"
     UV_CACHE_DIR="$tools/cache-$version" uv pip install --python "$environment/bin/python" --only-binary :all: "${wheels[0]}"
     "$environment/bin/python" scripts/ci/validate-combined-wheel.py
-    "$environment/bin/vibe" --version
+    "$environment/bin/vibeyan" --version
   done
 else
   cp "$tools/bin/uv" /qualification/uv

@@ -215,7 +215,7 @@ jobs:
           uv venv --python 3.12 "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "$RUNNER_TEMP"/wheel/*.whl
           "$RUNNER_TEMP/smoke/bin/python" scripts/ci/validate-combined-wheel.py
-          "$RUNNER_TEMP/smoke/bin/vibe" --version
+          "$RUNNER_TEMP/smoke/bin/vibeyan" --version
 
   release-pypi:
     name: Release to PyPI
