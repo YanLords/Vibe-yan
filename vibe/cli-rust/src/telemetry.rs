@@ -348,6 +348,10 @@ pub mod event {
     pub const SLASH_COMMAND_USED: &str = "vibe.slash_command_used";
     pub const MODEL_SELECTION_OPENED: &str = "vibe.model_selection.opened";
     pub const MODEL_SELECTION_SELECTED: &str = "vibe.model_selection.selected";
+    /// `/model` listed plan-locked models with the upgrade link; Desktop sends the same names.
+    pub const UPSELL_RENDERED: &str = "vibe.upsell.rendered";
+    /// Enter opened, or `c` copied, the upgrade link of a locked model.
+    pub const UPSELL_CTA_CLICKED: &str = "vibe.upsell.cta_clicked";
     pub const API_KEY_OPENED: &str = "vibe.api_key.opened";
     pub const API_KEY_DONE: &str = "vibe.api_key.done";
     pub const AT_MENTION_INSERTED: &str = "vibe.at_mention_inserted";
@@ -389,6 +393,10 @@ pub mod event {
     pub const OIDC_MIGRATION_PROMPT_ACTION: &str = "vibe.oidc_migration.prompt_action";
     /// End-to-end outcome of an accepted OIDC soft-migration attempt and local API key removal state.
     pub const OIDC_MIGRATION_OUTCOME: &str = "vibe.oidc_migration.outcome";
+    /// Interactive 401 -> OIDC sign-in recovery prompt was shown.
+    pub const OIDC_RECOVERY_PROMPT_SHOWN: &str = "vibe.oidc_recovery.prompt_shown";
+    /// End-to-end outcome of a 401 -> OIDC sign-in recovery prompt.
+    pub const OIDC_RECOVERY_OUTCOME: &str = "vibe.oidc_recovery.outcome";
     /// A `/skills` change answered, success or error, as are the four after it.
     pub const SKILL_IMPORTED: &str = "vibe.skill.imported";
     pub const SKILL_UPDATED: &str = "vibe.skill.updated";

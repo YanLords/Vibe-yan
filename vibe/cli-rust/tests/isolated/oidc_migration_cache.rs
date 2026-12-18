@@ -5,11 +5,11 @@ use std::sync::Arc;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::json;
 use tokio::sync::mpsc;
-use vibe_rs::app::App;
+use vibe_rs::app::{App, Severity};
 use vibe_rs::event_loop;
 use vibe_rs::oidc_migration::{self, cache, Event, Phase, SignInView};
 use vibe_rs::server::{CliAuthMechanism, Client};
-use vibe_rs::setup::auth::sign_in_flow::SignInEvent;
+use vibe_rs::setup::auth::sign_in_flow::{SignInEvent, StoredApiKeyRemoval};
 use vibe_rs::telemetry::{self, TelemetryEvent};
 
 fn isolated_home() -> tempfile::TempDir {
@@ -48,6 +48,7 @@ fn later_and_esc_write_7_day_cooldown_preserving_other_cache_sections() {
     let event = rx.try_recv().expect("later telemetry emitted");
     assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_PROMPT_ACTION);
     assert_eq!(event.properties.get("action"), Some(&json!("later")));
+    assert_eq!(event.properties.get("mode"), Some(&json!("soft")));
 
     let raw = std::fs::read_to_string(&cache_path).unwrap();
     assert!(raw.contains("[update_cache]"));
@@ -120,6 +121,8 @@ fn failed_and_cancelled_sign_in_leave_api_key_mechanism_intact_and_record_cooldo
             generation: 1,
             event: SignInEvent::Failed {
                 message: "access denied".into(),
+                error_type: Some("oidc_error".into()),
+                error_reason: Some("access_denied".into()),
             },
         },
     );
@@ -133,6 +136,15 @@ fn failed_and_cancelled_sign_in_leave_api_key_mechanism_intact_and_record_cooldo
         event.properties.get("api_key_removal"),
         Some(&json!("skipped"))
     );
+    assert_eq!(
+        event.properties.get("error_type"),
+        Some(&json!("oidc_error"))
+    );
+    assert_eq!(
+        event.properties.get("error_reason"),
+        Some(&json!("access_denied"))
+    );
+    assert_eq!(event.properties.get("mode"), Some(&json!("soft")));
 }
 
 #[test]
@@ -177,6 +189,8 @@ fn late_oidc_completion_after_cancel_still_rebinds_client_mechanism() {
         cancel_event.properties.get("api_key_removal"),
         Some(&json!("skipped"))
     );
+    assert!(!cancel_event.properties.contains_key("error_type"));
+    assert!(!cancel_event.properties.contains_key("error_reason"));
 
     // Late OidcCompleted for the same generation still rebinds the client so it matches the server.
     oidc_migration::apply_event(
@@ -188,8 +202,111 @@ fn late_oidc_completion_after_cancel_still_rebinds_client_mechanism() {
                 cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                 stored_api_key_removal: None,
                 shell_api_key_preserved: false,
+                storage_notice: None,
             },
         },
     );
     assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::Oidc));
+}
+
+#[test]
+fn account_mismatch_rollback_stays_on_api_key_records_cooldown_and_warns() {
+    let _home = isolated_home();
+    let client = Arc::new(Client::stub());
+    client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
+    let (mut app, mut rx) = app_with_telemetry();
+    app.oidc_migration.open = true;
+    app.oidc_migration.generation = 5;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 5,
+            event: SignInEvent::OidcCompleted {
+                cli_auth_mechanism: Some(CliAuthMechanism::ApiKey),
+                stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
+                shell_api_key_preserved: false,
+                storage_notice: None,
+            },
+        },
+    );
+
+    assert!(!app.oidc_migration.open);
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+    assert!(cache::is_suppressed(vibe_rs::utils::now_unix()));
+
+    let event = rx
+        .try_recv()
+        .expect("rolled_back outcome telemetry emitted");
+    assert_eq!(event.name, telemetry::event::OIDC_MIGRATION_OUTCOME);
+    assert_eq!(event.properties.get("outcome"), Some(&json!("rolled_back")));
+    assert_eq!(
+        event.properties.get("api_key_removal"),
+        Some(&json!("account_mismatch"))
+    );
+
+    let last_id = app
+        .view
+        .transcript
+        .entry_count()
+        .checked_sub(1)
+        .and_then(|i| app.view.transcript.entry(i))
+        .expect("warning entry")
+        .id
+        .to_owned();
+    let text = app
+        .view
+        .transcript
+        .entry_raw(&last_id)
+        .expect("raw entry")
+        .to_string();
+    assert!(
+        text.contains("different organization") && text.contains("existing API key"),
+        "expected rollback message in {text}"
+    );
+
+    let notice = app.overlays.notice.as_ref().expect("inline warning notice");
+    assert_eq!(notice.severity, Severity::Warning);
+    assert_eq!(
+        notice.text,
+        "Kept your existing API key (different organization)"
+    );
+}
+
+#[test]
+fn late_account_mismatch_rollback_after_cancel_keeps_api_key() {
+    let _home = isolated_home();
+    let client = Arc::new(Client::stub());
+    client.set_cli_auth_mechanism(CliAuthMechanism::ApiKey);
+    let (mut app, mut rx) = app_with_telemetry();
+    app.oidc_migration.open = true;
+    app.oidc_migration.generation = 8;
+    app.oidc_migration.phase = Phase::SigningIn(SignInView::default());
+
+    oidc_migration::handle_key(
+        &mut app,
+        &client,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+    let _ = rx.try_recv().expect("cancelled outcome");
+
+    oidc_migration::apply_event(
+        &mut app,
+        &client,
+        Event {
+            generation: 8,
+            event: SignInEvent::OidcCompleted {
+                cli_auth_mechanism: Some(CliAuthMechanism::ApiKey),
+                stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
+                shell_api_key_preserved: false,
+                storage_notice: None,
+            },
+        },
+    );
+    assert_eq!(client.cli_auth_mechanism(), Some(CliAuthMechanism::ApiKey));
+    assert!(cache::is_suppressed(vibe_rs::utils::now_unix()));
+    let event = rx.try_recv().expect("rolled_back outcome");
+    assert_eq!(event.properties.get("outcome"), Some(&json!("rolled_back")));
 }

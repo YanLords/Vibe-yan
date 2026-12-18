@@ -303,6 +303,16 @@ def test_outside_workdir_denied_reads_the_global_and_per_tool_policies(
     assert outside_workdir_denied(VibeConfigSchema.model_validate(config)) is expected
 
 
+def test_the_resident_session_cap_defaults_to_16_and_zero_turns_it_off() -> None:
+    assert VibeConfigSchema().max_resident_sessions == 16
+    assert VibeConfigSchema(max_resident_sessions=0).max_resident_sessions == 0
+    with pytest.raises(ValidationError):
+        VibeConfigSchema(max_resident_sessions=-1)
+    assert "applies when a session is next opened or used" in (
+        VibeConfigSchema.model_fields["max_resident_sessions"].description or ""
+    )
+
+
 def test_subagent_limits_default_to_32() -> None:
     config = VibeConfigSchema()
     assert config.max_subagents == 32
@@ -1383,22 +1393,27 @@ def test_the_vibebot_local_tools_are_exposed_only_by_the_users_own_config(
         ("agent-profile", False),
         ("overrides", False),
         ("environment", False),
-        ("growthbook", False),
+        ("growthbook", True),
     ],
 )
-def test_only_the_users_or_the_orgs_config_sets_the_shared_app_server(
-    layer: str, kept: bool
+@pytest.mark.parametrize(
+    "key", ["experimental_shared_app_server", "experimental_enable_sandbox"]
+)
+def test_only_the_users_or_the_orgs_config_or_growthbook_sets_a_user_only_key(
+    layer: str, kept: bool, key: str
 ) -> None:
-    """Which process serves every CLI cannot follow a folder, a session or
-    one launch's environment.
+    """Which process serves every CLI, or whether shell commands run sandboxed
+    and auto-approved, cannot follow a folder, a session or one launch's
+    environment. GrowthBook's rollout is per account, like the user's config,
+    and sits below it.
     """
     layers = VibeConfigSchema.prepare_layers([
-        (layer, {"experimental_shared_app_server": True, "theme": "ansi-dark"})
+        (layer, {key: True, "theme": "ansi-dark"})
     ])
 
     expected: dict[str, object] = {"theme": "ansi-dark"}
     if kept:
-        expected["experimental_shared_app_server"] = True
+        expected[key] = True
     assert [data for _, data in layers] == [expected]
 
 
@@ -1681,18 +1696,18 @@ async def test_a_rebuild_that_drops_the_active_models_provider_falls_back() -> N
     from vibe.core.config.layers.default import DefaultConfigLayer
     from vibe.core.config.layers.overrides import OverridesLayer
 
-    model = '[[models]]\nalias = "opus"\nname = "azure_ai/opus"\nprovider = "gw"\n'
+    model = '[[models]]\nalias = "glm-5.3"\nname = "glm-5.3"\nprovider = "gw"\n'
     admin = AdminConfigLayer()
     admin.load_managed_toml(
         f'[[providers]]\nname = "gw"\napi_base = "https://gw.example.com"\n{model}'
     )
-    overrides = OverridesLayer(data={"active_model": "opus"})
+    overrides = OverridesLayer(data={"active_model": "glm-5.3"})
     orchestrator = await ConfigOrchestrator.create(
         schema=VibeConfigSchema,
         layers=[DefaultConfigLayer(schema=VibeConfigSchema), overrides, admin],
         default_layer_resolver=lambda: overrides,
     )
-    assert orchestrator.config.get_active_model().alias == "opus"
+    assert orchestrator.config.get_active_model().alias == "glm-5.3"
 
     # The refreshed admin config no longer defines the provider.
     admin.load_managed_toml(model)
@@ -1700,8 +1715,8 @@ async def test_a_rebuild_that_drops_the_active_models_provider_falls_back() -> N
 
     assert orchestrator.config.get_active_model().alias == "mistral-large-4-0"
     assert orchestrator.config.missing_model_warnings == (
-        "Model 'opus' left out: provider 'gw' is not configured",
-        "Model 'opus' is not available: provider 'gw' is not configured — "
+        "Model 'glm-5.3' left out: provider 'gw' is not configured",
+        "Model 'glm-5.3' is not available: provider 'gw' is not configured — "
         "running 'Mistral Large 4'. Pick another model to stop this notice.",
     )
 

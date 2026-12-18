@@ -6,7 +6,7 @@ use tokio::sync::mpsc;
 
 use super::clear::clear_history;
 use super::simple::{
-    add_text, copy_last_agent_message, help_text, read_log, reload_config, rename_session, whoami,
+    add_text, copy_last_agent_message, help_text, read_log, reload_config, rename_session,
     DATA_RETENTION_MESSAGE,
 };
 use super::stress;
@@ -54,12 +54,13 @@ pub(super) fn run_command(
         "/trusted-folders" => crate::trusted_folders::show(app, client),
         "/hooks" => crate::hooks::show(app, client),
         "/context" => crate::context_app::open(app, client),
+        "/btw" => crate::side_question::command(app, client, command_args(value)),
         "/reload-plugins" => crate::plugins::reload(app, client),
         "/skills" => crate::skills_browser::show(app, client),
         "/agent" => super::agent::command(app, client, command_args(value)),
         "/help" => add_text(app, &help_text(app)),
         "/clear" | "/new" | "/clean" => clear_history(app, client, value),
-        "/compact" => super::compact::start_compact(app, client, value),
+        "/compact" => super::compact::start_compact(app, client, value, false),
         "/copy" => copy_last_agent_message(app),
         "/find" => crate::transcript_search::command(app, command_args(value)),
         "/raw" => super::raw::command(app, command_args(value)),
@@ -80,7 +81,9 @@ pub(super) fn run_command(
             let args = command_args(value);
             super::retry::start_retry(app, client, args);
         }
-        "/whoami" => whoami(app, client),
+        "/whoami" => super::whoami::run(app, client),
+        "/org" | "/workspace" => crate::org_picker::open(app, client),
+        "/usage" => crate::usage_app::open(app, client),
         "/data-retention" => add_text(app, DATA_RETENTION_MESSAGE),
         "/stress" => {
             let args = command_args(value);

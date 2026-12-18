@@ -109,6 +109,15 @@ _NO_SDK_RETRIES = RetryConfig(
 )
 
 
+def _sampling(route: LocalModelRoute) -> dict[str, float]:
+    """The temperature and top_p to send; none to a model that picks its own."""
+    if route.picks_own_sampling:
+        return {}
+    if route.top_p is None:
+        return {"temperature": route.temperature}
+    return {"temperature": route.temperature, "top_p": route.top_p}
+
+
 async def execute_mistral_completion(
     messages: list[RustMessage],
     tools: Sequence[RustToolDefinition],
@@ -197,17 +206,12 @@ async def execute_mistral_completion(
         kwargs: dict[str, Any] = {
             "model": route.model,
             "messages": sdk_messages,
-            "temperature": route.temperature,
+            **_sampling(route),
         }
         if (thinking := route.reasoning_setting(WireFormat.MISTRAL)) is not None:
             kwargs["reasoning_effort"] = reasoning_wire_value(
                 WireFormat.MISTRAL, thinking
             )
-        # Mistral rejects any top_p but 1 alongside greedy sampling, and some models
-        # default below 1 when it is omitted (mistral-large-4 with reasoning), so a
-        # greedy request always sends 1.
-        if (top_p := 1.0 if route.temperature == 0 else route.top_p) is not None:
-            kwargs["top_p"] = top_p
         if (max_tokens := config.output_token_cap(route)) is not None:
             kwargs["max_tokens"] = max_tokens
         if metadata:
@@ -267,6 +271,7 @@ async def execute_mistral_completion(
             return await call_with_retries(
                 stream_once,
                 max_elapsed_time_s=config.retry_max_elapsed_time_s,
+                max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
                 notices=notices,
                 completion_budget=config.completion_budget,
                 pricing=route.pricing,
@@ -289,6 +294,7 @@ async def execute_mistral_completion(
         return await call_with_retries(
             complete_once,
             max_elapsed_time_s=config.retry_max_elapsed_time_s,
+            max_time_with_sleep_s=config.retry_max_time_with_sleep_s,
             notices=notices,
             completion_budget=config.completion_budget,
             pricing=route.pricing,

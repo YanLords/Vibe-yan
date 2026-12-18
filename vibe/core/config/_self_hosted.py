@@ -5,7 +5,11 @@ from urllib.parse import urlsplit
 
 from pydantic import HttpUrl, TypeAdapter, ValidationError
 
-from vibe.core.config._defaults import PUBLIC_REGIONAL_MISTRAL_API_HOSTS
+from vibe.core.config._defaults import (
+    DEFAULT_MISTRAL_SERVER_URL,
+    PUBLIC_REGIONAL_MISTRAL_API_HOSTS,
+)
+from vibe.core.config._external_monitoring import is_external_monitoring_disabled
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
@@ -13,6 +17,10 @@ if TYPE_CHECKING:
 
 _MISTRAL_DOMAIN = "mistral.ai"
 _HTTP_URL_ADAPTER = TypeAdapter(HttpUrl)
+_PUBLIC_API_HOSTS = frozenset({
+    urlsplit(DEFAULT_MISTRAL_SERVER_URL).netloc,
+    *PUBLIC_REGIONAL_MISTRAL_API_HOSTS,
+})
 
 
 def normalize_origin(value: str) -> str:
@@ -73,6 +81,19 @@ def is_mistral_host(url: str) -> bool:
     return _self_hosted_host(url) is None
 
 
+def is_public_mistral_api(api_base: str) -> bool:
+    """Whether *api_base* is Mistral's public API over HTTPS:
+    ``api.mistral.ai`` or a public regional host. A self-hosted server, a
+    private cloud one, and the server a sign-in moved a session to are not.
+    """
+    try:
+        parts = urlsplit(api_base.strip())
+    except ValueError:
+        return False
+    netloc = parts.netloc.lower().removesuffix(":443")
+    return parts.scheme == "https" and netloc in _PUBLIC_API_HOSTS
+
+
 def _self_hosted_host(api_base: str) -> str | None:
     try:
         host = urlsplit(api_base.strip()).hostname
@@ -87,11 +108,13 @@ def _self_hosted_host(api_base: str) -> str | None:
 
 
 def experiments_allowed(config: VibeConfigSchema) -> bool:
-    """Whether *config* lets Vibe ask GrowthBook: telemetry and the A/B opt-in
-    are on, and the deployment is not self-hosted.
+    """Whether *config* lets Vibe ask GrowthBook: external monitoring is not
+    disabled by the host, telemetry and the A/B opt-in are on, and the
+    deployment is not self-hosted.
     """
     return (
-        config.enable_telemetry
+        not is_external_monitoring_disabled()
+        and config.enable_telemetry
         and config.experiments.enable
         and self_hosted_host(config) is None
     )
@@ -99,7 +122,11 @@ def experiments_allowed(config: VibeConfigSchema) -> bool:
 
 def crash_reports_allowed(config: VibeConfigSchema) -> bool:
     """Whether *config* lets Vibe send crash reports to Mistral's Sentry."""
-    return config.enable_telemetry and self_hosted_host(config) is None
+    return (
+        not is_external_monitoring_disabled()
+        and config.enable_telemetry
+        and self_hosted_host(config) is None
+    )
 
 
 def log_self_hosted_services(config: VibeConfigSchema) -> None:

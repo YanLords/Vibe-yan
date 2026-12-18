@@ -1,6 +1,7 @@
 //! Input-event routing: terminal events in, one bounded outcome out, and
 //! the key dispatch across every open surface.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, MouseEventKind};
@@ -23,15 +24,35 @@ pub(crate) enum InputOutcome {
 /// Per-loop drawing state shared across the select arms (the wizard flow's, too).
 pub(crate) struct LoopState {
     pub(crate) redraw_pending: bool,
-    /// The input a pointer burst stopped at, handled before any newer input.
-    pub(crate) deferred_input: Option<Event>,
+    /// Input handled before any newer input, oldest first: what the terminal sent before the
+    /// loop existed, then the input a pointer burst stopped at.
+    pub(crate) deferred_input: VecDeque<Event>,
 }
 
 impl LoopState {
     pub(crate) fn new() -> Self {
         Self {
             redraw_pending: false,
-            deferred_input: None,
+            deferred_input: VecDeque::new(),
+        }
+    }
+
+    /// Queue input the terminal sent before this loop ran, ahead of the deferred input.
+    pub(crate) fn take_held(&mut self, held: &mut Vec<Event>) {
+        for event in held.drain(..).rev() {
+            self.deferred_input.push_front(event);
+        }
+    }
+
+    /// Hand the input not handled yet back for the next loop, oldest first.
+    pub(crate) fn hand_back(&mut self, held: &mut Vec<Event>) {
+        held.extend(self.deferred_input.drain(..));
+    }
+
+    /// Drop the input not handled yet; a replay still counts its fences.
+    pub(crate) fn drop_deferred(&mut self) {
+        for event in self.deferred_input.drain(..) {
+            crate::replay_fence::observe(&event);
         }
     }
 
@@ -53,12 +74,12 @@ impl LoopState {
 /// Queued reports one pointer burst may fold into a single frame.
 const MAX_POINTER_BATCH: usize = 64;
 
-/// The next input: the one a pointer burst stopped at, else the terminal's next event.
+/// The next input: the oldest deferred one, else the terminal's next event.
 pub(super) async fn next_input(
     input: &mut mpsc::Receiver<Event>,
-    deferred: &mut Option<Event>,
+    deferred: &mut VecDeque<Event>,
 ) -> Option<Event> {
-    match deferred.take() {
+    match deferred.pop_front() {
         Some(event) => Some(event),
         None => input.recv().await,
     }
@@ -95,13 +116,17 @@ pub(super) fn handle_input_batch(
     }
 }
 
-/// The next queued pointer report of a burst; any other queued input is deferred instead.
-fn burst_next(input: &mut mpsc::Receiver<Event>, deferred: &mut Option<Event>) -> Option<Event> {
-    let next = input.try_recv().ok()?;
+/// The next queued pointer report of a burst, deferred input first; any other input stays
+/// deferred, at the front.
+fn burst_next(input: &mut mpsc::Receiver<Event>, deferred: &mut VecDeque<Event>) -> Option<Event> {
+    let next = match deferred.pop_front() {
+        Some(event) => event,
+        None => input.try_recv().ok()?,
+    };
     if is_pointer_burst(&next) {
         return Some(next);
     }
-    *deferred = Some(next);
+    deferred.push_front(next);
     None
 }
 
@@ -155,15 +180,6 @@ fn handle_input_event(
                 crate::code_preview::telemetry::closed(app, close);
                 return InputOutcome::Redraw { reset_blink: false };
             }
-            let copying_tip = app
-                .selection
-                .region
-                .as_ref()
-                .is_some_and(|sel| sel.owner == crate::selection::RegionId::Loading)
-                && input::is_copy_key(&key);
-            if !copying_tip {
-                app.user_hints.dismiss_completion();
-            }
             let exit = dispatch_key(app, client, config_tx, key, vim_pending);
             // Typing into the composer dismisses a working tip for the rest of the turn.
             if !app.chat_input.input.is_empty() {
@@ -188,7 +204,6 @@ fn handle_input_event(
         Some(Event::Paste(text)) => {
             drop_box_selection(app);
             crate::ui::notice::answered(app);
-            app.user_hints.dismiss_completion();
             super::paste::route(app, client, text);
             if !app.chat_input.input.is_empty() {
                 app.user_hints.dismiss_active();
@@ -241,7 +256,7 @@ pub(crate) fn dispatch_key(
     client: &Arc<Client>,
     config_tx: &mpsc::Sender<config::Loaded>,
     key: crossterm::event::KeyEvent,
-    vim_pending: Option<char>,
+    vim_pending: Option<crate::vim::Pending>,
 ) -> bool {
     // Any key answers a refusal, whichever surface has focus.
     crate::ui::notice::answered(app);
@@ -262,12 +277,11 @@ pub(crate) fn dispatch_key(
     if crate::rail::nav_key(app, client, &key) {
         return false;
     }
-    let esc = key.code == KeyCode::Esc;
     match app.focus() {
-        // Handled above, before the priority keys.
-        Focus::Trust => {}
+        Focus::Trust => {} // Handled above, before the priority keys.
         // A docked plan panel closes before Esc rejects the tool or question the turn waits on.
-        Focus::Approval | Focus::Question if esc && app.todo_sidebar.close() => {}
+        Focus::Approval | Focus::Question
+            if key.code == KeyCode::Esc && app.todo_sidebar.close() => {}
         Focus::Approval => crate::approval::handle_key(app, client, key),
         Focus::Question => crate::question_input::handle_key(app, client, key),
         Focus::Config => config::handle_key(app, client, config_tx, key),
@@ -283,8 +297,13 @@ pub(crate) fn dispatch_key(
         Focus::Hooks => crate::hooks::handle_key(app, client, key),
         Focus::Skills => crate::skills_browser::handle_key(app, client, key),
         Focus::ContextApp => crate::context_app::handle_key(app, key),
+        Focus::UsageApp => crate::usage_app::handle_key(app, key),
         Focus::McpOAuth => input::handle_mcp_oauth_key(app, client, key),
         Focus::ConnectorAuth => input::handle_connector_auth_key(app, client, key),
+        Focus::OidcRecovery if crate::oidc_recovery::dismiss_for_typing(app, &key) => {
+            return dispatch_key(app, client, config_tx, key, vim_pending);
+        }
+        Focus::OidcRecovery => crate::oidc_recovery::handle_key(app, client, key),
         Focus::OidcMigration if crate::oidc_migration::dismiss_for_typing(app, &key) => {
             return dispatch_key(app, client, config_tx, key, vim_pending);
         }
@@ -293,6 +312,7 @@ pub(crate) fn dispatch_key(
         Focus::ProviderKey => crate::provider_key::handle_key(app, client, key),
         Focus::ThemePicker => input::handle_theme_key(app, client, key),
         Focus::ModelPicker => input::handle_model_key(app, client, key),
+        Focus::OrgPicker => crate::org_picker::handle_key(app, client, key),
         Focus::LogLevelPicker => input::handle_log_level_key(app, client, key),
         Focus::ThinkingPicker => input::handle_thinking_key(app, client, key),
         Focus::ModePicker => crate::mode_picker::handle_key(app, client, key),
@@ -303,7 +323,7 @@ pub(crate) fn dispatch_key(
         Focus::Rail if crate::rail::handle_key(app, client, &key) => {}
         // Over a question, the key that left the rail answers it; an approval takes only a key pressed on it.
         Focus::Rail if app.focus() == Focus::Question => {
-            return dispatch_key(app, client, config_tx, key, vim_pending);
+            return dispatch_key(app, client, config_tx, key, vim_pending)
         }
         Focus::Rail if app.focus() == Focus::Approval => {}
         Focus::Composer if crate::sessions_page::left_opens(app, &key, vim_pending) => {

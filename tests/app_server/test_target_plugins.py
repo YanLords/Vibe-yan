@@ -75,7 +75,9 @@ def _binding(
     lock: PluginLockV1, skills: dict[str, tuple[str, str]] | None = None
 ) -> SimpleNamespace:
     resolved = {
-        n: SimpleNamespace(name=n, description=d, skill_path=Path(p))
+        n: SimpleNamespace(
+            name=n, description=d, skill_path=Path(p), model_invocable=True, metadata={}
+        )
         for n, (d, p) in (skills or {}).items()
     }
     return SimpleNamespace(
@@ -558,6 +560,10 @@ async def test_session_api_commands_write_plugins_coerces_target_models() -> Non
     assert updated[0].builtins.skills is True
     assert isinstance(updated[0].skills[0], LocalSkill)
     assert isinstance(updated[0].subagents["qa:r"], LocalSubagentConfig)
+
+    await commands.write_plugins(lambda _cur: ([], None, {}))
+    assert updated[-1].skills == []
+    assert updated[-1].builtins.skills is True
 
 
 @pytest.mark.asyncio

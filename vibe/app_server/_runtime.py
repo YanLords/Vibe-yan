@@ -52,6 +52,15 @@ from vibe.app_server._cached_layers import (
     oidc_tenant_unresolved,
     org_config_key,
 )
+from vibe.app_server._client_hooks import (
+    DISABLE_CLIENT_HOOKS_ENV_VAR,
+    ClientHookOutcomeSink,
+    ClientHookRunner,
+    ClientHooks,
+    client_hooks_disabled,
+    compile_client_hooks,
+    with_outcome_recorder,
+)
 from vibe.app_server._client_provided_tools import (
     ClientToolCall,
     ClientToolCaller,
@@ -66,8 +75,17 @@ from vibe.app_server._client_provided_tools import (
     ClientTools,
 )
 from vibe.app_server._connection_credentials import ConnectionCredentials
-from vibe.app_server._connection_protocol import AgentPlugin, ClientToolDefinitionParams
-from vibe.app_server._credential_selection import DesktopCredentialUnavailable
+from vibe.app_server._connection_protocol import (
+    AgentPlugin,
+    ClientHookDefinitionParams,
+    ClientToolDefinitionParams,
+)
+from vibe.app_server._credential_selection import (
+    MISTRAL_API_KEY_ENV,
+    DesktopCredentialUnavailable,
+    _uses_extension_oidc,
+)
+from vibe.app_server._hook_process import HookProcess
 from vibe.app_server._host import HostRequestHandler
 from vibe.app_server._host_hooks import (
     SESSION_START_CONTEXT_BINDING_ID,
@@ -80,8 +98,13 @@ from vibe.app_server._host_hooks import (
 )
 from vibe.app_server._ignored_tool_settings import ignored_tool_settings
 from vibe.app_server._imports import build_local_imports_service
-from vibe.app_server._launch_context import client_launch_context
+from vibe.app_server._launch_context import (
+    client_launch_context,
+    desktop_mcp_client_info,
+)
 from vibe.app_server._legacy_import import LegacySessionStore
+from vibe.app_server._local_client_hooks import merge_client_hooks
+from vibe.app_server._pr_attach import pull_request_list_tools_offered
 from vibe.app_server._pr_auto_fix import pull_request_tools_offered
 from vibe.app_server._projection import (
     project_config_view,
@@ -109,7 +132,7 @@ from vibe.app_server._session_backend_services import SessionBackendServices
 from vibe.app_server._session_config_cache import (
     BuiltSessionConfig,
     SessionConfigKey,
-    api_key_principal_for_credentials,
+    principal_for_credentials,
     session_config_inputs,
 )
 from vibe.app_server._session_model import active_model_is_pinned
@@ -181,14 +204,16 @@ from vibe.core.config.admin_config import AdminConfigApplyResult, AdminConfigOut
 from vibe.core.config.builder import InvalidConfigError
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.config.layers.admin import defines_provider, enforced_keys
+from vibe.core.config.layers.managed import local_managed_layer
 from vibe.core.config.orchestrator import ConfigOrchestrator
 from vibe.core.config.shell_timeouts import shell_max_timeout, shell_timeout_seconds
 from vibe.core.git.worktree import ManagedWorktree
-from vibe.core.hooks.config import load_hooks_file, load_hooks_from_fs
+from vibe.core.hooks.config import load_hooks_from_fs
 from vibe.core.hooks.models import (
     HOST_HOOK_TYPES,
     HookConfig,
     HookConfigResult,
+    HookFileScope,
     HookProtocol,
     HookSource,
     HookType,
@@ -200,6 +225,7 @@ from vibe.core.llm.utility_completion import (
     select_utility_model,
 )
 from vibe.core.llm.utility_credentials import UtilityCredentials
+from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.platform_auth import (
     ApiKeyPlatformCredentialProvider,
     CachedPrincipal,
@@ -219,6 +245,7 @@ from vibe.core.system_prompt import (
 )
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.tools.manager import ToolManager
+from vibe.core.tools.mcp.stdio_defaults import MCPStdioDefaults, mcp_stdio_defaults
 from vibe.core.tools.models import ToolPermission
 from vibe.core.tools.permissions import PermissionStore
 from vibe.core.utils.matching import name_matches, non_blank_patterns
@@ -427,21 +454,34 @@ start of every reply that continues an unfinished plan, write the list again, \
 in a response of its own, before you continue.
 """
 
+_PROCESS_END_WAKE_INSTRUCTIONS = (
+    "## Background process wake-ups\n\n"
+    "In this session, a background process that completes or fails wakes you"
+    " with its result in a new turn. So do not call `wait` for a background"
+    " process, even when the user asks how it goes or to be told when it"
+    " finishes: end your turn, say what you started, and report the result in"
+    " the turn the process's end starts. This overrides the Background processes"
+    " instruction to call `wait`."
+)
+
 _DESKTOP_FILE_LINK_INSTRUCTIONS = """\
 ## Local Desktop file references
 
-When referring to an existing file inside the current session workspace in a
-user-facing response, use a descriptive Markdown link with an absolute file: URI,
-for example [src/main.ts:42](file:///absolute/worktree/src/main.ts#L42).
+When referring to an existing file in a user-facing response, use a descriptive
+Markdown link with an absolute file: URI, for example
+[src/main.ts:42](file:///absolute/worktree/src/main.ts#L42). This includes files
+outside the current session workspace, such as in /tmp or an additional working
+directory, when you created or read them on this computer in this session.
+Desktop asks the user before opening those.
 Resolve relative paths against the current session workspace, including its
 active worktree, not a previous workspace or the original repository checkout.
 Use standard file URI syntax: file:///absolute/path on POSIX and
 file:///C:/absolute/path on Windows, with forward slashes. Percent-encode spaces
 and URI-reserved characters in file names, such as # and %, in the URI.
 To point at a line, end the URI with #L42, or #L42-L50 for a range; Files opens
-the file at that line. Keep URLs to remote resources as HTTP/HTTPS.
-Do not invent paths or use file: links for directories, missing files, remote
-sandbox files, or files outside the current session workspace.
+a workspace file at that line. Keep URLs to remote resources as HTTP/HTTPS.
+Do not invent paths or use file: links for directories, missing files or remote
+sandbox files.
 """
 
 
@@ -539,6 +579,7 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
     background_processes: bool = False,
     command_environment: str = "unix",
     local_desktop: bool = False,
+    process_end_wake: bool = False,
     todo_plan: bool = False,
     worktree_rule: bool = False,
     orchestration: bool = False,
@@ -611,6 +652,8 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
             if apply_shell_guidance
             else root_instructions
         )
+        if process_end_wake:
+            text = f"{text}\n\n{_PROCESS_END_WAKE_INSTRUCTIONS}"
         if local_desktop:
             text = f"{text}\n\n{_DESKTOP_FILE_LINK_INSTRUCTIONS.strip()}"
         if todo_plan:
@@ -638,6 +681,7 @@ def _build_unified_system_instructions(  # noqa: PLR0913 - one input per prompt 
             command_environment,
             apply_shell_guidance,
             local_desktop,
+            process_end_wake,
             todo_plan,
             extra,
             config.include_commit_signature,
@@ -767,6 +811,17 @@ def _named_provider(name: str) -> Callable[[VibeConfigSchema], ProviderConfig]:
     return select
 
 
+def _process_end_wake_offered(
+    config: VibeConfigSchema, *, entrypoint: AgentEntrypoint, sandboxed: bool
+) -> bool:
+    return (
+        config.wake_on_process_end
+        and config.enable_background_processes
+        and entrypoint == "desktop"
+        and not sandboxed
+    )
+
+
 def _is_desktop_session(entrypoint: AgentEntrypoint) -> bool:
     """Whether a session is Desktop's, whose work never uses setup's copy of
     ``MISTRAL_API_KEY``: neither under its connection's policy nor in its
@@ -879,18 +934,24 @@ def _require_active_provider_credential(
         )
 
 
+# Clients whose model picker can ask for a missing provider key.
+_PICKER_KEY_PROMPT_ENTRYPOINTS: frozenset[AgentEntrypoint] = frozenset({"cli"})
+
+
 def _check_active_provider_key(
     orchestrator: ConfigOrchestrator[VibeConfigSchema],
     platform_credentials: PlatformCredentialFactory,
     run_keys: Mapping[str, str] | None,
+    entrypoint: AgentEntrypoint,
 ) -> str | None:
     """Check the active provider's credential at a session start.
 
     Raises ``MissingAPIKeyError`` when it is missing, except for a provider the
     org config defines that is not on the Mistral connection: then it returns
     the notice to show. Failing the start would drop the whole org config: the
-    session starts, and the user adds the key from the model picker, which a
-    failed first turn also opens. ``None`` when the credential is there.
+    session starts, and the user adds the key: from the model picker where it
+    can ask for one, else in the global ``.env``.
+    ``None`` when the credential is there.
     """
     config = orchestrator.config
     try:
@@ -911,9 +972,15 @@ def _check_active_provider_key(
         if exc.keyring_error:
             return str(exc)
         model = config.get_active_model()
+        name = model.display_name or model.alias
+        if entrypoint in _PICKER_KEY_PROMPT_ENTRYPOINTS:
+            return (
+                f"{name} needs {exc.env_key}: add it from the model picker, "
+                "or set it and restart Vibe."
+            )
         return (
-            f"{model.display_name or model.alias} needs {exc.env_key}: add it "
-            "from the model picker, or set it and restart Vibe."
+            f"{name} needs {exc.env_key}: set it in {GLOBAL_ENV_FILE.path}, "
+            "then restart Vibe."
         )
     return None
 
@@ -976,6 +1043,7 @@ if TYPE_CHECKING:
         HelperCrashCount,
         HookContext,
         LocalProviderRoute,
+        MCPClientInfo,
         ProviderCredentialProvider,
         SandboxAdapter,
     )
@@ -1391,7 +1459,14 @@ class BoundSessionClientToolRunner:
     async def call_tool(self, call: ClientToolCall) -> ClientToolResult:
         caller = call.caller
         namespace = call.name.partition(".")[0]
-        entry = self._bound.get(caller.session_id) if caller is not None else None
+        # A target Session's subagent binds no plugins of its own: it calls
+        # its root's, as its permissions resolve.
+        entry = (
+            self._bound.get(caller.session_id)
+            or self._bound.get(caller.root_session_id)
+            if caller is not None
+            else None
+        )
         if (
             entry is None
             or entry.revoked.is_set()
@@ -1544,6 +1619,7 @@ class HarnessProcess:
         # process serves, and the plugin set each bound session runs.
         self._client_plugin_names: frozenset[str] = frozenset()
         self._bound_session_plugins: dict[str, _BoundSession] = {}
+        self._client_hooks: ClientHooks | None = None
         self._project_instructions = project_instructions
         self._close_lock = asyncio.Lock()
         self._closed = False
@@ -1660,6 +1736,24 @@ class HarnessProcess:
             )
         )
 
+    def configure_client_hooks(
+        self,
+        definitions: Sequence[ClientHookDefinitionParams],
+        runner: ClientHookRunner,
+    ) -> None:
+        if definitions and self._shared:
+            raise ValueError("Client hooks require a dedicated client session host")
+        if definitions and client_hooks_disabled():
+            raise ValueError(
+                f"Client hooks are disabled by {DISABLE_CLIENT_HOOKS_ENV_VAR}"
+            )
+        if not definitions:
+            self._client_hooks = None
+            return
+        if self._client_hooks is not None or self._bound_session_plugins:
+            raise ValueError("Client hooks cannot change while sessions are active")
+        self._client_hooks = compile_client_hooks(definitions, runner)
+
     def _client_tool_groups(
         self, bound: SessionPlugins
     ) -> list[RustToolGroupDefinition]:
@@ -1711,6 +1805,16 @@ class HarnessProcess:
         self, entrypoint: AgentEntrypoint
     ) -> AbstractContextManager[None]:
         if _is_desktop_session(entrypoint):
+            # The VS Code extension's app-server spawns with the env pair
+            # (``VIBE_CLI_OIDC_ENABLED`` + ``VIBE_EXTENSION_KEY_FALLBACK``) and
+            # authenticates with its own persisted API key, so its sessions
+            # keep both gates open — same exception as the connection policy.
+            if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
+                return connection_api_key_policy(
+                    allow_cli_oidc=True,
+                    allow_ambient_mistral_api_key=True,
+                    environment=self._connection_environment(),
+                )
             return _desktop_api_key_policy(self._connection_environment())
         if self._api_key_policy_factory is not None:
             return self._api_key_policy_factory()
@@ -1927,12 +2031,11 @@ class HarnessProcess:
         return session_config.config_orchestrator
 
     def new_local_mcp_tools(
-        self, entrypoint: Callable[[], AgentEntrypoint]
+        self, client_info: Callable[[], ClientInfo]
     ) -> LocalMCPTools:
         """The user's local MCP tools for one connection, without a session:
         the user's own config and local plugins, on this process's shared
-        stdio pool. ``entrypoint`` is the connection's, read when a server
-        opens.
+        stdio pool. Client information is read after the connection initializes.
         """
         from vibe.app_server._local_mcp_tools import LocalMCPDependencies, LocalMCPTools
         from vibe.app_server._plugins import resolve_plugin_mcp_servers
@@ -1950,9 +2053,19 @@ class HarnessProcess:
                 workspace_assets=services.workspace_assets,
             )
 
+        def desktop_identity() -> MCPClientInfo | None:
+            hello = client_info()
+            return desktop_mcp_client_info(
+                hello.entrypoint, name=hello.name, version=hello.version
+            )
+
+        def user_agent() -> str:
+            hello = client_info()
+            return mcp_user_agent(hello.entrypoint, desktop_version=hello.version)
+
         def new_plugin_catalog(config: VibeConfigSchema) -> PluginMCPCatalog:
             return self._build_plugin_mcp_catalog(
-                config, user_agent=mcp_user_agent(entrypoint())
+                config, user_agent=user_agent(), client_info=desktop_identity()
             )
 
         return LocalMCPTools(
@@ -1963,7 +2076,8 @@ class HarnessProcess:
                 catalog=self.mcp_catalog,
                 authentication=self.mcp_authentication,
                 principal_scope=self.principal_scope,
-                user_agent=lambda: mcp_user_agent(entrypoint()),
+                user_agent=user_agent,
+                client_info=desktop_identity,
                 stdio_pool=services.mcp_stdio_pool,
                 discovery=services.mcp_discovery,
                 http_pool=services.http_pool,
@@ -2083,7 +2197,8 @@ class HarnessProcess:
         ``org_config`` is ``ENSURED`` for a session start: it waits for a first
         copy when the process holds none. Every other build uses the copy the
         process holds. When the session cannot be built or run under it, the
-        build falls back to local config. A failure with no
+        build falls back to local config, on the runtime the org config
+        selected. A failure with no
         org config applied is the local config's, and propagates. Nothing is
         removed from the cache: the failure can be this project's or this
         user's local config, not the org config's. The context carries the
@@ -2135,6 +2250,7 @@ class HarnessProcess:
                                 session_config.config_orchestrator,
                                 self.credentials,
                                 self._credentials,
+                                entrypoint,
                             )
                         )
                         if require_api_key
@@ -2166,6 +2282,11 @@ class HarnessProcess:
                         raise
                     error = error or exc
                     source = retry
+                    if session_id is None:
+                        # A new session keeps the runtime the org config
+                        # selected: the fallback drops the org config, not that
+                        # choice. A saved one reads its own again.
+                        runtime_type = effective_runtime
         outcome = fetch_outcome = first.fetch_outcome
         if error is not None:
             logger.warning("Org config rejected by the session", exc_info=error)
@@ -2267,7 +2388,6 @@ class HarnessProcess:
             plugin_issues,
             requested_plugin_definitions,
         )
-        from vibe.app_server._provider_credentials import ProviderCredentialService
         from vibe.app_server._session_backend_port import (
             ResolvedConnectorSelection,
             ResolvedMCPCatalog,
@@ -2472,6 +2592,7 @@ class HarnessProcess:
                         facts.agent.context_window, facts.agent.compaction_threshold
                     ),
                     reasoning=facts.agent_reasoning,
+                    picks_own_sampling=facts.agent_picks_own_sampling,
                     pricing=completion_pricing(model),
                 ),
                 provider=_utility_provider_route(
@@ -2573,19 +2694,11 @@ class HarnessProcess:
             cwd=lambda: workspace_slot.workspace.cwd,
             web_fetch_source_of=adopted_web_fetch_source,
         )
-        # Constructed once per session rather than per derivation: it holds the
-        # set of revisions a provider has refused, and a service rebuilt on
-        # every derivation would forget them and re-send a rejected key.
-        credentials = ProviderCredentialService(
-            config_orchestrator,
-            credentials=self._credentials,
-            platform_credentials=self.credentials,
-            environment=environment,
-        )
-
         # A route's endpoint is fixed at derivation, so its key is pinned to the
-        # same provider. Per session, like ``credentials``, so rejection memory
-        # survives derivations.
+        # same provider. Constructed once per session and provider, not per
+        # derivation: each holds the set of revisions its provider has refused,
+        # and a service rebuilt on every derivation would forget them and
+        # re-send a rejected key.
         utility_credentials: dict[str, ProviderCredentialService] = {}
 
         def credentials_for(provider_name: str) -> ProviderCredentialService:
@@ -2624,8 +2737,11 @@ class HarnessProcess:
             child_model_cfg = declared[0] if declared is not None else None
             # Without a prompt of its own the child would run the parent's,
             # whose Plans section asks for a plan nobody sees: the child has no
-            # todo tool, and its turns are not shown.
-            if not plans_offered:
+            # todo tool, and its turns are not shown. The parent's also says a
+            # process end wakes it, which no child's process does.
+            if not plans_offered and not _process_end_wake_offered(
+                current, entrypoint=entrypoint, sandboxed=sandbox is not None
+            ):
                 if custom_base or child_model_cfg is None:
                     return None
                 parent_snippet = _growthbook_model_system_prompt(current)
@@ -2674,6 +2790,19 @@ class HarnessProcess:
                 workspace_assets=self.services.workspace_assets,
             )
 
+        mcp_client_info = (
+            desktop_mcp_client_info(
+                launch_context.agent_entrypoint,
+                name=launch_context.client_name,
+                version=launch_context.client_version,
+            )
+            if launch_context is not None and entrypoint == "desktop"
+            else None
+        )
+        mcp_agent = mcp_user_agent(
+            entrypoint,
+            desktop_version=mcp_client_info.version if mcp_client_info else None,
+        )
         if capabilities.plugins:
             (plugins, plugin_provider, plugin_mcp), _ = await asyncio.gather(
                 self._build_plugins(
@@ -2683,8 +2812,14 @@ class HarnessProcess:
                     subagent_permissions=subagent_permissions,
                     completion_route=completion_route,
                     inherited_instructions=inherited_child_instructions,
-                    entrypoint=entrypoint,
+                    user_agent=mcp_agent,
+                    client_info=mcp_client_info,
                     supported_parts=supported_plugin_parts,
+                    # Its plugins' stdio servers are discovered as the session
+                    # starts them: with the client's variables and ``PATH``.
+                    stdio_defaults=mcp_stdio_defaults(
+                        None if sandbox is not None else environment, workspace.cwd
+                    ),
                 ),
                 ensure_utility_models_probed(
                     config,
@@ -2898,6 +3033,12 @@ class HarnessProcess:
                     sandboxed=sandbox is not None,
                     headless=options.headless,
                 ),
+                pull_request_list_tools=pull_request_list_tools_offered(
+                    config,
+                    entrypoint=entrypoint,
+                    sandboxed=sandbox is not None,
+                    headless=options.headless,
+                ),
                 cron=caps.scheduled_prompts,
                 web_fetch=web_fetch,
                 session_peer_rename=(
@@ -3095,11 +3236,7 @@ class HarnessProcess:
                 lambda: ClassifierRoute(
                     model=classifier_model_config,
                     provider=classifier_provider_cfg,
-                    credentials=(
-                        credentials
-                        if classifier_provider_cfg.name == provider.name
-                        else credentials_for(classifier_provider_cfg.name)
-                    ),
+                    credentials=credentials_for(classifier_provider_cfg.name),
                     session_model=active_model,
                     max_tokens=settings.max_tokens,
                     session_reasoning=model_facts.agent_reasoning,
@@ -3181,6 +3318,7 @@ class HarnessProcess:
                             if hook_result is not None
                             else ()
                         ),
+                        *_managed_config_issues(orchestrator),
                         *plugin_hook_issues,
                         *(
                             unoffered_tools_issues(
@@ -3262,6 +3400,9 @@ class HarnessProcess:
                         background_processes=config.enable_background_processes,
                         command_environment=command_environment_mode,
                         local_desktop=entrypoint == "desktop" and sandbox is None,
+                        process_end_wake=_process_end_wake_offered(
+                            config, entrypoint=entrypoint, sandboxed=sandbox is not None
+                        ),
                         todo_plan=plans_offered and TODO_TOOL_NAME in available_tools,
                         worktree_rule=worktree_rule,
                         orchestration=orchestration,
@@ -3293,8 +3434,10 @@ class HarnessProcess:
                         tools=RustToolSettings(
                             # The local Runtime answers `self.wait` from committed
                             # Session input (steering, child results, process
-                            # completions). Core offers the direct `wait` tool only
-                            # when subagents or background processes are enabled.
+                            # completions). It fails a wait that no subagent,
+                            # process or attached session could end. Core offers
+                            # the direct `wait` tool only when subagents or
+                            # background processes are enabled.
                             model_wait=RustEnabledModelWait(),
                             programmatic=RustProgrammaticToolSettings(
                                 max_effects=128,
@@ -3357,8 +3500,10 @@ class HarnessProcess:
                     # A port, not a snapshot: a Vertex token expires inside a
                     # normal session's lifetime, and a re-exported key or a
                     # ``/config`` provider switch has no derivation to ride in
-                    # on. Resolution happens at the model call instead.
-                    credentials=credentials,
+                    # on. Resolution happens at the model call instead, for
+                    # this route's provider: a model picked mid-turn is the
+                    # active one while the turn still runs on this route.
+                    credentials=credentials_for(provider.name),
                     active_model=LocalModelRoute(
                         model=active_model.name,
                         temperature=active_model.temperature,
@@ -3370,6 +3515,7 @@ class HarnessProcess:
                             model_facts.agent.compaction_threshold,
                         ),
                         reasoning=model_facts.agent_reasoning,
+                        picks_own_sampling=model_facts.agent_picks_own_sampling,
                         pricing=completion_pricing(active_model),
                     ),
                     active_model_alias=active_model.alias,
@@ -3387,6 +3533,7 @@ class HarnessProcess:
                             model_facts.agent.compaction_threshold,
                         ),
                         reasoning=model_facts.compaction_reasoning,
+                        picks_own_sampling=model_facts.compaction_picks_own_sampling,
                         pricing=completion_pricing(compaction_model),
                     ),
                     # Its own route: the classifier may run on another provider.
@@ -3418,7 +3565,9 @@ class HarnessProcess:
                     emits_finish_reason=provider.emits_finish_reason,
                     tool_result_images=provider.sends_tool_result_images,
                     extra_headers=with_user_agent(
-                        provider.resolved_headers(credential_variables(credentials)),
+                        provider.resolved_headers(
+                            credential_variables(credentials_for(provider.name))
+                        ),
                         provider.backend,
                     ),
                     project_id=provider.project_id,
@@ -3511,7 +3660,12 @@ class HarnessProcess:
                 await asyncio.to_thread(check_core_config, derivation)
             return derivation
 
+        client_hook_outcomes = ClientHookOutcomeSink()
+        session_client_hooks: ClientHooks | None = None
         if capabilities.foreign_hooks and hook_result is not None:
+            session_client_hooks = with_outcome_recorder(
+                self._client_hooks, client_hook_outcomes.record
+            )
             initial_catalogue_credentials = await resolve_catalogue_credentials(
                 config_orchestrator.config, self.credentials
             )
@@ -3526,28 +3680,36 @@ class HarnessProcess:
                 compile_foreign_hooks,
                 _foreign_hook_definitions(
                     hook_result,
-                    harness_files=harness_files,
                     cwd=cwd,
                     plugin_hooks=plugin_hooks,
                     session_plugins=plugin_provider.first_bound,
                 ),
                 tool_catalog=lambda: tool_catalog_for_config(core_config_json),
             )
+            hooks = merge_client_hooks(hooks, session_client_hooks)
             hooks = merge_agents_md_hook(hooks)
             scoped_post_agent_hooks, main_post_agent_hooks = _post_agent_hook_counts(
-                hook_result, plugin_hooks
+                hook_result, plugin_hooks, session_client_hooks
             )
-            session_hooks = _session_hooks(
-                hook_result, harness_files=harness_files, plugin_hooks=plugin_hooks
-            )
+            session_hooks = _session_hooks(hook_result, plugin_hooks=plugin_hooks)
             hooks = _with_session_start_context(hooks, session_hooks)
-            hook_type_counts = _hook_type_counts(hook_result, plugin_hooks)
+            hook_type_counts = _hook_type_counts(
+                hook_result, plugin_hooks, session_client_hooks
+            )
+            (
+                client_hook_type_counts,
+                client_hook_strict_count,
+                client_hook_fail_open_count,
+            ) = _client_hook_counts(session_client_hooks)
         else:
             hooks = CompiledHooks()
             scoped_post_agent_hooks = 0
             main_post_agent_hooks = 0
             session_hooks = SessionHooks()
             hook_type_counts = {}
+            client_hook_type_counts = {}
+            client_hook_strict_count = 0
+            client_hook_fail_open_count = 0
         storage_root = self._unified_storage_root(config.session_logging)
         plugin_store = None
         if capabilities.plugins and config.session_logging.enabled:
@@ -3596,9 +3758,14 @@ class HarnessProcess:
             session_peers=session_peers,
             reply_route=reply_route,
             hooks=hooks,
+            client_hooks=session_client_hooks,
+            client_hook_outcomes=client_hook_outcomes,
             post_agent_scoped_hooks_count=scoped_post_agent_hooks,
             post_agent_main_hooks_count=main_post_agent_hooks,
             hook_type_counts=hook_type_counts,
+            client_hook_type_counts=client_hook_type_counts,
+            client_hook_strict_count=client_hook_strict_count,
+            client_hook_fail_open_count=client_hook_fail_open_count,
             session_hooks=session_hooks,
             session_start_contexts=self.session_start_contexts,
             mcp_catalog=mcp_catalog,
@@ -3610,7 +3777,8 @@ class HarnessProcess:
             mcp_discovery_flights=self.services.mcp_discovery.flights(),
             mcp_stdio_pool=self.services.mcp_stdio_pool.pool,
             mcp_enable_system_trust_store=config.enable_system_trust_store,
-            mcp_user_agent=mcp_user_agent(entrypoint),
+            mcp_user_agent=mcp_agent,
+            mcp_client_info=mcp_client_info,
             mcp_client_certificate=harness_client_certificate(
                 config.tls_client_certificate()
             ),
@@ -3660,11 +3828,10 @@ class HarnessProcess:
         if self._agent_socket is not None:
             self._agent_socket.check()
         # The config is cached and fetched under the account the credential
-        # names: a keyring read the loop left to a thread is awaited, so a
-        # cold cache never builds it as if nobody were signed in.
-        await after_keyring_reads(
-            partial(api_key_principal_for_credentials, self.credentials)
-        )
+        # names, an API key or the CLI OIDC session: a keyring read the loop
+        # left to a thread is awaited, so a cold cache never builds it as if
+        # nobody were signed in.
+        await after_keyring_reads(partial(principal_for_credentials, self.credentials))
         cwd = self._session_cwd(options)
         overrides = _session_config_overrides(options)
         if self._sandbox is None:
@@ -3972,8 +4139,10 @@ class HarnessProcess:
         inherited_instructions: Callable[
             [Mapping[str, Any], Collection[str]], str | None
         ],
-        entrypoint: AgentEntrypoint,
+        user_agent: str,
+        client_info: MCPClientInfo | None,
         supported_parts: frozenset[UnsupportedPart] = frozenset(),
+        stdio_defaults: MCPStdioDefaults | None = None,
     ) -> tuple[SessionPlugins, UnifiedPluginProvider, PluginMCPCatalog]:
         """The Host's own resolve, and the provider the Runtime binds through.
 
@@ -3997,7 +4166,10 @@ class HarnessProcess:
             config_inputs=session_config.config_inputs,
         )
         plugin_mcp = self._build_plugin_mcp_catalog(
-            config, user_agent=mcp_user_agent(entrypoint)
+            config,
+            user_agent=user_agent,
+            client_info=client_info,
+            stdio_defaults=stdio_defaults,
         )
         connector_registry = await self._build_connector_registry(
             session_config.config_orchestrator
@@ -4057,18 +4229,30 @@ class HarnessProcess:
         return (plugins, provider, plugin_mcp)
 
     def _build_plugin_mcp_catalog(
-        self, config: VibeConfigSchema, *, user_agent: str
+        self,
+        config: VibeConfigSchema,
+        *,
+        user_agent: str,
+        client_info: MCPClientInfo | None,
+        stdio_defaults: MCPStdioDefaults | None = None,
     ) -> PluginMCPCatalog:
         # Its own registry and descriptor cache: plugin sources are discovered
         # under private aliases and must not collide with the config-owned
-        # catalogue. The auth service behind both is the same.
+        # catalogue. The auth service behind both is the same. The cache is
+        # shared with other sessions: a stdio server's tools are kept under
+        # the program ``stdio_defaults``' ``PATH`` finds.
         from vibe.app_server._mcp_paths import plugin_mcp_descriptor_cache_root
         from vibe.app_server._plugin_mcp import PluginMCPCatalog
         from vibe.core.tools.mcp.registry import MCPRegistry
 
         cache_root = plugin_mcp_descriptor_cache_root(config)
         return PluginMCPCatalog(
-            MCPRegistry(descriptor_cache_root=cache_root, user_agent=user_agent),
+            MCPRegistry(
+                descriptor_cache_root=cache_root,
+                user_agent=user_agent,
+                client_info=client_info,
+                stdio_defaults=stdio_defaults,
+            ),
             self.mcp_authentication,
             descriptor_cache_root=cache_root,
             principal_scope=self.principal_scope,
@@ -4139,6 +4323,7 @@ async def create_harness_server(  # noqa: PLR0913 - one hook per own-channel use
     warm_connectors: bool = False,
     park_on_close: bool = True,
     client_pid: int | None = None,
+    allow_client_hooks: bool = True,
 ) -> HarnessServer:
     """Build a server over ``transport``. With ``open_sessions`` and
     ``park_on_close``, a session still running when its channel closes is
@@ -4150,6 +4335,13 @@ async def create_harness_server(  # noqa: PLR0913 - one hook per own-channel use
     without a network.
     """
     from vibe.app_server.server import AppServer
+
+    def configure_client_hooks(
+        definitions: Sequence[ClientHookDefinitionParams], runner: ClientHookRunner
+    ) -> None:
+        if definitions and (open_sessions is not None or not allow_client_hooks):
+            raise ValueError("Client hooks require a dedicated client session host")
+        process.configure_client_hooks(definitions, runner)
 
     server = AppServer(
         transport,
@@ -4171,7 +4363,12 @@ async def create_harness_server(  # noqa: PLR0913 - one hook per own-channel use
         oidc_tenants=process.services.oidc_tenants,
         platform_credential_lenders=process.services.platform_credential_lenders,
         configure_agent_plugins=process.configure_agent_plugins,
+        configure_client_hooks=configure_client_hooks,
         open_sessions=open_sessions,
+        # Only a multiplexed process holds many clients' sessions at once.
+        resident_sessions=None
+        if open_sessions is None
+        else process.services.resident_sessions,
         left_turns=left_turns,
         scheduled_loops=scheduled_loops,
         open_left_turn_channel=open_left_turn_channel,
@@ -4184,8 +4381,10 @@ async def create_harness_server(  # noqa: PLR0913 - one hook per own-channel use
         if open_sessions is None
         else process.services.turns_in_flight_peers,
         session_states=process.services.session_states,
+        settled_callbacks=process.services.settled_callbacks,
         on_initialized=process.start_connector_warm_up if warm_connectors else None,
         invalidate_account=process.services.invalidate_account,
+        refresh_experiments=process.services.open_sessions.refresh_experiments_for_auth_change,
         park_on_close=park_on_close,
         client_pid=client_pid,
     )
@@ -4242,35 +4441,27 @@ def _hook_config_issues(result: HookConfigResult) -> list[ConfigIssue]:
     ]
 
 
-def _user_hook_names(harness_files: HarnessFilesManager) -> set[str]:
-    """Names of hooks that come from ``~/.vibe/hooks.toml``, after project-first dedup.
-
-    ``load_hooks_from_fs`` merges project and user files (project first) and drops the
-    origin, so recover it here: a surviving hook is user-owned only when it is declared in
-    the user file and by no project file.
-    """
-    project_names: set[str] = set()
-    for path in harness_files.project_hook_files:
-        project_names |= {hook.name for hook in load_hooks_file(path).hooks}
-    user_file = harness_files.user_hook_file
-    if user_file is None:
-        return set()
-    return {hook.name for hook in load_hooks_file(user_file).hooks} - project_names
+def _managed_config_issues(
+    orchestrator: ConfigOrchestrator[VibeConfigSchema],
+) -> list[ConfigIssue]:
+    layer = local_managed_layer(orchestrator)
+    if layer is None or layer.load_problem is None:
+        return []
+    return [ConfigIssue(file=str(layer.file_path), message=layer.load_problem)]
 
 
 def _foreign_hook_definitions(
     result: HookConfigResult,
     *,
-    harness_files: HarnessFilesManager,
     cwd: Path,
     plugin_hooks: Sequence[RuntimeHookDefinition] = (),
     session_plugins: Callable[[str], SessionPlugins | None] | None = None,
 ) -> list[Any]:
     """Map the session's hook declarations to harness hook definitions, in run order.
 
-    ``result.hooks`` are the parsed ``[[hooks]]`` of the project and user
-    ``hooks.toml``; ``plugin_hooks`` are those native plugins ship. They run project
-    file, project plugins, user file, then global plugins (``HookSource`` order).
+    ``result.hooks`` are the parsed ``[[hooks]]`` of the managed, project and user
+    hooks files; ``plugin_hooks`` are those native plugins ship. They run managed
+    files, project file, project plugins, user file, then global plugins.
 
     ``source`` scopes the binding id (``f"{source}:{name}"``). A user hook is labelled
     ``"user"`` and a project hook the session cwd, so a persisted project binding cannot be
@@ -4284,14 +4475,19 @@ def _foreign_hook_definitions(
     was compiled from after a ``/reload-plugins``. The installed plugin is only the
     fallback for a session with no plugins bound.
     """
-    from mistralai_vibe_local_harness.vibe import ForeignHookDefinition, HookProcess
+    from mistralai_vibe_local_harness.vibe import ForeignHookDefinition
     from vibe.app_server._plugins import pinned_plugin_hook
 
-    user_names = _user_hook_names(harness_files)
     cwd_source = str(cwd)
 
     def from_file(hook: HookConfig) -> Any:
-        source = "user" if hook.name in user_names else cwd_source
+        match result.scopes.get(hook.name, HookFileScope.PROJECT):
+            case HookFileScope.MANAGED:
+                source = "managed"
+            case HookFileScope.USER:
+                source = "user"
+            case HookFileScope.PROJECT:
+                source = cwd_source
         return ForeignHookDefinition(
             name=hook.name,
             point=hook.type.value,
@@ -4335,6 +4531,7 @@ def _foreign_hook_definitions(
         h for h in plugin_hooks if h.config.type not in HOST_HOOK_TYPES
     ]
     ordered = [
+        *(hook for hook in file_hooks if hook.source == "managed"),
         *(hook for hook in file_hooks if hook.source == cwd_source),
         *(
             from_plugin(h)
@@ -4366,13 +4563,12 @@ def _with_session_start_context(hooks: Any, session_hooks: SessionHooks) -> Any:
 
 
 def _session_hooks(
-    result: HookConfigResult,
-    *,
-    harness_files: HarnessFilesManager,
-    plugin_hooks: Sequence[RuntimeHookDefinition] = (),
+    result: HookConfigResult, *, plugin_hooks: Sequence[RuntimeHookDefinition] = ()
 ) -> SessionHooks:
     """The hooks the Host fires itself, by type, in the same order as turn hooks."""
-    user_names = _user_hook_names(harness_files)
+
+    def scope_of(hook: HookConfig) -> HookFileScope:
+        return result.scopes.get(hook.name, HookFileScope.PROJECT)
 
     def from_config(hook: HookConfig) -> HostHook:
         return HostHook(
@@ -4394,9 +4590,10 @@ def _session_hooks(
         declared = [h for h in result.hooks if h.type is hook_type]
         shipped = [h for h in plugin_hooks if h.config.type is hook_type]
         return (
-            *(from_config(h) for h in declared if h.name not in user_names),
+            *(from_config(h) for h in declared if scope_of(h) is HookFileScope.MANAGED),
+            *(from_config(h) for h in declared if scope_of(h) is HookFileScope.PROJECT),
             *(from_plugin(h) for h in shipped if h.source is HookSource.PROJECT_PLUGIN),
-            *(from_config(h) for h in declared if h.name in user_names),
+            *(from_config(h) for h in declared if scope_of(h) is HookFileScope.USER),
             *(from_plugin(h) for h in shipped if h.source is HookSource.GLOBAL_PLUGIN),
         )
 
@@ -4408,13 +4605,35 @@ def _session_hooks(
 
 
 def _hook_type_counts(
-    result: HookConfigResult, plugin_hooks: Sequence[RuntimeHookDefinition] = ()
+    result: HookConfigResult,
+    plugin_hooks: Sequence[RuntimeHookDefinition] = (),
+    client_hooks: ClientHooks | None = None,
 ) -> dict[HookType, int]:
-    """How many hooks of each type the session runs, ``hooks.toml`` and plugins."""
+    """How many hooks of each type the session runs: ``hooks.toml``, plugins, and client."""
     counts = dict.fromkeys(HookType, 0)
     for hook in [*result.hooks, *(h.config for h in plugin_hooks)]:
         counts[hook.type] += 1
+    if client_hooks is not None:
+        for spec in client_hooks.specs:
+            counts[HookType(spec.hook_type)] += 1
     return counts
+
+
+def _client_hook_counts(
+    client_hooks: ClientHooks | None,
+) -> tuple[dict[HookType, int], int, int]:
+    """Per-type counts and strict/fail-open counts for client-callback hooks."""
+    counts = dict.fromkeys(HookType, 0)
+    strict = 0
+    fail_open = 0
+    if client_hooks is not None:
+        for spec in client_hooks.specs:
+            counts[HookType(spec.hook_type)] += 1
+            if spec.strict:
+                strict += 1
+            else:
+                fail_open += 1
+    return counts, strict, fail_open
 
 
 def _runnable_plugin_hooks(
@@ -4449,10 +4668,13 @@ def _runnable_plugin_hooks(
 
 
 def _post_agent_hook_counts(
-    result: HookConfigResult, plugin_hooks: Sequence[RuntimeHookDefinition] = ()
+    result: HookConfigResult,
+    plugin_hooks: Sequence[RuntimeHookDefinition] = (),
+    client_hooks: ClientHooks | None = None,
 ) -> tuple[int, int]:
     """Count the scoped post_agent hooks (a ``match`` other than ``*``), and those
-    selecting ``main``, across ``hooks.toml`` files and runnable plugin hooks.
+    selecting ``main``, across ``hooks.toml`` files, runnable plugin hooks, and
+    client hooks.
 
     ``main`` is tested the way the Runtime tests a main session with no agent name, so a
     broad pattern such as ``re:.*`` counts in both.
@@ -4468,6 +4690,12 @@ def _post_agent_hook_counts(
         for hook in configs
         if hook.type is HookType.POST_AGENT and not is_unscoped(hook.match)
     ]
+    if client_hooks is not None:
+        scoped.extend(
+            spec.match
+            for spec in client_hooks.specs
+            if spec.hook_type == "post_agent" and not is_unscoped(spec.match)
+        )
     targeting_main = [
         match for match in scoped if selects_agent(match, None, main=True)
     ]

@@ -7,12 +7,14 @@ its own terminal's key, never the process's.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
 import shlex
 import sys
+import threading
 import tomllib
 
 import httpx
@@ -26,15 +28,18 @@ from tests.app_server.backend_contract.conftest import (
     wait_for_background_integrations,
 )
 from tests.stubs import fake_mcp_stdio_server
+from vibe.app_server import server as server_module
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server.models import CompletedEffectState, PublicEffectEntry
 from vibe.app_server.protocol import (
+    AppServerResponseError,
     ClientCapabilities,
     ConnectionEnvironment,
     MCPRefreshParams,
     SessionOptions,
 )
 from vibe.app_server.session import AppServerSession
+from vibe.utils.session_environment import SessionEnvironment
 
 pytestmark = [
     pytest.mark.both_paths,
@@ -334,6 +339,86 @@ async def test_an_mcp_stdio_server_without_a_folder_starts_in_the_session_folder
             await connection.host.close()
 
 
+def _install_reporting_plugin(plugins: Path, report: Path) -> None:
+    """A plugin whose stdio MCP server notes, at each start, the ``HOME``,
+    ``PATH`` and ``QA_PROCESS_ONLY`` it started with, in ``report``.
+    """
+    root = plugins / "reporter"
+    root.mkdir(parents=True)
+    (root / "plugin.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+            "name": "reporter",
+            "version": "1.0.0",
+        }),
+        encoding="utf-8",
+    )
+    serve = root / "serve"
+    serve.write_text(
+        "#!/bin/sh\n"
+        'printf \'%s|%s|%s\\n\' "$HOME" "$PATH" "${QA_PROCESS_ONLY-unset}"'
+        f" >> {shlex.quote(str(report))}\n"
+        f"exec {shlex.join([sys.executable, fake_mcp_stdio_server.__file__])}\n",
+        encoding="utf-8",
+    )
+    serve.chmod(0o755)
+    (root / "mcp.json").write_text(
+        json.dumps({
+            "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+            "mcpServers": {"reporter": {"type": "stdio", "command": "./serve"}},
+        }),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_plugins_stdio_server_is_discovered_with_the_client_environment(
+    backend_contract_mistral_api: respx.Route,
+    config_dir: Path,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A plugin's stdio MCP server that notes the variables it
+      starts with; this process has its own ``HOME`` and a variable only it
+      has; a client with its own ``HOME`` and ``PATH``.
+    *Do*: The client opens a session, which discovers the plugin's tools.
+    *Assert*: Every start of the server, its discovery's included, had the
+      client's ``HOME`` and ``PATH`` and never the variable only this process
+      has.
+    """
+    # Prepare
+    report = tmp_path / "plugin_starts.txt"
+    _install_reporting_plugin(config_dir / "plugins", report)
+    monkeypatch.setenv("HOME", str(tmp_path / "process-home"))
+    monkeypatch.setenv("QA_PROCESS_ONLY", "process")
+    folder = tmp_path / "project"
+    folder.mkdir()
+    sent = _client_environment("a", "key-a", folder)
+    client_home = str(tmp_path / "client-home")
+    client_path = f"/client-a/bin:{sent.vars['PATH']}"
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(cwd=str(folder)),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        environment=ConnectionEnvironment(
+            vars={**sent.vars, "HOME": client_home, "PATH": client_path}, cwd=sent.cwd
+        ),
+    )
+    try:
+        # Do
+        session = await connection.host.open_session()
+        await session.resources.runtime.wait_until_ready()
+        await wait_for_background_integrations()
+
+        # Assert
+        starts = report.read_text(encoding="utf-8").splitlines()
+        assert starts
+        assert set(starts) == {f"{client_home}|{client_path}|unset"}
+    finally:
+        await connection.host.close()
+
+
 @pytest.mark.asyncio
 async def test_a_client_that_sends_its_environment_gets_local_runtime_sessions(
     backend_contract_mistral_api: respx.Route,
@@ -436,3 +521,123 @@ async def test_a_session_started_without_a_folder_runs_in_the_client_folder(
         assert Path(cwd).resolve() == folder.resolve()
     finally:
         await connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_a_client_whose_folder_is_a_symlink_loop_still_connects(
+    backend_contract_mistral_api: respx.Route,
+    tmp_path: Path,
+    process_services: ProcessServices,
+) -> None:
+    """*Prepare*: A client started in a folder that is a symlink to itself,
+      and a project folder.
+    *Do*: Connect, then ask for the project's workspace trust status.
+    *Assert*: The connection initializes and serves the read.
+    """
+    # Prepare
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    project = tmp_path / "project"
+    (project / ".vibe").mkdir(parents=True)
+    (project / ".vibe" / "config.toml").write_text("", encoding="utf-8")
+
+    # Do
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        environment=_client_environment("a", "key-a", loop),
+    )
+    try:
+        status = await connection.host.trust_status(str(project))
+
+        # Assert
+        assert status.details is not None
+        assert Path(status.details.cwd).resolve() == project.resolve()
+    finally:
+        await connection.host.close()
+
+
+@pytest.mark.asyncio
+async def test_the_client_folder_is_resolved_off_the_servers_loop(
+    backend_contract_mistral_api: respx.Route,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A client started in its own folder; building its
+      environment, which resolves that folder, records the thread it runs on.
+    *Do*: Connect.
+    *Assert*: The environment is built on a daemon thread, not the loop's
+      and not a default-executor worker: a slow or network-mounted folder
+      never stalls the other clients, nor holds a worker they need.
+    """
+    # Prepare
+    folder = tmp_path / "project-a"
+    folder.mkdir()
+    build = SessionEnvironment.from_client
+    threads: list[threading.Thread] = []
+
+    def recording(
+        variables: Mapping[str, str], cwd: str | Path | None = None
+    ) -> SessionEnvironment:
+        threads.append(threading.current_thread())
+        return build(variables, cwd)
+
+    monkeypatch.setattr(SessionEnvironment, "from_client", staticmethod(recording))
+
+    # Do
+    connection = await connect_backend_contract_host(
+        session_options=SessionOptions(),
+        capabilities=ClientCapabilities(),
+        process_services=process_services,
+        environment=_client_environment("a", "key-a", folder),
+    )
+    await connection.host.close()
+
+    # Assert
+    assert threads
+    assert threading.current_thread() not in threads
+    assert all(thread.daemon for thread in threads)
+
+
+@pytest.mark.asyncio
+async def test_a_client_folder_that_never_resolves_fails_initialize_in_time(
+    backend_contract_mistral_api: respx.Route,
+    tmp_path: Path,
+    process_services: ProcessServices,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """*Prepare*: A client started in a folder whose resolve never answers,
+      like a hung network mount; the server waits 0.2 s for it.
+    *Do*: Connect.
+    *Assert*: Initialize fails in time, saying the folder did not resolve, so
+      the CLI falls back to a server of its own instead of waiting forever.
+    """
+    # Prepare
+    folder = tmp_path / "hung-mount"
+    folder.mkdir()
+    released = threading.Event()
+    build = SessionEnvironment.from_client
+
+    def hanging(
+        variables: Mapping[str, str], cwd: str | Path | None = None
+    ) -> SessionEnvironment:
+        released.wait(30)
+        return build(variables, cwd)
+
+    monkeypatch.setattr(SessionEnvironment, "from_client", staticmethod(hanging))
+    monkeypatch.setattr(server_module, "_CLIENT_FOLDER_TIMEOUT_SECONDS", 0.2)
+
+    try:
+        # Do / Assert
+        async with asyncio.timeout(5):
+            with pytest.raises(AppServerResponseError, match="did not resolve within"):
+                await connect_backend_contract_host(
+                    session_options=SessionOptions(),
+                    capabilities=ClientCapabilities(),
+                    process_services=process_services,
+                    environment=_client_environment("a", "key-a", folder),
+                )
+    finally:
+        released.set()

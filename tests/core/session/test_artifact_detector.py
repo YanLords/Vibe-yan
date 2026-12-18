@@ -6,6 +6,7 @@ import asyncio
 import json
 from pathlib import Path
 import sys
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -25,6 +26,7 @@ from vibe.core.session.artifact_detector import (
     pr_creation_tool_provider,
     resolve_checked_out_pr,
     resolve_gitlab_repo_id,
+    resolve_own_branch_pr,
 )
 from vibe.utils.session_environment import SessionEnvironment, using_session_environment
 
@@ -359,7 +361,17 @@ class TestResolveCheckedOutPr:
         run.assert_awaited_once()
         assert run.await_args is not None
         assert run.await_args.args == (
-            ["/usr/bin/gh", "pr", "view", "my-branch", "-R", "o/r", "--json", "url"],
+            [
+                "/usr/bin/gh",
+                "pr",
+                "view",
+                "--json",
+                "url,headRefName,isCrossRepository,state",
+                "-R",
+                "o/r",
+                "--",
+                "my-branch",
+            ],
         )
         assert run.await_args.kwargs["cwd"] == "/repo"
 
@@ -389,9 +401,41 @@ class TestResolveCheckedOutPr:
         )
         assert run.await_args is not None
         assert run.await_args.args == (
-            ["/usr/bin/glab", "mr", "view", "!4", "--repo=g/p", "--output", "json"],
+            [
+                "/usr/bin/glab",
+                "mr",
+                "view",
+                "--output",
+                "json",
+                "--repo=g/p",
+                "--",
+                "!4",
+            ],
         )
         assert run.await_args.kwargs["cwd"] == "/repo"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["github", "gitlab"])
+    @pytest.mark.parametrize("branch", ["--web", "-x"])
+    async def test_a_branch_that_looks_like_a_flag_is_passed_as_the_ref(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: Literal["github", "gitlab"],
+        branch: str,
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        run = AsyncMock(return_value=None)
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        assert await resolve_own_branch_pr(provider, branch, "/repo") is None
+
+        assert run.await_args is not None
+        argv = run.await_args.args[0]
+        assert argv[-2:] == ["--", branch]
+        assert argv.index(branch) == len(argv) - 1
 
     @pytest.mark.asyncio
     async def test_the_lookup_runs_in_cwd_without_stdin(
@@ -418,9 +462,10 @@ class TestResolveCheckedOutPr:
             "/usr/bin/gh",
             "pr",
             "view",
-            "5",
             "--json",
-            "url",
+            "url,headRefName,isCrossRepository,state",
+            "--",
+            "5",
         )
         assert mock_exec.call_args.kwargs["cwd"] == "/repo"
         assert mock_exec.call_args.kwargs["stdin"] is asyncio.subprocess.DEVNULL
@@ -539,6 +584,186 @@ class TestResolveCheckedOutPr:
 
         with patch("asyncio.create_subprocess_exec", return_value=mock_proc):
             assert await resolve_checked_out_pr(_gh("my-branch"), "/repo") is None
+
+
+class TestResolveOwnBranchPr:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "stdout", "expected"),
+        [
+            (
+                "github",
+                {
+                    "url": "https://github.com/o/r/pull/9",
+                    "headRefName": "fix/login",
+                    "isCrossRepository": False,
+                    "state": "OPEN",
+                },
+                "https://github.com/o/r/pull/9",
+            ),
+            (
+                "github",
+                {
+                    "url": "https://github.com/o/r/pull/9",
+                    "headRefName": "fix/login",
+                    "isCrossRepository": True,
+                    "state": "OPEN",
+                },
+                None,
+            ),
+            (
+                "github",
+                {
+                    "url": "https://github.com/o/r/pull/9",
+                    "headRefName": "fix/login",
+                    "state": "OPEN",
+                },
+                None,
+            ),
+            (
+                "github",
+                {
+                    "url": "https://github.com/o/r/pull/9",
+                    "headRefName": "other",
+                    "isCrossRepository": False,
+                    "state": "OPEN",
+                },
+                None,
+            ),
+            (
+                "gitlab",
+                {
+                    "web_url": "https://gitlab.com/g/p/-/merge_requests/4",
+                    "source_branch": "fix/login",
+                    "source_project_id": 7,
+                    "target_project_id": 7,
+                    "state": "opened",
+                },
+                "https://gitlab.com/g/p/-/merge_requests/4",
+            ),
+            (
+                "gitlab",
+                {
+                    "web_url": "https://gitlab.com/g/p/-/merge_requests/4",
+                    "source_branch": "fix/login",
+                    "source_project_id": 8,
+                    "target_project_id": 7,
+                    "state": "opened",
+                },
+                None,
+            ),
+            (
+                "gitlab",
+                {
+                    "web_url": "https://gitlab.com/g/p/-/merge_requests/4",
+                    "source_branch": "fix/login",
+                    "state": "opened",
+                },
+                None,
+            ),
+        ],
+        ids=[
+            "github-same-repository",
+            "github-fork",
+            "github-unknown-repository",
+            "github-other-branch",
+            "gitlab-same-project",
+            "gitlab-fork",
+            "gitlab-unknown-project",
+        ],
+    )
+    async def test_only_a_pull_request_from_the_same_repository_counts(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: Literal["github", "gitlab"],
+        stdout: dict[str, object],
+        expected: str | None,
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        run = AsyncMock(return_value=json.dumps(stdout).encode())
+        monkeypatch.setattr("vibe.core.session.artifact_detector._run_cli", run)
+
+        detected = await resolve_own_branch_pr(provider, "fix/login", "/worktree")
+
+        assert (None if detected is None else detected.url) == expected
+        assert run.await_args is not None
+        assert run.await_args.args[0][-2:] == ["--", "fix/login"]
+        assert run.await_args.kwargs["cwd"] == "/worktree"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("provider", "state", "expected"),
+        [
+            ("github", "OPEN", True),
+            ("github", "MERGED", False),
+            ("github", "CLOSED", False),
+            ("github", None, False),
+            ("gitlab", "opened", True),
+            ("gitlab", "merged", False),
+            ("gitlab", "closed", False),
+            ("gitlab", "locked", False),
+        ],
+    )
+    async def test_only_an_open_pull_request_counts(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider: Literal["github", "gitlab"],
+        state: str | None,
+        expected: bool,
+    ):
+        view: dict[str, object] = (
+            {
+                "url": "https://github.com/o/r/pull/9",
+                "headRefName": "fix/login",
+                "isCrossRepository": False,
+                "isDraft": True,
+            }
+            if provider == "github"
+            else {
+                "web_url": "https://gitlab.com/g/p/-/merge_requests/4",
+                "source_branch": "fix/login",
+                "source_project_id": 7,
+                "target_project_id": 7,
+                "draft": True,
+            }
+        )
+        if state is not None:
+            view["state"] = state
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector._run_cli",
+            AsyncMock(return_value=json.dumps(view).encode()),
+        )
+
+        detected = await resolve_own_branch_pr(provider, "fix/login", "/worktree")
+
+        assert (detected is not None) == expected
+
+    @pytest.mark.asyncio
+    async def test_a_checked_out_pull_request_counts_whatever_its_state(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector.find_cli_binary",
+            lambda name: f"/usr/bin/{name}",
+        )
+        monkeypatch.setattr(
+            "vibe.core.session.artifact_detector._run_cli",
+            AsyncMock(
+                return_value=b'{"url": "https://github.com/o/r/pull/9", "state": "MERGED"}'
+            ),
+        )
+
+        detected = await resolve_checked_out_pr(_gh("9"), "/repo")
+
+        assert detected is not None
+        assert detected.number == 9
 
 
 class TestExtractPrFromOutput:

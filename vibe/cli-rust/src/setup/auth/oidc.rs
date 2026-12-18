@@ -3,16 +3,22 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{timeout_at, Instant};
 
 use super::browser_sign_in::SignInHandle;
-pub use super::oidc_sink::OidcCancel;
-use super::oidc_sink::{Attempt, EventSink, PollCompletion};
+pub use super::oidc_sink::{
+    parse_cancel_completion, CancelCompletion, OidcCancel, OidcPoll, OidcStart, OidcStatus,
+};
+use super::oidc_sink::{Attempt, EventSink, OidcFailure, PollCompletion};
+pub use super::oidc_tenants::{
+    display_org_name, list_tenants, match_suggested_tenant, select_tenant, OidcListTenants,
+    OidcSelectTenant, OidcTenantOption, OidcTenantRef, SETUP_OIDC_LIST_TENANTS,
+    SETUP_OIDC_SELECT_TENANT,
+};
 use super::rpc::{call, SetupError};
-use super::sign_in_flow::{SignInEvent, SignInStatus, StoredApiKeyRemoval};
+use super::sign_in_flow::{OidcFallbackReason, SignInEvent, SignInStatus, StoredApiKeyRemoval};
 use crate::server::{CliAuthMechanism, Client};
 use crate::work::Work;
 
@@ -24,58 +30,20 @@ pub const MAX_DEVICE_FLOW_TIMEOUT: Duration = Duration::from_secs(1800);
 const DEVICE_DEADLINE_GRACE: Duration = Duration::from_secs(30);
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OidcStart {
-    pub attempt_id: String,
-    #[serde(default)]
-    pub flow: Option<String>,
-}
-
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OidcStatus {
-    Waiting,
-    Exchanging,
-    Completed,
-    Failed,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OidcPoll {
-    pub status: OidcStatus,
-    pub authorization_url: Option<String>,
-    pub detail: Option<String>,
-    #[serde(default)]
-    pub verification_uri: Option<String>,
-    #[serde(default)]
-    pub verification_uri_complete: Option<String>,
-    #[serde(default)]
-    pub user_code: Option<String>,
-    #[serde(default)]
-    pub expires_in: Option<u64>,
-    #[serde(default)]
-    pub cli_auth_mechanism: Option<String>,
-    #[serde(default)]
-    pub stored_api_key_removal: Option<String>,
-    #[serde(default)]
-    pub shell_api_key_preserved: bool,
-}
-
 pub async fn start(client: &Client) -> Result<OidcStart, SetupError> {
-    start_with_options(client, None, false).await
+    start_with_options(client, None, false, false, None).await
 }
 
 pub async fn start_with_flow(client: &Client, flow: Option<&str>) -> Result<OidcStart, SetupError> {
-    start_with_options(client, flow, false).await
+    start_with_options(client, flow, false, false, None).await
 }
 
-pub async fn start_with_options(
-    client: &Client,
+pub(super) fn start_params(
     flow: Option<&str>,
     remove_stored_api_key: bool,
-) -> Result<OidcStart, SetupError> {
+    defer_api_key_cleanup: bool,
+    trigger: Option<&str>,
+) -> serde_json::Value {
     let mut params = serde_json::Map::new();
     if let Some(flow) = flow {
         params.insert("flow".into(), json!(flow));
@@ -83,7 +51,24 @@ pub async fn start_with_options(
     if remove_stored_api_key {
         params.insert("removeStoredApiKey".into(), json!(true));
     }
-    let value = call(client, SETUP_OIDC_START, serde_json::Value::Object(params)).await?;
+    if defer_api_key_cleanup {
+        params.insert("deferApiKeyCleanup".into(), json!(true));
+    }
+    if let Some(trigger) = trigger {
+        params.insert("trigger".into(), json!(trigger));
+    }
+    serde_json::Value::Object(params)
+}
+
+pub async fn start_with_options(
+    client: &Client,
+    flow: Option<&str>,
+    remove_stored_api_key: bool,
+    defer_api_key_cleanup: bool,
+    trigger: Option<&str>,
+) -> Result<OidcStart, SetupError> {
+    let params = start_params(flow, remove_stored_api_key, defer_api_key_cleanup, trigger);
+    let value = call(client, SETUP_OIDC_START, params).await?;
     serde_json::from_value(value).map_err(|error| SetupError::Failed(error.to_string()))
 }
 
@@ -94,39 +79,49 @@ pub async fn poll(client: &Client, attempt_id: &str) -> Result<OidcPoll, SetupEr
 
 pub fn spawn(client: Arc<Client>) -> SignInHandle {
     let (tx, rx) = mpsc::channel(16);
-    SignInHandle::oidc(rx, spawn_into(client, EventSink::Wizard(tx), false))
+    let (cancel, _done) = spawn_into(client, EventSink::Wizard(tx));
+    SignInHandle::oidc(rx, cancel)
 }
 
-/// Spawn an OIDC sign-in flow for API-key migration, streaming directly into `ui_tx`.
+/// Spawn an OIDC sign-in flow for API-key migration, streaming directly into `tx`.
 pub fn spawn_migration(
     client: Arc<Client>,
-    ui_tx: crate::ui_event::Sender,
+    tx: crate::ui_event::Sender,
     generation: u64,
 ) -> OidcCancel {
-    let sink = EventSink::Migration {
-        tx: ui_tx,
-        generation,
-    };
-    OidcCancel(Some(spawn_into(client, sink, true)))
+    OidcCancel::from_channels(spawn_into(client, EventSink::Migration { tx, generation }))
+}
+
+/// Spawn an OIDC sign-in flow for 401 recovery without removing local keys.
+pub fn spawn_recovery(
+    client: Arc<Client>,
+    tx: crate::ui_event::Sender,
+    generation: u64,
+) -> OidcCancel {
+    OidcCancel::from_channels(spawn_into(client, EventSink::Recovery { tx, generation }))
 }
 
 fn spawn_into(
     client: Arc<Client>,
     sink: EventSink,
-    remove_stored_api_key: bool,
-) -> oneshot::Sender<Work> {
+) -> (oneshot::Sender<Work>, oneshot::Receiver<()>) {
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    // Busy from the spawn until the flow first parks on a poll or ends.
+    let (done_tx, done_rx) = oneshot::channel();
     let mut busy = Some(Work::start());
     crate::work::spawn_daemon(async move {
-        if let Err(message) = run(client, &sink, cancel_rx, &mut busy, remove_stored_api_key).await
-        {
-            let _ = sink.send(SignInEvent::Failed { message }).await;
+        if let Err(err) = run(client, &sink, cancel_rx, &mut busy).await {
+            let _ = sink
+                .send(SignInEvent::Failed {
+                    message: err.message,
+                    error_type: err.error_type,
+                    error_reason: err.error_reason,
+                })
+                .await;
         }
-        // Outlives `run`: a failure's event and the attempt's cancel are sent before it drops.
         drop(busy);
+        drop(done_tx);
     });
-    cancel_tx
+    (cancel_tx, done_rx)
 }
 
 async fn run(
@@ -134,18 +129,18 @@ async fn run(
     tx: &EventSink,
     mut cancel: oneshot::Receiver<Work>,
     busy: &mut Option<Work>,
-    remove_stored_api_key: bool,
-) -> Result<(), String> {
+) -> Result<(), OidcFailure> {
     let deadline = Instant::from_std(crate::clock::real_now()) + FLOW_TIMEOUT;
-    // Learn the attempt ID even when cancellation is queued during start.
-    let response = timeout_at(
-        deadline,
-        start_with_options(&client, None, remove_stored_api_key),
-    )
-    .await
-    .map_err(|_| "Browser sign-in expired.".to_owned())?
-    .map_err(error_message)?;
+    let (remove_key, defer_cleanup, trigger) = match tx {
+        EventSink::Wizard(_) => (false, false, None),
+        EventSink::Migration { .. } => (true, true, None),
+        EventSink::Recovery { .. } => (false, false, Some("recovery")),
+    };
+    let (response, deferred) =
+        super::oidc_tenants::start_for_run(&client, deadline, remove_key, defer_cleanup, trigger)
+            .await?;
     let is_device_flow = response.flow.as_deref() == Some("device");
+    let attempt_id = response.attempt_id.clone();
     let mut attempt = Attempt {
         client,
         id: Some(response.attempt_id),
@@ -153,19 +148,22 @@ async fn run(
     if is_device_flow {
         tx.send(SignInEvent::DeviceFlowStarted).await?;
     }
+    let mut deferred_done = None;
     let stopping = match cancel.try_recv() {
         Ok(work) => Some(work),
         Err(oneshot::error::TryRecvError::Closed) => None,
         Err(oneshot::error::TryRecvError::Empty) => tokio::select! {
             biased;
-            // Prefer an already-resolved completion over a same-tick cancel.
             result = authenticate(&mut attempt, tx, busy, deadline, is_device_flow) => {
                 match result {
+                    Ok(done) if deferred => {
+                        deferred_done = Some(done);
+                        None
+                    }
                     Ok(done) => return tx.send_completed(done).await,
                     Err(err) => {
-                        if let Some(done) = attempt.cancel_and_check_bounded(busy, tx.clone()).await
-                        {
-                            return tx.send_completed(done.into()).await;
+                        if let Some(done) = attempt.cancel_and_check_bounded(busy, tx.clone()).await {
+                            return tx.send_completed(done).await;
                         }
                         return Err(err);
                     }
@@ -174,9 +172,32 @@ async fn run(
             work = &mut cancel => work.ok(),
         },
     };
+    let stopping = if let Some(done) = deferred_done {
+        // Keep attempt.id live so Esc during tenant finalization reconciles via setup/oidc-cancel.
+        attempt.id = Some(attempt_id.clone());
+        match cancel.try_recv() {
+            Ok(work) => Some(work),
+            Err(oneshot::error::TryRecvError::Closed) => None,
+            Err(oneshot::error::TryRecvError::Empty) => tokio::select! {
+                biased;
+                res = super::oidc_tenants::finalize_migration_tenants(
+                    &attempt.client,
+                    &attempt_id,
+                    done,
+                    tx,
+                ) => {
+                    attempt.id = None;
+                    return res;
+                }
+                work = &mut cancel => work.ok(),
+            },
+        }
+    } else {
+        stopping
+    };
     *busy = stopping;
     if let Some(done) = attempt.cancel_and_check(busy).await {
-        let _ = tx.send_completed(done.into()).await;
+        let _ = tx.send_completed(done).await;
     }
     Ok(())
 }
@@ -187,20 +208,19 @@ async fn authenticate(
     busy: &mut Option<Work>,
     mut deadline: Instant,
     mut is_device_flow: bool,
-) -> Result<PollCompletion, String> {
+) -> Result<PollCompletion, OidcFailure> {
     let mut prompted = false;
     loop {
-        let result = timeout_at(
-            deadline,
-            poll(
-                &attempt.client,
-                attempt.id.as_deref().expect("active attempt"),
-            ),
-        )
-        .await
-        .map_err(|_| expired_message(is_device_flow))?
-        .map_err(error_message)?;
+        let id = attempt.id.as_deref().expect("active attempt");
+        let result = timeout_at(deadline, poll(&attempt.client, id))
+            .await
+            .map_err(|_| OidcFailure::expired(is_device_flow))?
+            .map_err(OidcFailure::from_setup_error)?;
         if !prompted {
+            let fallback_reason = result
+                .fallback_reason
+                .as_deref()
+                .and_then(OidcFallbackReason::from_wire);
             if let (Some(uri), Some(code)) =
                 (result.verification_uri.as_ref(), result.user_code.as_ref())
             {
@@ -216,9 +236,11 @@ async fn authenticate(
                     verification_uri: uri.clone(),
                     verification_uri_complete: result.verification_uri_complete.clone(),
                     user_code: code.clone(),
+                    fallback_reason,
                 })
                 .await?;
-                status(tx, SignInStatus::Waiting).await?;
+                tx.send(SignInEvent::StatusChanged(SignInStatus::Waiting))
+                    .await?;
                 prompted = true;
             } else if let Some(url) = result.authorization_url {
                 is_device_flow = false;
@@ -226,58 +248,51 @@ async fn authenticate(
                     sign_in_url: url.clone(),
                 })
                 .await?;
-                status(tx, SignInStatus::OpeningBrowser).await?;
+                tx.send(SignInEvent::StatusChanged(SignInStatus::OpeningBrowser))
+                    .await?;
                 crate::external_url::open(&url);
-                status(tx, SignInStatus::Waiting).await?;
+                tx.send(SignInEvent::StatusChanged(SignInStatus::Waiting))
+                    .await?;
                 prompted = true;
+            } else if !is_device_flow && fallback_reason.is_some() {
+                is_device_flow = true;
+                tx.send(SignInEvent::DeviceFlowStarted).await?;
             }
         }
         match result.status {
             OidcStatus::Waiting => {}
-            OidcStatus::Exchanging => status(tx, SignInStatus::Exchanging).await?,
+            OidcStatus::Exchanging => {
+                tx.send(SignInEvent::StatusChanged(SignInStatus::Exchanging))
+                    .await?;
+            }
             OidcStatus::Failed => {
-                return Err(result.detail.unwrap_or_else(|| "Sign-in failed.".into()))
+                return Err(OidcFailure::from_poll(
+                    result.detail,
+                    result.error_type,
+                    result.error_reason,
+                ))
             }
             OidcStatus::Completed => {
                 attempt.id = None;
-                status(tx, SignInStatus::Completed).await?;
-                let cli_auth_mechanism = result
-                    .cli_auth_mechanism
-                    .as_deref()
-                    .and_then(CliAuthMechanism::from_wire);
-                let stored_api_key_removal = result
-                    .stored_api_key_removal
-                    .as_deref()
-                    .and_then(StoredApiKeyRemoval::from_wire);
+                tx.send(SignInEvent::StatusChanged(SignInStatus::Completed))
+                    .await?;
                 return Ok(PollCompletion {
-                    cli_auth_mechanism,
-                    stored_api_key_removal,
+                    cli_auth_mechanism: result
+                        .cli_auth_mechanism
+                        .as_deref()
+                        .and_then(CliAuthMechanism::from_wire),
+                    stored_api_key_removal: result
+                        .stored_api_key_removal
+                        .as_deref()
+                        .and_then(StoredApiKeyRemoval::from_wire),
                     shell_api_key_preserved: result.shell_api_key_preserved,
+                    storage_notice: result.storage_notice,
                 });
             }
         }
         busy.take();
         timeout_at(deadline, crate::clock::sleep_real(POLL_INTERVAL))
             .await
-            .map_err(|_| expired_message(is_device_flow))?;
-    }
-}
-
-fn expired_message(is_device_flow: bool) -> String {
-    if is_device_flow {
-        "Device sign-in expired.".to_owned()
-    } else {
-        "Browser sign-in expired.".to_owned()
-    }
-}
-
-async fn status(tx: &EventSink, value: SignInStatus) -> Result<(), String> {
-    tx.send(SignInEvent::StatusChanged(value)).await
-}
-
-fn error_message(error: SetupError) -> String {
-    match error {
-        SetupError::Unavailable => "This app-server does not support OIDC sign-in.".into(),
-        SetupError::Failed(message) => message,
+            .map_err(|_| OidcFailure::expired(is_device_flow))?;
     }
 }

@@ -2,7 +2,7 @@
 
 use serde_json::json;
 
-use vibe_rs::commands::simple::whoami_text;
+use vibe_rs::commands::whoami::whoami_text;
 use vibe_rs::post_ready::AccountReads;
 
 fn reads(account: serde_json::Value) -> AccountReads {

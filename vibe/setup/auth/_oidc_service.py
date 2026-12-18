@@ -37,6 +37,8 @@ from vibe.setup.auth._oidc_config import (
     OidcError,
     OidcErrorReason,
     OidcFlow,
+    OidcFlowFallback,
+    OidcFlowFallbackReason,
     OidcFlowPreference,
     is_explicit_oidc_flow,
     oidc_enabled,
@@ -45,6 +47,7 @@ from vibe.setup.auth._oidc_config import (
 )
 from vibe.setup.auth._oidc_credentials import (
     OidcCredentialStore,
+    OidcSignOutIncompleteError,
     OidcStorageError,
     OidcTokens,
     bump_oidc_slot_generation,
@@ -148,7 +151,7 @@ async def _persist_oidc_mechanism_on_complete() -> None:
         logger.warning("Could not persist OIDC authentication mechanism: %s", exc)
 
 
-async def _close_device_session(
+async def _close_session(
     session: AsyncOAuth2Client | None, *, ignore_errors: bool
 ) -> None:
     if session is None:
@@ -159,7 +162,7 @@ async def _close_device_session(
         if not ignore_errors:
             raise
         logger.debug(
-            "Ignoring OIDC device session close error before browser fallback: %s",
+            "Ignoring OIDC session close error before flow fallback: %s",
             type(exc).__name__,
         )
 
@@ -175,9 +178,7 @@ class _CallbackBindError(Exception):
         self.detail = detail
 
 
-def _callback_bind_detail(
-    redirect_uri: str, exc: OSError, *, suggest_device: bool
-) -> str:
+def _callback_bind_detail(redirect_uri: str, exc: OSError) -> str:
     try:
         port = urlsplit(redirect_uri).port
     except ValueError:
@@ -192,25 +193,21 @@ def _callback_bind_detail(
             if port
             else "The local sign-in callback port"
         )
-        if suggest_device:
-            return (
-                f"{subject} is already in use; close the program using it, "
-                "or set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
-            )
         return f"{subject} is already in use; close the program using it and try again"
-    prefix = (
+    return (
         f"Could not open the local sign-in callback on port {port}"
         if port
         else "Could not open the local sign-in callback port"
     )
-    if suggest_device:
-        return f"{prefix}; set VIBE_CLI_OIDC_FLOW=device to sign in with a device code"
-    return prefix
 
 
 def _record_attempt_failure(attempt: OidcAttempt, exc: Exception) -> None:
     """Classify a login failure into closed-vocabulary telemetry fields without
     retaining raw OAuth, HTTP, or keyring details.
+
+    Contract: ``OidcStorageError`` messages are user-safe (sanitized at the
+    storage boundary, with no backend errors, secrets, or raw paths) and are
+    surfaced as-is in ``OidcAttempt.detail``.
     """
     attempt.status = "failed"
     if isinstance(exc, OidcError):
@@ -220,6 +217,7 @@ def _record_attempt_failure(attempt: OidcAttempt, exc: Exception) -> None:
         return
     attempt.detail = "OIDC sign-in failed; check issuer, client registration, and token storage availability"
     if isinstance(exc, OidcStorageError):
+        attempt.detail = str(exc) or attempt.detail
         attempt.error_type = "storage_error"
         attempt.error_reason = "storage_error"
         return
@@ -241,10 +239,26 @@ def _record_attempt_failure(attempt: OidcAttempt, exc: Exception) -> None:
         attempt.error_reason = "unexpected_error"
 
 
+def _record_device_failure(
+    attempt: OidcAttempt,
+    exc: Exception,
+    *,
+    callback_bind_error: _CallbackBindError | None,
+) -> None:
+    _record_attempt_failure(attempt, exc)
+    if callback_bind_error is None:
+        return
+    attempt.flow_fallback_reason = "callback_bind_error"
+    if attempt.detail:
+        attempt.detail = f"{callback_bind_error.detail}; device sign-in also failed: {attempt.detail}"
+
+
 @dataclass(slots=True)
 class OidcAttempt:
     attempt_id: str
     flow: OidcFlow = "browser"
+    flow_fallback: OidcFlowFallback | None = None
+    flow_fallback_reason: OidcFlowFallbackReason | None = None
     authorization_url: str | None = None
     verification_uri: str | None = None
     verification_uri_complete: str | None = None
@@ -257,6 +271,8 @@ class OidcAttempt:
     task: asyncio.Task[None] | None = None
     started_at: float = field(default_factory=time.monotonic)
     started_timestamp: float = field(default_factory=time.time)
+    completed_tokens: OidcTokens | None = None
+    storage_notice: str | None = None
     _done_notified: bool = False
 
 
@@ -302,7 +318,7 @@ class OidcService:
         selected_flow = resolve_oidc_flow(flow, delegated=delegated)
         explicit_flow = is_explicit_oidc_flow(flow)
         allow_browser_fallback = selected_flow == "device" and not explicit_flow
-        suggest_device = not explicit_flow
+        allow_device_fallback = selected_flow == "browser" and not explicit_flow
         async with self._lock:
             await self.cancel()
             attempt = OidcAttempt(secrets.token_urlsafe(24), flow=selected_flow)
@@ -317,20 +333,76 @@ class OidcService:
                     attempt, allow_browser_fallback=allow_browser_fallback
                 )
                 if selected_flow == "device"
-                else self._complete(attempt, suggest_device=suggest_device)
+                else self._complete(
+                    attempt, allow_device_fallback=allow_device_fallback
+                )
             )
             attempt.task = asyncio.create_task(coro)
             return attempt
+
+    async def _open_callback(self, state: str) -> OidcCallback:
+        callback = OidcCallback(self.client.config.redirect_uri, state)
+        try:
+            await callback.__aenter__()
+        except OSError as exc:
+            await callback.__aexit__()
+            raise _CallbackBindError(
+                _callback_bind_detail(self.client.config.redirect_uri, exc)
+            ) from exc
+        except BaseException:
+            await callback.__aexit__()
+            raise
+        return callback
+
+    async def _complete_browser_exchange(
+        self,
+        attempt: OidcAttempt,
+        session: AsyncOAuth2Client,
+        metadata: OidcMetadata,
+        callback: OidcCallback,
+        *,
+        verifier: str,
+        nonce: str,
+    ) -> None:
+        extra = (
+            {"audience": self.client.config.audience}
+            if self.client.config.audience
+            else {}
+        )
+        attempt.authorization_url, _ = session.create_authorization_url(
+            metadata.authorization_endpoint,
+            state=callback.state,
+            code_verifier=verifier,
+            nonce=nonce,
+            **extra,
+        )
+        response = await callback.result
+        require_oidc_enabled()
+        attempt.status = "exchanging"
+        raw = await session.fetch_token(
+            metadata.token_endpoint,
+            authorization_response=response,
+            state=callback.state,
+            code_verifier=verifier,
+        )
+        tokens = await self.client.validated_tokens(session, metadata, raw, nonce=nonce)
+        async with self._lock:
+            storage_notice = await self._save_and_notify_credentials(tokens)
+        attempt.completed_tokens = tokens
+        attempt.storage_notice = storage_notice
+        attempt.status = "completed"
 
     async def _complete(
         self,
         attempt: OidcAttempt,
         *,
         metadata: OidcMetadata | None = None,
-        suggest_device: bool = False,
+        allow_device_fallback: bool = False,
     ) -> None:
         session: AsyncOAuth2Client | None = None
         callback: OidcCallback | None = None
+        fallback_to_device = False
+        callback_bind_error: _CallbackBindError | None = None
         try:
             async with asyncio.timeout(300):
                 require_oidc_enabled()
@@ -343,56 +415,52 @@ class OidcService:
                     secrets.token_urlsafe(32),
                     secrets.token_urlsafe(32),
                 )
-                callback = OidcCallback(self.client.config.redirect_uri, state)
-                try:
-                    await callback.__aenter__()
-                except OSError as exc:
-                    raise _CallbackBindError(
-                        _callback_bind_detail(
-                            self.client.config.redirect_uri,
-                            exc,
-                            suggest_device=suggest_device,
-                        )
-                    ) from exc
-                extra = (
-                    {"audience": self.client.config.audience}
-                    if self.client.config.audience
-                    else {}
+                callback = await self._open_callback(state)
+                await self._complete_browser_exchange(
+                    attempt, session, metadata, callback, verifier=verifier, nonce=nonce
                 )
-                attempt.authorization_url, _ = session.create_authorization_url(
-                    metadata.authorization_endpoint,
-                    state=state,
-                    code_verifier=verifier,
-                    nonce=nonce,
-                    **extra,
+        except _CallbackBindError as exc:
+            if (
+                allow_device_fallback
+                and metadata is not None
+                and metadata.device_authorization_endpoint
+            ):
+                logger.warning(
+                    "OIDC local callback port unavailable in auto mode; "
+                    "falling back to device sign-in"
                 )
-                response = await callback.result
-                require_oidc_enabled()
-                attempt.status = "exchanging"
-                raw = await session.fetch_token(
-                    metadata.token_endpoint,
-                    authorization_response=response,
-                    state=callback.state,
-                    code_verifier=verifier,
-                )
-                tokens = await self.client.validated_tokens(
-                    session, metadata, raw, nonce=nonce
-                )
-                async with self._lock:
-                    await self._save_and_notify_credentials(tokens)
-                attempt.status = "completed"
+                callback_bind_error = exc
+                fallback_to_device = True
+            else:
+                if allow_device_fallback and metadata is not None:
+                    attempt.flow_fallback = "skipped_unsupported"
+                _record_attempt_failure(attempt, exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _record_attempt_failure(attempt, exc)
         finally:
-            self._notify_attempt_done(attempt)
             try:
-                if callback is not None:
-                    await callback.__aexit__()
+                try:
+                    if callback is not None:
+                        await callback.__aexit__()
+                finally:
+                    await _close_session(session, ignore_errors=fallback_to_device)
+            except BaseException:
+                fallback_to_device = False
+                raise
             finally:
-                if session is not None:
-                    await cast(httpx2.AsyncClient, session).aclose()
+                if not fallback_to_device:
+                    self._notify_attempt_done(attempt)
+        if fallback_to_device:
+            attempt.flow = "device"
+            attempt.flow_fallback = "browser_to_device"
+            await self._complete_device(
+                attempt,
+                metadata=metadata,
+                allow_browser_fallback=False,
+                callback_bind_error=callback_bind_error,
+            )
 
     async def _poll_device_tokens(
         self,
@@ -462,21 +530,59 @@ class OidcService:
                 return None
             raise
 
+    def _handle_device_unsupported(
+        self,
+        attempt: OidcAttempt,
+        exc: DeviceFlowUnsupportedError,
+        *,
+        allow_browser_fallback: bool,
+        callback_bind_error: _CallbackBindError | None,
+    ) -> bool:
+        if allow_browser_fallback:
+            logger.info(
+                "OIDC device flow unavailable in auto mode; falling back to browser sign-in"
+            )
+            return True
+        if callback_bind_error is not None:
+            logger.warning(
+                "OIDC device flow fallback unavailable; surfacing callback bind error"
+            )
+            attempt.flow = "browser"
+            attempt.flow_fallback = "skipped_unsupported"
+            attempt.flow_fallback_reason = None
+            _record_attempt_failure(attempt, callback_bind_error)
+            return False
+        _record_attempt_failure(
+            attempt,
+            OidcError(
+                f"{exc}; set VIBE_CLI_OIDC_FLOW=browser to use browser sign-in",
+                reason=exc.reason,
+            ),
+        )
+        return False
+
     async def _complete_device(
-        self, attempt: OidcAttempt, *, allow_browser_fallback: bool = False
+        self,
+        attempt: OidcAttempt,
+        *,
+        metadata: OidcMetadata | None = None,
+        allow_browser_fallback: bool = False,
+        callback_bind_error: _CallbackBindError | None = None,
     ) -> None:
         session: AsyncOAuth2Client | None = None
-        metadata: OidcMetadata | None = None
         fallback_to_browser = False
         try:
             async with asyncio.timeout(_DEVICE_REQUEST_TIMEOUT_SECONDS):
                 require_oidc_enabled()
                 session = self.client.session()
-                metadata = await self.client.discover(session)
+                if metadata is None:
+                    metadata = await self.client.discover(session)
                 require_oidc_enabled()
                 device_auth = await self.client.request_device_authorization(
                     session, metadata
                 )
+            if callback_bind_error is not None:
+                attempt.flow_fallback_reason = "callback_bind_error"
             attempt.verification_uri = device_auth.verification_uri
             attempt.verification_uri_complete = device_auth.verification_uri_complete
             attempt.user_code = device_auth.user_code
@@ -491,29 +597,26 @@ class OidcService:
                     session, metadata, raw, nonce=None
                 )
             async with self._lock:
-                await self._save_and_notify_credentials(tokens)
+                storage_notice = await self._save_and_notify_credentials(tokens)
+            attempt.completed_tokens = tokens
+            attempt.storage_notice = storage_notice
             attempt.status = "completed"
         except DeviceFlowUnsupportedError as exc:
-            if allow_browser_fallback:
-                logger.info(
-                    "OIDC device flow unavailable in auto mode; falling back to browser sign-in"
-                )
-                fallback_to_browser = True
-            else:
-                _record_attempt_failure(
-                    attempt,
-                    OidcError(
-                        f"{exc}; set VIBE_CLI_OIDC_FLOW=browser to use browser sign-in",
-                        reason=exc.reason,
-                    ),
-                )
+            fallback_to_browser = self._handle_device_unsupported(
+                attempt,
+                exc,
+                allow_browser_fallback=allow_browser_fallback,
+                callback_bind_error=callback_bind_error,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            _record_attempt_failure(attempt, exc)
+            _record_device_failure(
+                attempt, exc, callback_bind_error=callback_bind_error
+            )
         finally:
             try:
-                await _close_device_session(session, ignore_errors=fallback_to_browser)
+                await _close_session(session, ignore_errors=fallback_to_browser)
             except BaseException:
                 fallback_to_browser = False
                 raise
@@ -522,7 +625,8 @@ class OidcService:
                     self._notify_attempt_done(attempt)
         if fallback_to_browser:
             attempt.flow = "browser"
-            await self._complete(attempt, metadata=metadata, suggest_device=False)
+            attempt.flow_fallback = "device_to_browser"
+            await self._complete(attempt, metadata=metadata)
 
     def _notify_attempt_done(self, attempt: OidcAttempt) -> None:
         if self.on_attempt_done is None or attempt._done_notified:
@@ -559,13 +663,14 @@ class OidcService:
             await asyncio.gather(attempt.task, return_exceptions=True)
         self._notify_attempt_done(attempt)
 
-    async def _save_and_notify_credentials(self, tokens: OidcTokens) -> None:
+    async def _save_and_notify_credentials(self, tokens: OidcTokens) -> str | None:
         require_oidc_enabled()
         previous = await self._load_stored_for_invalidation()
-        await self.store.save(tokens, complete_on_cancel=True)
+        storage_notice = await self.store.save(tokens, complete_on_cancel=True)
         await _persist_oidc_mechanism_on_complete()
         replaced = (previous, tokens) if previous is not None else (tokens,)
         self._notify_replaced_credentials(replaced)
+        return storage_notice
 
     async def _load_stored_for_invalidation(self) -> OidcTokens | None:
         peek = getattr(self.store, "peek_cached", None)
@@ -610,7 +715,9 @@ class OidcService:
     async def clear(self) -> None:
         await self.clear_session()
 
-    async def clear_session(self, *, require_flag: bool | None = None) -> bool:
+    async def clear_session(
+        self, *, require_flag: bool | None = None, cancel_attempt: bool = True
+    ) -> bool:
         enforce_flag = self._require_flag if require_flag is None else require_flag
         if enforce_flag and not oidc_enabled():
             if not has_configured_cli_oidc() and not await asyncio.to_thread(
@@ -629,16 +736,23 @@ class OidcService:
         clear_default_cli_tenant_resolver()
         self._notify_credentials_changed()
         async with self._lock:
-            await self.cancel()
-            taken_tokens = await self.store.take_all()
+            if cancel_attempt:
+                await self.cancel()
+            incomplete: OidcSignOutIncompleteError | None = None
+            try:
+                taken_tokens = await self.store.take_all()
+            except OidcSignOutIncompleteError as exc:
+                incomplete, taken_tokens = exc, exc.taken
             await asyncio.to_thread(_clear_persisted_oidc_mechanism)
             clear_default_cli_tenant_resolver()
             self._notify_replaced_credentials(taken_tokens)
+        for tokens in taken_tokens:
+            await self._revoke(tokens)
+        if incomplete is not None:
+            raise incomplete
         if not taken_tokens:
             logger.info("OIDC sign-out skipped revocation: no readable stored session")
             return False
-        for tokens in taken_tokens:
-            await self._revoke(tokens)
         return True
 
     async def _revoke(self, tokens: OidcTokens) -> None:
@@ -670,9 +784,11 @@ class OidcService:
                 "OIDC refresh token revocation failed (%s); signed out locally", reason
             )
 
-    async def access_tokens(self, *, force_refresh: bool = False) -> OidcTokens:
+    async def access_tokens(
+        self, *, force_refresh: bool = False, require_fresh_id_token: bool = False
+    ) -> OidcTokens:
         tokens, _generation = await self._access_tokens_with_generation(
-            force_refresh=force_refresh
+            force_refresh=force_refresh, require_fresh_id_token=require_fresh_id_token
         )
         return tokens
 

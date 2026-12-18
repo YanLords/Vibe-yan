@@ -22,6 +22,7 @@ pub enum Kind {
     ProviderKey,
     Theme,
     Model,
+    Org,
     LogLevel,
     Thinking,
     Mode,
@@ -34,8 +35,10 @@ pub enum Kind {
     Hooks,
     Skills,
     Context,
+    Usage,
     McpOAuth,
     ConnectorAuth,
+    OidcRecovery,
     OidcMigration,
     Goal,
 }
@@ -74,7 +77,7 @@ pub(crate) fn draw(
     selection::draw_transcript(app, f, transcript);
     // Navigation mode can walk the conversation above an approval or question box.
     crate::session_nav::settled(app);
-    super::draw_loading_area(app, f, loading, area.height);
+    super::draw_loading_area(app, f, loading);
     selection::loading_region(app, f, loading, Rect::default());
     mouse::register_region(app, box_area, kind.target());
     let content = content(box_area);
@@ -105,7 +108,7 @@ pub(crate) fn content(area: Rect) -> Rect {
 
 /// Rows a box can take on `area`: all but the loading row, the goal row, the footer and a few transcript rows.
 pub(crate) fn room(app: &App, area: Rect) -> u16 {
-    let used = super::loading_height(app, area.width, area.height)
+    let used = super::loading_height(app, area.width)
         + goal_row::height(app)
         + super::reverse_search::height(app, area.width);
     area.height
@@ -116,7 +119,7 @@ pub(crate) fn room(app: &App, area: Rect) -> u16 {
 fn chunks(app: &App, area: Rect, box_height: u16) -> [Rect; 5] {
     Layout::vertical([
         Constraint::Min(1),
-        Constraint::Length(super::loading_height(app, area.width, area.height)),
+        Constraint::Length(super::loading_height(app, area.width)),
         Constraint::Length(goal_row::height(app)),
         Constraint::Length(box_height),
         Constraint::Length(super::reverse_search::height(app, area.width)),

@@ -168,6 +168,7 @@ async fn completed_status_emits_credential_free_completion() {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            ..
         })
     ));
     drop(handle);
@@ -213,14 +214,15 @@ async fn complete_oidc_submits_choices_without_changing_the_gateway() {
         &mut wizard,
         &mut None,
         &client,
-        Action::CompleteOidc(Some(CliAuthMechanism::Oidc)),
+        Action::CompleteOidc(Some(CliAuthMechanism::Oidc), None),
     )
     .await;
     assert!(matches!(close, Some(actions::Close::Completed(..))));
     let requests = fake_server::requests(&client).await;
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0]["method"], "setup/submit-choices");
-    assert_eq!(requests[0]["params"], expected);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["method"], oidc::SETUP_OIDC_LIST_TENANTS);
+    assert_eq!(requests[1]["method"], "setup/submit-choices");
+    assert_eq!(requests[1]["params"], expected);
     assert_eq!(wizard.context, wizard.config);
     assert!(!wizard.open);
 }
@@ -359,6 +361,8 @@ fn server_device_early_failed() {
                 "status": "failed",
                 "authorizationUrl": null,
                 "detail": "OIDC issuer does not support the device authorization flow",
+                "errorType": "oidc_error",
+                "errorReason": "provider_error",
             }),
             _ => json!({}),
         })
@@ -384,6 +388,7 @@ async fn device_flow_completes_without_opening_browser() {
             verification_uri,
             verification_uri_complete,
             user_code,
+            fallback_reason,
         }) => {
             assert_eq!(verification_uri, "https://auth.mistral.ai/device");
             assert_eq!(
@@ -391,6 +396,7 @@ async fn device_flow_completes_without_opening_browser() {
                 Some("https://auth.mistral.ai/device?user_code=WDJB-MJHT")
             );
             assert_eq!(user_code, "WDJB-MJHT");
+            assert_eq!(fallback_reason, None);
         }
         other => panic!("expected DeviceCodeReady, got {other:?}"),
     }
@@ -414,6 +420,7 @@ async fn device_flow_completes_without_opening_browser() {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            ..
         })
     ));
     assert!(sandbox.recorded_opens().is_empty());
@@ -434,11 +441,17 @@ async fn device_flow_early_failure_emits_device_flow_started_and_retry_keeps_chr
         .await
         .unwrap()
     {
-        Some(SignInEvent::Failed { message }) => {
+        Some(SignInEvent::Failed {
+            message,
+            error_type,
+            error_reason,
+        }) => {
             assert_eq!(
                 message,
                 "OIDC issuer does not support the device authorization flow"
             );
+            assert_eq!(error_type.as_deref(), Some("oidc_error"));
+            assert_eq!(error_reason.as_deref(), Some("provider_error"));
         }
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -561,6 +574,7 @@ async fn device_flow_auto_fallback_to_browser_emits_started_and_opens_url() {
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: None,
             shell_api_key_preserved: false,
+            ..
         })
     ));
     assert_eq!(sandbox.recorded_opens().len(), 1);
@@ -596,6 +610,7 @@ async fn poll_error_checks_cancel_for_late_completion_in_wizard_and_migration() 
             cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
             stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
             shell_api_key_preserved: false,
+            ..
         })
     ));
 
@@ -611,6 +626,7 @@ async fn poll_error_checks_cancel_for_late_completion_in_wizard_and_migration() 
                     cli_auth_mechanism: Some(CliAuthMechanism::Oidc),
                     stored_api_key_removal: Some(StoredApiKeyRemoval::AccountMismatch),
                     shell_api_key_preserved: false,
+                    ..
                 }
             ));
         }

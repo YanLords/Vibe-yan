@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import partial
+import itertools
 from pathlib import Path
 import random
+from types import SimpleNamespace
 from typing import Any, Literal, cast
 
 from pydantic import JsonValue
@@ -23,7 +26,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     JsonPatchReplaceOperation,
     MessageHistoryEntry,
     NoticeHistoryEntry,
+    Outcome,
+    Page,
     ProtocolError,
+    ReasoningHistoryEntry,
     TextContentBlock,
     ToolCallHistoryEntry,
     ToolResultHistoryEntry,
@@ -31,26 +37,38 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
 )
 from vibe.app_server import _session_api_projection, _unified_history_projection
 from vibe.app_server._approval_timeout import approval_timeout_reason
+from vibe.app_server._earlier_inputs import EarlierInputs, _Found
+from vibe.app_server._history_pages import (
+    HistoryCursor,
+    StaleHistoryCursor,
+    resolve_cursor,
+)
+from vibe.app_server._patch import make_json_patch
+from vibe.app_server._session_api_path import SessionApiPath, _RecordHistoryPages
 from vibe.app_server._session_api_projection import (
     ApiHistoryProjection,
     EntryChange,
     ReadProjections,
     runtime_notice_data,
 )
+from vibe.app_server._session_api_session import SessionReadResponse, StampedRead
 from vibe.app_server._unified_history_projection import project_raw_history_entry
 from vibe.app_server.approvals.gate import USER_DENIAL_REASON
 from vibe.app_server.models import (
     AnsweredCallbackState,
     CancelledCallbackState,
+    DiscardedGenerationOutcome,
     PublicAgentResultEntry,
     PublicCallbackEntry,
     PublicEntryGenerationStatus,
     PublicHistoryEntry,
     PublicMessageEntry,
+    PublicReasoningEntry,
     UserAnswer,
     UserInputCallbackOutput,
     UserQuestionResult,
 )
+from vibe.app_server.protocol import PageRequest, SessionHistoryListParams
 from vibe.core.tools.builtins.skill import skill_content_marker
 
 SESSION_ID = "session-1"
@@ -709,6 +727,164 @@ def test_a_skill_invocation_adds_its_message_and_skill_effect() -> None:
     ]
 
 
+def test_index_of_says_whether_an_entry_is_the_first_one_its_api_entry_shows() -> None:
+    """*Prepare*: A projection holding a skill invocation: one API entry that
+    shows as a message and a skill effect.
+    *Do*: Ask for the position of each.
+    *Assert*: Both are at the API entry's index, and only the message is the
+    first public entry it shows.
+    """
+    projection = _projection([_skill_message()])
+
+    assert projection.index_of("user-1") == (0, True)
+    assert projection.index_of("user-1:invoked-skill:lint") == (0, False)
+    assert projection.index_of("missing") is None
+
+
+class _IndexPager:
+    """The record read backward, a page at a time, with ``index:N`` cursors."""
+
+    def __init__(self, entries: Sequence[HistoryEntry]) -> None:
+        self.entries = list(entries)
+
+    async def page(self, _session_id: str, request: Any) -> Any:
+        end = (
+            len(self.entries)
+            if request.cursor is None
+            else int(request.cursor.split(":")[1])
+        )
+        start = max(0, end - request.limit)
+        return Page[HistoryEntry](
+            items=list(reversed(self.entries[start:end])),
+            next_cursor=f"index:{start}" if start else None,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_page_from_a_window_that_starts_on_a_skill_effect_holds_its_message() -> (
+    None
+):
+    """*Prepare*: A Turn whose user message invokes a skill, so that the message
+    and its skill effect are two public entries of one API entry, and a window
+    that starts on the skill effect.
+    *Do*: Read the older page from the cursor the window's first entry gives.
+    *Assert*: The page holds the API entry, so the user message shows; without
+    the anchor it would be on no page.
+    """
+    skill = _skill_message()
+    entries = [
+        MessageHistoryEntry(
+            **_base("before", 0), role="assistant", content=[TextContentBlock(text="a")]
+        ),
+        skill.model_copy(update={"index": 1}),
+        _assistant("answer", generating=False, updated_at=12).model_copy(
+            update={"index": 2}
+        ),
+    ]
+    projection = _projection(entries)
+    index, starts_its_entry = cast(
+        tuple[int, bool], projection.index_of("user-1:invoked-skill:lint")
+    )
+    pager = _IndexPager(entries)
+    path = cast(Any, SimpleNamespace(commands=SimpleNamespace(on_target=False)))
+    path._history_page = pager.page
+    path._filled_page = partial(SessionApiPath._filled_page, path)
+    cursor = HistoryCursor(SESSION_ID, 0, index, include_anchor=not starts_its_entry)
+
+    page = await _RecordHistoryPages(path).read_page(
+        SESSION_ID, cursor, epoch=0, limit=10, byte_cap=10_000, newer_at=False
+    )
+
+    assert [entry.id for entry in page.entries] == ["user-1", "before"]
+
+
+def _path_holding(projection: ApiHistoryProjection) -> Any:
+    path = cast(Any, SimpleNamespace(_adapter=SimpleNamespace(session_id=SESSION_ID)))
+    path._adapter.history_generation = 7
+    path._states = {
+        SESSION_ID: SimpleNamespace(history_projection=projection, history_epoch=3)
+    }
+    return path
+
+
+def test_the_cursor_before_a_window_that_starts_on_a_skill_effect_includes_its_entry() -> (
+    None
+):
+    """*Prepare*: A window of a Session whose first public entry is the skill
+    effect of a user message.
+    *Do*: Ask for the cursor before that entry, and for the cursor of the
+    held entry an earlier build's client sends by ID.
+    *Assert*: Both include the API entry they start inside, so the message
+    shows on the older page; before the effect itself, none does.
+    """
+    projection = _projection([_skill_message()])
+    path = _path_holding(projection)
+    state = path._states[SESSION_ID]
+
+    from_window = resolve_cursor(
+        SessionApiPath.older_cursor(path, state, "user-1:invoked-skill:lint") or "",
+        session_id=SESSION_ID,
+        epoch=3,
+    )
+    from_id = SessionApiPath._cursor_of_held_entry(path, "user-1:invoked-skill:lint", 3)
+    from_message = resolve_cursor(
+        SessionApiPath.older_cursor(path, state, "user-1") or "",
+        session_id=SESSION_ID,
+        epoch=3,
+    )
+
+    assert from_window is not None and from_window.include_anchor
+    assert from_id is not None and from_id.include_anchor
+    assert from_message is not None and not from_message.include_anchor
+
+
+def test_a_cursor_takes_the_generation_its_state_was_read_in() -> None:
+    """*Prepare*: A held state read in generation 3, while the app server is in
+    generation 7 (a rewind cut the history since).
+    *Do*: Make the cursor before its window, and the cursor of one of its
+    entries an earlier build's client names.
+    *Assert*: Both carry generation 3, so they read stale in generation 7:
+    their positions are those of the history the rewind removed.
+    """
+    projection = _projection([_skill_message()])
+    path = _path_holding(projection)
+    state = path._states[SESSION_ID]
+
+    window = SessionApiPath.older_cursor(path, state, "user-1")
+    held = SessionApiPath._cursor_of_held_entry(path, "user-1", 7)
+
+    assert held is not None and held.epoch == 3
+    with pytest.raises(StaleHistoryCursor):
+        resolve_cursor(window or "", session_id=SESSION_ID, epoch=7)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_id_of_a_state_from_an_earlier_generation_is_stale() -> None:
+    """*Prepare*: A held state read in generation 3 while the app server is in
+    generation 7, and an earlier build's client that names one of its entries.
+    *Do*: List the history before that entry.
+    *Assert*: The request is refused as stale, not read from a position of the
+    history a rewind removed.
+    """
+    projection = _projection([_skill_message()])
+    path = _path_holding(projection)
+    refusal = RuntimeError("stale")
+
+    async def stale_cursor() -> RuntimeError:
+        return refusal
+
+    path._cursor_of_held_entry = partial(SessionApiPath._cursor_of_held_entry, path)
+    path._stale_cursor = stale_cursor
+    params = SessionHistoryListParams(
+        session_id=SESSION_ID, page=PageRequest(limit=10, cursor="user-1")
+    )
+
+    with pytest.raises(RuntimeError) as refused:
+        await SessionApiPath.list_older(path, params)
+
+    assert refused.value is refusal
+
+
 def test_an_unchanged_entry_reports_no_change_and_keeps_its_object() -> None:
     """*Prepare*: A projection holding the Turn.
     *Do*: Apply a completion that repeats a notice as it already is.
@@ -1192,6 +1368,56 @@ def test_a_target_compaction_shows_as_a_local_one(
     public = _public(_projection([entry]), "compaction-1")
 
     assert (public["message"], public["details"]) == (message, expected)
+
+
+@pytest.mark.parametrize(
+    ("via", "details", "expected_details"),
+    [
+        pytest.param("reset", None, {}, id="history-default-details"),
+        pytest.param("apply", None, {}, id="live-default-details"),
+        pytest.param(
+            "apply",
+            {"reason": "restart"},
+            {"reason": "restart"},
+            id="live-explicit-details",
+        ),
+    ],
+)
+def test_a_target_resume_checkpoint_shows_as_a_local_one(
+    via: str, details: dict[str, Any] | None, expected_details: dict[str, Any]
+) -> None:
+    """*Prepare*: A Turn with a user message and a ``resume`` checkpoint as the
+        target runtime records it.
+    *Do*: Project it through a history reset or a live ``HistoryEntryAddedEvent``
+        with ``inputs_from_history=True``.
+    *Assert*: It projects as Vibe's ``resumed`` checkpoint with the same message,
+        defaults ``None`` details to ``{}`` for local parity, preserves explicit
+        details, and keeps ``inputEntryId`` unset.
+    """
+    user = MessageHistoryEntry(
+        **_base("user-1", 0), role="user", content=[TextContentBlock(text="keep going")]
+    )
+    entry = CheckpointHistoryEntry(
+        **_base("resume-1", 1),
+        checkpoint_kind="resume",
+        message="Resumed after a restart",
+        details=details,
+    )
+    projection = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+    if via == "reset":
+        projection.reset([user, entry])
+    else:
+        projection.reset([user])
+        changes = projection.apply(HistoryEntryAddedEvent(entry=entry))
+        assert [change.entry.id for change in changes] == ["resume-1"]
+
+    public = _public(projection, "resume-1")
+
+    assert public["type"] == "checkpoint"
+    assert public["kind"] == "resumed"
+    assert public["message"] == "Resumed after a restart"
+    assert public["details"] == expected_details
+    assert public["inputEntryId"] is None
 
 
 def test_moved_display_roots_reproject_the_paths_they_show() -> None:
@@ -2021,6 +2247,34 @@ def test_a_target_sessions_entries_answer_the_last_user_message_of_their_turn() 
     assert (read.turn_input("turn-1"), read.turn_input("turn-2")) == ("steer-1", None)
 
 
+def test_a_page_cut_inside_a_turn_answers_the_user_message_found_before_it() -> None:
+    """*Prepare*: A target Session's Turn of a user message, a tool and a
+        steer, read as a page that starts at the tool's call, and what the
+        Session's reads found before that page.
+    *Do*: Project the page without, then with, what they found.
+    *Assert*: Without it the page's entries name no input; with it they name it,
+        and the steer that follows in the page takes over for the answer.
+    """
+    # Prepare
+    page = _steered_turn()[1:5]
+    found = EarlierInputs(lambda: 0, byte_cap=1000)
+    found._found["turn-1"] = _Found((0, "user-1"), 0, 1, 0, False)
+
+    # Do
+    alone = ApiHistoryProjection(SESSION_ID, [ROOT], inputs_from_history=True)
+    cut = ApiHistoryProjection(
+        SESSION_ID, [ROOT], inputs_from_history=True, earlier_inputs=found
+    )
+
+    # Assert
+    assert _inputs(alone.reset(page))["effect-read"] is None
+    assert _inputs(cut.reset(page)) == {
+        "effect-read": "user-1",
+        "steer-1": None,
+        "assistant-1": "steer-1",
+    }
+
+
 @pytest.mark.parametrize(
     "opening",
     [
@@ -2241,6 +2495,220 @@ def test_a_provided_tool_named_wait_keeps_its_name() -> None:
     assert entry["detail"]["toolName"] == "wait"
 
 
+def _bash_call() -> ToolCallHistoryEntry:
+    return ToolCallHistoryEntry(
+        **_base("bash-1:call", 2),
+        tool_call_id="call-bash",
+        tool_kind="builtin",
+        name="file_system.bash",
+        arguments={"command": "./build.sh"},
+    )
+
+
+def _bash_result(
+    stdout: str, stderr: str, *, generating: bool = True
+) -> ToolResultHistoryEntry:
+    return ToolResultHistoryEntry(
+        **_base("bash-1:result", 3, generating=generating),
+        tool_call_id="call-bash",
+        name="file_system.bash",
+        result={"command": "./build.sh", "stdout": stdout, "stderr": stderr},
+    )
+
+
+def test_a_running_target_bash_call_appends_its_output_as_it_comes() -> None:
+    """*Prepare*: A target bash call that writes to stdout, then stderr, then
+        stdout again, each step a partial result of the running call.
+    *Do*: Apply each partial result, then the final result.
+    *Assert*: While it runs, each step appends what the command wrote, in the
+        order it wrote it, so clients follow it live; the final result shows
+        the whole output.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+    partials = [("one\n", ""), ("one\n", "warn\n"), ("one\ntwo\n", "warn\n")]
+    shown = [_public(projection, "bash-1")]
+
+    # Do
+    for stdout, stderr in partials:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+        shown.append(_public(projection, "bash-1"))
+    projection.apply(
+        HistoryEntryCompletedEvent(
+            entry=_bash_result("one\ntwo\n", "warn\n", generating=False)
+        )
+    )
+    final = _public(projection, "bash-1")
+
+    # Assert
+    assert [entry["state"]["outputText"] for entry in shown] == [
+        "",
+        "one\n",
+        "one\nwarn\n",
+        "one\nwarn\ntwo\n",
+    ]
+    assert all(entry["state"]["status"] == "running" for entry in shown)
+    for before, after in itertools.pairwise(shown[1:]):
+        patch = make_json_patch(before, after, append_paths={"/state/outputText"})
+        assert [(op.op, op.path) for op in patch if op.path.startswith("/state")] == [
+            ("append", "/state/outputText")
+        ]
+    assert final["state"]["status"] == "completed"
+    assert final["state"]["outputText"] == "one\ntwo\nwarn\n"
+
+
+@pytest.mark.parametrize(
+    ("partials", "expected"),
+    [
+        pytest.param(
+            [("start\n", ""), ("start\nfoo", "bar\n")],
+            "start\nfoo\nbar\n",
+            id="both streams in one partial",
+        ),
+        pytest.param(
+            [("start\nfoo", ""), ("start\nfoo", "bar\n")],
+            "start\nfoo\nbar\n",
+            id="stderr in the next partial",
+        ),
+        pytest.param(
+            [("", "warn"), ("out\n", "warn")],
+            "warn\nout\n",
+            id="stdout after unterminated stderr",
+        ),
+        pytest.param(
+            [("foo", ""), ("foobar\n", "")],
+            "foobar\n",
+            id="one stream continues its line",
+        ),
+    ],
+)
+def test_a_running_bash_call_does_not_join_one_streams_unterminated_line_to_the_other(
+    partials: list[tuple[str, str]], expected: str
+) -> None:
+    """*Prepare*: A running target bash call whose partial results end a
+        stream's line without a newline, then gain on the other stream.
+    *Do*: Apply the partial results.
+    *Assert*: The other stream starts on a line of its own, as the settled
+        transcript separates them, instead of fabricating ``foobar``; a
+        stream that continues its own line is not split.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+
+    # Do
+    for stdout, stderr in partials:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+
+    # Assert
+    assert _public(projection, "bash-1")["state"]["outputText"] == expected
+
+
+def test_a_partial_result_that_rewrites_what_was_shown_replaces_it() -> None:
+    """*Prepare*: A running target bash call whose second partial result
+        rewrites the first one's stdout without shortening it.
+    *Do*: Apply both partial results.
+    *Assert*: The shown output is the second partial result's, not the first
+        one's text with the second one's tail appended.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+    partials = [("token=abc\n", ""), ("token=***\nmore\n", "")]
+
+    # Do
+    for stdout, stderr in partials:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+
+    # Assert
+    assert _public(projection, "bash-1")["state"]["outputText"] == "token=***\nmore\n"
+
+
+def test_a_partial_result_after_a_read_appends_to_what_the_read_showed() -> None:
+    """*Prepare*: A read of a running target bash call that printed to stdout,
+        then to stderr.
+    *Do*: Apply a partial result where stdout grew.
+    *Assert*: The new stdout is appended to what the read showed, as an
+        append clients follow live, instead of replacing it with stdout first.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("one\n", "warn\n")])
+    before = _public(projection, "bash-1")
+    result = _bash_result("one\ntwo\n", "warn\n")
+
+    # Do
+    projection.apply(
+        _patched(
+            result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+        )[0]
+    )
+    after = _public(projection, "bash-1")
+
+    # Assert
+    assert after["state"]["outputText"] == "one\nwarn\ntwo\n"
+    patch = make_json_patch(before, after, append_paths={"/state/outputText"})
+    assert [(op.op, op.path) for op in patch if op.path.startswith("/state")] == [
+        ("append", "/state/outputText")
+    ]
+
+
+def test_a_reset_while_a_bash_call_runs_keeps_the_order_its_output_came_in() -> None:
+    """*Prepare*: A running target bash call that printed to stderr, then to
+        stdout, as two partial results.
+    *Do*: Reset the projection from a read of the call, then apply a partial
+        result where stdout grew.
+    *Assert*: The read keeps stderr first, as it came, and the next partial
+        appends to it.
+    """
+    # Prepare
+    projection = _projection([_bash_call(), _bash_result("", "")])
+    for stdout, stderr in [("", "warn\n"), ("out\n", "warn\n")]:
+        result = _bash_result(stdout, stderr)
+        projection.apply(
+            _patched(
+                result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+            )[0]
+        )
+
+    # Do
+    projection.reset([_bash_call(), _bash_result("out\n", "warn\n")])
+    after_reset = _public(projection, "bash-1")
+    result = _bash_result("out\nmore\n", "warn\n")
+    projection.apply(
+        _patched(
+            result, [JsonPatchReplaceOperation(path="/result", value=result.result)]
+        )[0]
+    )
+    after_partial = _public(projection, "bash-1")
+
+    # Assert
+    assert after_reset["state"]["outputText"] == "warn\nout\n"
+    assert after_partial["state"]["outputText"] == "warn\nout\nmore\n"
+
+
+def test_a_read_shows_a_running_target_bash_calls_output_so_far() -> None:
+    # Do
+    entry = _public(
+        _projection([_bash_call(), _bash_result("one\n", "warn\n")]), "bash-1"
+    )
+
+    # Assert
+    assert entry["state"] == {"status": "running", "outputText": "one\nwarn\n"}
+
+
 @pytest.mark.parametrize(
     ("level", "details", "expected_code"),
     [
@@ -2311,6 +2779,93 @@ def test_runtime_notice_data_skips_non_runtime_notices(
     )
 
     assert runtime_notice_data(entry) is None
+
+
+@pytest.mark.parametrize("entry_kind", ["message", "reasoning"])
+@pytest.mark.parametrize(
+    ("raw_outcome", "expected"),
+    [
+        pytest.param(
+            {"type": "discarded", "cause": "interrupt"},
+            DiscardedGenerationOutcome(type="discarded", cause="interrupt"),
+            id="interrupt",
+        ),
+        pytest.param(
+            {"type": "discarded", "cause": "steer"},
+            DiscardedGenerationOutcome(type="discarded", cause="steer"),
+            id="steer",
+        ),
+        pytest.param(
+            {"type": "discarded", "cause": "retry"},
+            DiscardedGenerationOutcome(type="discarded", cause="retry"),
+            id="retry",
+        ),
+        pytest.param(
+            {"type": "discarded", "cause": "failure"},
+            DiscardedGenerationOutcome(type="discarded", cause="failure"),
+            id="failure",
+        ),
+        pytest.param(
+            {"type": "discarded", "cause": "future_cause"},
+            DiscardedGenerationOutcome(type="discarded", cause="future_cause"),
+            id="unknown cause",
+        ),
+        pytest.param({"type": "future_type"}, None, id="unknown type"),
+    ],
+)
+def test_entry_outcome_projects_discarded_and_ignores_unknown_types(
+    entry_kind: Literal["message", "reasoning"],
+    raw_outcome: dict[str, Any],
+    expected: DiscardedGenerationOutcome | None,
+) -> None:
+    outcome = Outcome.model_validate(raw_outcome)
+    entry: HistoryEntry = (
+        MessageHistoryEntry(
+            **_base("msg-1", 1),
+            role="assistant",
+            content=[TextContentBlock(text="partial")],
+            outcome=outcome,
+        )
+        if entry_kind == "message"
+        else ReasoningHistoryEntry(
+            **_base("reason-1", 1), text="thinking", outcome=outcome
+        )
+    )
+
+    projected = _projection([entry]).history
+
+    assert len(projected) == 1
+    assert isinstance(projected[0], PublicMessageEntry | PublicReasoningEntry)
+    assert projected[0].outcome == expected
+
+
+@pytest.mark.parametrize("entry_kind", ["message", "reasoning"])
+def test_vibe_outcome_annotation_fallback_still_projects_when_entry_outcome_is_none(
+    entry_kind: Literal["message", "reasoning"],
+) -> None:
+    annotations: dict[str, JsonValue] = {
+        "vibe.outcome": {"type": "discarded", "cause": "interrupt"}
+    }
+    entry: HistoryEntry = (
+        MessageHistoryEntry(
+            **_base("msg-1", 1),
+            role="assistant",
+            content=[TextContentBlock(text="partial")],
+            annotations=annotations,
+        )
+        if entry_kind == "message"
+        else ReasoningHistoryEntry(
+            **_base("reason-1", 1), text="thinking", annotations=annotations
+        )
+    )
+
+    projected = _projection([entry]).history
+
+    assert len(projected) == 1
+    assert isinstance(projected[0], PublicMessageEntry | PublicReasoningEntry)
+    assert projected[0].outcome == DiscardedGenerationOutcome(
+        type="discarded", cause="interrupt"
+    )
 
 
 def test_a_tool_search_notice_shows_as_the_local_runtimes_tool_search_row() -> None:
@@ -2574,3 +3129,51 @@ def test_a_question_call_refused_for_a_key_the_schema_lacks_shows_no_question(
 
     # Assert
     assert [entry.id for entry in history] == ["effect-question"]
+
+
+@pytest.mark.asyncio
+async def test_a_read_is_stamped_with_the_generation_before_it_begins() -> None:
+    """*Prepare*: A transport whose read lets the history generation move on
+    (a rewind cuts the history while the read runs).
+    *Do*: Read a page.
+    *Assert*: The read carries the generation it began in: its positions are
+    those of the history before the cut.
+    """
+    adapter = SimpleNamespace(history_generation=3)
+    path = cast(Any, SimpleNamespace(_adapter=adapter))
+
+    async def read_with_extensions(_params: Any) -> Any:
+        adapter.history_generation += 1
+        return SessionReadResponse.model_construct(state=None, last_event_id="e"), None
+
+    path.commands = SimpleNamespace(
+        transport=SimpleNamespace(read_with_extensions=read_with_extensions)
+    )
+
+    read, _ = await SessionApiPath._read_page(path, SESSION_ID, 10)
+
+    assert isinstance(read, StampedRead)
+    assert read.history_epoch == 3
+
+
+def test_older_cursor_for_a_lone_tool_result_window_uses_its_oldest_index() -> None:
+    projection = _projection([
+        ToolResultHistoryEntry(
+            **_base("result-lone", 12),
+            tool_call_id="missing-call",
+            name="read_file",
+            result="ok",
+        )
+    ])
+    assert projection.held_entries == []
+    path = _path_holding(projection)
+
+    cursor = resolve_cursor(
+        SessionApiPath.older_cursor(path, path._states[SESSION_ID], None) or "",
+        session_id=SESSION_ID,
+        epoch=3,
+    )
+
+    assert cursor is not None
+    assert cursor.entry_index == 12
+    assert not cursor.include_anchor

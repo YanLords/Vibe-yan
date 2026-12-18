@@ -13,11 +13,26 @@ import sys
 import threading
 from typing import Final, Literal
 
-from vibe.utils.session_environment import fallback_cwd
+from vibe.utils.session_environment import (
+    current_session_environment,
+    fallback_cwd,
+    session_search_path,
+    which_on,
+)
 
 _GIT_EXECUTABLE_ENV: Final = "GIT_PYTHON_GIT_EXECUTABLE"
 _GIT_IMPORT_LOCK: Final = threading.Lock()
 _pinned_git_executable: str | None = None
+# Each value ``git_python_import_environment`` wrote, and the one it hid. A
+# reader on another thread must not take the import's executable, which may be
+# a session's, for the process's override. Never cleared: a reader that saw the
+# written value still finds it here after the import restored the variable.
+_import_writes: dict[str, str | None] = {}
+# The git each search found, by where it searched and the folders it refused:
+# ``session_git_executable`` runs on every repository a session opens.
+_SESSION_GIT_CACHE_SIZE: Final = 64
+_session_git_lock: Final = threading.Lock()
+_session_gits: dict[tuple[str, Path, Path | None], str] = {}
 
 _PLATFORM_IDS: Final[dict[str, str]] = {
     "win32": "windows",
@@ -101,19 +116,52 @@ def _executable_names(name: str) -> tuple[str, ...]:
     return tuple(f"{name}{extension.lower()}" for extension in extensions if extension)
 
 
-def _search_trusted_path(name: str, *, cwd: Path) -> str | None:
-    """Resolve an executable without Windows' implicit current-directory search."""
-    for raw_entry in os.get_exec_path():
+def _search_trusted_path(
+    name: str, *, cwd: Path, search_path: str | None = None
+) -> str | None:
+    """Resolve an executable without Windows' implicit current-directory search.
+
+    ``search_path``, a ``PATH`` value, is searched instead of the process's.
+    A binary inside ``cwd`` is skipped, and so is one inside the folder the
+    client of the session running here was started in: on a shared server,
+    that client's project, whatever folder the lookup is for.
+    """
+    untrusted_dirs = _untrusted_dirs(cwd)
+    for raw_entry in _path_entries(search_path):
         entry = Path(raw_entry.strip('"')).expanduser()
         if not entry.is_absolute():
             continue
         for executable_name in _executable_names(name):
             candidate = _resolved_executable(entry / executable_name)
-            if candidate is not None and not _is_untrusted_project_executable(
-                candidate, cwd
+            if candidate is not None and not any(
+                _is_untrusted_project_executable(candidate, directory)
+                for directory in untrusted_dirs
             ):
                 return str(candidate)
     return None
+
+
+def _untrusted_dirs(cwd: Path) -> tuple[Path, ...]:
+    client_dir = _client_dir()
+    if client_dir is None or client_dir == cwd:
+        return (cwd,)
+    return (cwd, client_dir)
+
+
+def _client_dir() -> Path | None:
+    """The folder the client of the session running here was started in,
+    already resolved (``SessionEnvironment.from_client``); ``None`` without a
+    session environment that names one.
+    """
+    environment = current_session_environment()
+    return None if environment is None else environment.cwd
+
+
+def _path_entries(search_path: str | None) -> list[str]:
+    """The folders of ``search_path``; ``None``, the process's ``PATH``."""
+    if search_path is None:
+        return os.get_exec_path()
+    return search_path.split(os.pathsep)
 
 
 def _resolve_configured_git(configured: str) -> str | None:
@@ -146,39 +194,98 @@ def _find_standard_windows_git() -> str | None:
     return None
 
 
-def resolve_git_executable(*, cwd: Path | None = None) -> str | None:
+def resolve_git_executable(
+    *, cwd: Path | None = None, search_path: str | None = None
+) -> str | None:
     """Return an absolute Git executable safe for application-owned calls.
 
     A process-level ``GIT_PYTHON_GIT_EXECUTABLE`` override is an explicit trust
     decision and may point at a portable installation. Automatic discovery never
     searches relative PATH entries or selects an executable from the project.
+    ``search_path`` is searched instead of the process's ``PATH``.
     """
-    project_dir = (cwd or fallback_cwd()).resolve()
-    configured = os.environ.get(_GIT_EXECUTABLE_ENV)
+    configured = _configured_git()
     if configured:
         return _resolve_configured_git(configured)
+    return _discover_git((cwd or fallback_cwd()).resolve(), search_path)
 
-    if resolved := _search_trusted_path("git", cwd=project_dir):
+
+def _discover_git(project_dir: Path, search_path: str | None) -> str | None:
+    """The trusted git ``search_path`` finds for work in ``project_dir``, then
+    Git for Windows' standard folders; never the override.
+    """
+    if resolved := _search_trusted_path(
+        "git", cwd=project_dir, search_path=search_path
+    ):
         return resolved
-
     return _find_standard_windows_git() if is_windows() else None
 
 
 def resolve_ssh_executable(*, cwd: Path | None = None) -> str | None:
     """Return an absolute SSH client that is not a project-local binary.
 
+    Searched on the ``PATH`` of the session running here (its client's, on a
+    shared server; the process's otherwise).
     Automatic discovery never searches relative PATH entries or selects an
     executable from the working directory, including Windows' implicit
     current-directory search used by ``shutil.which``.
     """
-    return _search_trusted_path("ssh", cwd=(cwd or fallback_cwd()).resolve())
+    return _search_trusted_path(
+        "ssh", cwd=(cwd or fallback_cwd()).resolve(), search_path=session_search_path()
+    )
+
+
+def session_git_executable(*, cwd: Path | None = None) -> str | None:
+    """The trusted git for work in ``cwd`` on behalf of the session running here.
+
+    Found on that session's ``PATH``: its client's, on a shared server, and
+    never the server process's, which is another terminal's; the process's
+    without a session environment. A process-level ``GIT_PYTHON_GIT_EXECUTABLE``
+    still wins for every session: the server's trust decision, not a client's.
+    A git inside ``cwd`` or the client's folder is never chosen.
+
+    A found git is kept until its file is gone: package managers such as
+    Homebrew and Nix delete the versioned directory it points into on upgrade.
+    """
+    # Read once: the override never changes between this read and its use.
+    configured = _configured_git()
+    if configured:
+        return _resolve_configured_git(configured)
+    search_path = session_search_path()
+    project_dir = (cwd or fallback_cwd()).resolve()
+    searched = os.pathsep.join(_path_entries(search_path))
+    key = (searched, project_dir, _client_dir())
+    with _session_git_lock:
+        found = _session_gits.get(key)
+    if found is not None and os.path.isfile(found):
+        return found
+    found = _discover_git(project_dir, search_path)
+    with _session_git_lock:
+        if found is None:
+            _session_gits.pop(key, None)
+        else:
+            if len(_session_gits) >= _SESSION_GIT_CACHE_SIZE:
+                _session_gits.clear()
+            _session_gits[key] = found
+    return found
 
 
 def configure_git_python_executable(*, cwd: Path | None = None) -> str | None:
-    """Return the trusted executable GitPython stays pinned to for the process."""
+    """Return the trusted executable GitPython stays pinned to for the process.
+
+    The pin is what GitPython imports with, and what the few GitPython paths
+    that ignore a repository's own git use. A session's repositories run
+    ``session_git_executable()`` instead.
+
+    The pin is resolved again once its file is gone: package managers such as
+    Homebrew and Nix delete the versioned directory it points into on upgrade.
+    """
     global _pinned_git_executable
-    if os.environ.get(_GIT_EXECUTABLE_ENV) or _pinned_git_executable is None:
-        _pinned_git_executable = resolve_git_executable(cwd=cwd)
+    configured = _configured_git()
+    if configured:
+        _pinned_git_executable = _resolve_configured_git(configured)
+    elif _pinned_git_executable is None or not os.path.isfile(_pinned_git_executable):
+        _pinned_git_executable = _discover_git((cwd or fallback_cwd()).resolve(), None)
     return _pinned_git_executable
 
 
@@ -196,6 +303,8 @@ def git_python_import_environment(executable: str) -> Iterator[None]:
             yield
             return
         previous = os.environ.get(_GIT_EXECUTABLE_ENV)
+        # Recorded before the write: a reader never sees it unmasked.
+        _import_writes.setdefault(executable, previous)
         os.environ[_GIT_EXECUTABLE_ENV] = executable
         try:
             yield
@@ -204,6 +313,16 @@ def git_python_import_environment(executable: str) -> Iterator[None]:
                 os.environ.pop(_GIT_EXECUTABLE_ENV, None)
             else:
                 os.environ[_GIT_EXECUTABLE_ENV] = previous
+
+
+def _configured_git() -> str | None:
+    """The process's ``GIT_PYTHON_GIT_EXECUTABLE``, never the value GitPython's
+    import holds there for a moment.
+    """
+    configured = os.environ.get(_GIT_EXECUTABLE_ENV)
+    if configured is not None and configured in _import_writes:
+        return _import_writes[configured]
+    return configured
 
 
 def get_platform_id() -> str:
@@ -282,21 +401,33 @@ def _is_wsl_launcher(path: str) -> bool:
 def get_windows_bash_path() -> str | None:
     """Best-effort path to a usable ``bash.exe`` on Windows, or ``None``.
 
-    Search order: ``PATH`` (scanning every entry, not just the first match),
-    then a bash shipped alongside ``git.exe`` (Git for Windows), then common
-    install locations. The WSL launcher at ``System32\\bash.exe`` is
-    intentionally ignored — ``shutil.which`` reports only the first hit, so a
-    real Git Bash / MSYS2 bash listed after the WSL stub must still win.
+    Search order: the ``PATH`` of the session running here (its client's, on a
+    shared server; the process's otherwise), scanning every entry, not just
+    the first match; then a bash shipped alongside the ``git.exe`` that ``PATH``
+    finds (Git for Windows); then common install locations. The WSL launcher
+    at ``System32\\bash.exe`` is intentionally ignored — ``shutil.which``
+    reports only the first hit, so a real Git Bash / MSYS2 bash listed after
+    the WSL stub must still win.
     """
+    return _windows_bash_path(session_search_path())
+
+
+def _windows_bash_path(search_path: str | None, cwd: Path | None = None) -> str | None:
     if not is_windows():
         return None
 
-    for path_entry in os.get_exec_path():
-        candidate = shutil.which("bash", path=path_entry)
+    for path_entry in _path_entries(search_path):
+        # A session's folder alone, never this process's working folder,
+        # which ``shutil.which`` searches first on Windows.
+        candidate = (
+            shutil.which("bash", path=path_entry)
+            if search_path is None
+            else which_on("bash", path_entry)
+        )
         if candidate and not _is_wsl_launcher(candidate):
             return candidate
 
-    git = resolve_git_executable()
+    git = resolve_git_executable(cwd=cwd, search_path=search_path)
     if git:
         # Git for Windows layout: <git>\cmd\git.exe with bash under <git>\bin.
         git_root = Path(git).resolve().parent.parent
@@ -350,15 +481,26 @@ def _get_windows_cmd_path() -> str:
     return "cmd.exe"
 
 
-@lru_cache(maxsize=1)
 def resolve_windows_shell() -> WindowsShell:
-    """Resolve the shell the bash tool will drive on Windows.
+    """Resolve the shell the bash tool will drive on Windows, for the session
+    running here.
 
     An auto-detected bash is preferred, otherwise an explicit cmd.exe path. This
     is the single source of truth consumed by both the command executor and the
-    system prompt so the two never disagree.
+    system prompt so the two never disagree. Cached per ``PATH`` searched and
+    working folder: each client of a shared server gets the shell its own
+    ``PATH`` finds, and the Git Bash fallback never takes a git from the
+    project it works in.
     """
-    bash = get_windows_bash_path()
+    return resolve_windows_shell_on(session_search_path(), fallback_cwd().resolve())
+
+
+@lru_cache(maxsize=32)
+def resolve_windows_shell_on(search_path: str | None, cwd: Path) -> WindowsShell:
+    """``resolve_windows_shell`` for ``search_path`` (``None``, the process's
+    ``PATH``) and the working folder ``cwd``.
+    """
+    bash = _windows_bash_path(search_path, cwd)
     if bash:
         return WindowsShell(WindowsShellKind.BASH, bash)
 

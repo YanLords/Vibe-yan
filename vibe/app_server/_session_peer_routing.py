@@ -15,7 +15,6 @@ from pathlib import Path
 import time
 from typing import Any, Final
 
-from mistralai_vibe_local_harness.vibe._storage import sweep_session_leases
 from vibe.app_server._cleared_sessions import followed_clears, stored_earlier_ids
 from vibe.app_server._left_turns import RESUME_TIMEOUT_S, Owner
 from vibe.app_server._local_projects import LocalProject, LocalProjectStore
@@ -33,6 +32,7 @@ from vibe.app_server.protocol import (
     SessionListParams,
     SessionListResponse,
 )
+from vibe.core.session.session_lease import sweep_session_leases
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +64,9 @@ class ChannelPeerRouting:
     open_request: OpenRequest | None
     process_peers: TurnsInFlightPeers | None
     caller_owner: Owner | None = None
+    # Keeps a message with a session nobody can open; None where the host
+    # cannot.
+    leave_message: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
     # One sweep at a time, shared by the checks a listing runs at once.
     _holders: tuple[float, asyncio.Task[dict[str, int | None]]] | None = field(
         default=None
@@ -132,6 +135,12 @@ class ChannelPeerRouting:
 
     async def stored(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         return await self.stored_request(method, params)
+
+    async def leave(self, session_id: str, enqueue: dict[str, Any]) -> bool:
+        if self.leave_message is None:
+            return False
+        await self.leave_message(session_id, enqueue)
+        return True
 
     async def open_and_request(
         self, session_id: str, method: str, params: dict[str, Any]

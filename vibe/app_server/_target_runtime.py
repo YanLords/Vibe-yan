@@ -10,14 +10,16 @@ pin.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Never, cast
 
 from mistralai_vibe_local_harness.session_protocol import (
+    BlockedSessionStatus,
     IdleSessionStatus,
+    JsonValue,
     PublicSession as HarnessPublicSession,
     RunningSessionStatus,
     SessionReadParams as HarnessSessionReadParams,
@@ -27,6 +29,10 @@ from mistralai_vibe_local_harness.vibe import (
     HarnessSessionListItem,
     HarnessSessionReadResult,
     HarnessTurnConflictError,
+)
+from mistralai_vibe_local_harness.vibe._projection import (
+    preserve_resuming_projection,
+    settle_stalled_projection,
 )
 from mistralai_vibe_local_harness.vibe._session_id import generate_session_id
 from mistralai_vibe_local_harness.vibe._storage import SessionPin
@@ -44,7 +50,9 @@ from vibe.app_server._runtime_host_port import (
 from vibe.app_server._session_backend_port import SessionBackendError
 from vibe.app_server._session_data_store import read_session_metadata
 from vibe.app_server._target_session_pins import read_target_pins
+from vibe.app_server._time import now_ms
 from vibe.app_server.protocol import ProtocolErrorCode
+from vibe.core.session.session_lease import held_session_ids
 from vibe.core.session.session_loader import METADATA_FILENAME
 from vibe.observability.logging import logger
 from vibe.utils.io import FileSignature, file_signature
@@ -74,7 +82,9 @@ class TargetRuntimeHost:
         # Each Session's folders and starter, read again only once its ``meta.json``
         # changed.
         self._recorded: dict[str, tuple[FileSignature, _Recorded]] = {}
-        self._pins: dict[Path, tuple[FileSignature, dict[SessionPin, str | None]]] = {}
+        self._pins: dict[
+            Path, tuple[FileSignature, dict[SessionPin, str | None], str | None]
+        ] = {}
         self._folders = _SessionFolders()
 
     @property
@@ -140,6 +150,13 @@ class TargetRuntimeHost:
     async def write_title(self, session_id: str, title: str) -> None:
         await self._loaded().write_title(session_id, title)
 
+    async def stamp_owner(
+        self, session_id: str, owner: JsonValue, *, only_unstamped: bool = False
+    ) -> bool:
+        return await self._loaded().stamp_owner(
+            session_id, owner, only_unstamped=only_unstamped
+        )
+
     async def archive(
         self, session_id: str, archived: bool, *, closed_context: ClosedContext
     ) -> None:
@@ -158,7 +175,7 @@ class TargetRuntimeHost:
         self,
         params: HarnessSessionReadParams,
         *,
-        resuming_owner: object = None,
+        resuming_owner: JsonValue = None,
         resuming_session_ids: Collection[str] | None = None,
     ) -> HarnessSessionReadResult:
         """Read a closed Session through a short-lived runtime manager.
@@ -178,11 +195,74 @@ class TargetRuntimeHost:
         snapshot = await self._loaded().read_preview(
             session_id, cwd, params.history_limit
         )
+        state = snapshot.state
+        active = isinstance(
+            state.session.status, RunningSessionStatus | BlockedSessionStatus
+        )
+        if active or state.turn_queue.items:
+            root_id = state.session.root_session_id or session_id
+            storage_root = Path(self._storage_root)
+            live_ids = (session_id,) if root_id == session_id else (session_id, root_id)
+            if not await asyncio.to_thread(
+                held_session_ids, storage_root, only=live_ids
+            ):
+                latest = state.latest_turn
+                resuming = (
+                    active
+                    and latest is not None
+                    and latest.status == "in_progress"
+                    and await self._is_resuming_left_turn(
+                        session_id,
+                        root_id,
+                        latest.id,
+                        resuming_owner,
+                        resuming_session_ids,
+                    )
+                )
+                settled = (
+                    preserve_resuming_projection(state)
+                    if resuming
+                    else settle_stalled_projection(state, observed_at=now_ms())
+                )
+                snapshot = snapshot.model_copy(update={"state": settled})
         return HarnessSessionReadResult(
             snapshot=snapshot,
             cwd=cwd,
             started_by_session_id=self.started_by(session_id),
         )
+
+    async def _is_resuming_left_turn(
+        self,
+        session_id: str,
+        root_id: str,
+        turn_id: str,
+        resuming_owner: JsonValue,
+        resuming_session_ids: Collection[str] | None,
+    ) -> bool:
+        if resuming_session_ids is not None:
+            if (
+                session_id not in resuming_session_ids
+                and root_id not in resuming_session_ids
+            ):
+                return False
+        elif resuming_owner is None:
+            return False
+        from vibe.app_server._target_recovery import read_owner, recovery_exhausted
+
+        sessions = sessions_dir(self._storage_root)
+        if not await asyncio.to_thread(
+            lambda: (
+                (
+                    resuming_session_ids is not None
+                    or read_owner(sessions / root_id) == resuming_owner
+                )
+                and not recovery_exhausted(sessions / session_id / "target", turn_id)
+            )
+        ):
+            return False
+        store = self._loaded()
+        left = await store.saved_left_turns(root_id)
+        return not (left and await store.is_recovery_exhausted(left))
 
     def started_by(self, session_id: str) -> str | None:
         """The Session whose attached start started it, from its ``meta.json``."""
@@ -210,7 +290,16 @@ class TargetRuntimeHost:
             self._saved_cwd, sessions_dir(self._storage_root), session_id
         )
 
-    async def list_sessions(self) -> list[HarnessSessionListItem]:
+    async def list_sessions(
+        self,
+        *,
+        interrupted: bool = False,
+        owner: JsonValue = None,
+        resuming_owner: JsonValue = None,
+        resuming_session_ids: Collection[str] | None = None,
+    ) -> list[HarnessSessionListItem]:
+        if interrupted and owner is None:
+            return []
         sessions = sessions_dir(self._storage_root)
         if self._store is None and not await asyncio.to_thread(
             self._folders.any_saved, sessions
@@ -218,20 +307,77 @@ class TargetRuntimeHost:
             return []
         store = self._loaded()
         catalog = await store.catalog()
-        # The catalog has no Turn state: a Turn runs only in an open here.
-        turns = {session.id: store.active_turn_id(session.id) for session in catalog}
+        if interrupted:
+            matched = await store.interrupted_catalog(catalog, owner)
+            visible = [session for session, _ in matched]
+            turns: dict[str, str | None] = {s.id: t for s, t in matched}
+        else:
+            from vibe.app_server._target_recovery import read_owner
+
+            storage_root = Path(self._storage_root)
+            open_turns = store.open_turns_snapshot()
+            resuming_ids = (
+                None
+                if resuming_session_ids is None
+                else frozenset(resuming_session_ids)
+            )
+
+            def select_visible() -> tuple[list[Any], list[tuple[str, bool]]]:
+                selected: list[Any] = []
+                probes: list[tuple[str, bool]] = []
+                live_candidates: list[str] = []
+                for s in catalog:
+                    stamp = read_owner(sessions / s.id) if owner is not None else None
+                    if owner is not None and stamp is not None and stamp != owner:
+                        continue
+                    selected.append(s)
+                    if s.id in open_turns:
+                        continue
+                    if resuming_ids is not None and s.id in resuming_ids:
+                        probes.append((s.id, True))
+                    elif s.status == "running":
+                        resuming_match = (
+                            resuming_ids is None
+                            and resuming_owner is not None
+                            and (
+                                stamp
+                                if owner is not None
+                                else read_owner(sessions / s.id)
+                            )
+                            == resuming_owner
+                        )
+                        if resuming_match:
+                            probes.append((s.id, True))
+                        else:
+                            live_candidates.append(s.id)
+                if live_candidates:
+                    held = held_session_ids(storage_root, only=live_candidates)
+                    probes.extend(
+                        (sid, False) for sid in live_candidates if sid in held
+                    )
+                return selected, probes
+
+            visible, probes = await asyncio.to_thread(select_visible)
+            turns = dict(open_turns)
+            for sid, gate_exhausted in probes:
+                left = await store.saved_left_turns(sid)
+                if left and (
+                    not gate_exhausted
+                    or not await store.is_recovery_exhausted(left)
+                    or bool(
+                        await asyncio.to_thread(
+                            held_session_ids, storage_root, only=(sid,)
+                        )
+                    )
+                ):
+                    turns[sid] = left[0][1]
 
         def listed() -> list[HarnessSessionListItem]:
-            paths = {
-                sessions / session.id / "target" / "pins.json" for session in catalog
-            }
-            self._pins = {
-                path: value
-                for path, value in self._pins.copy().items()
-                if path in paths
-            }
+            if not interrupted:
+                paths = {sessions / s.id / "target" / "pins.json" for s in catalog}
+                self._pins = {p: v for p, v in self._pins.copy().items() if p in paths}
             items: list[HarnessSessionListItem] = []
-            for session in catalog:
+            for session in visible:
                 saved = self._saved_record(sessions, session.id)
                 # Pins have their own signature cache: a model pick can change
                 # them without changing meta.json. Never load a Session here.
@@ -244,7 +390,7 @@ class TargetRuntimeHost:
                             title=session.title,
                             preview=session.preview,
                             status=IdleSessionStatus()
-                            if (turn := turns[session.id]) is None
+                            if (turn := turns.get(session.id)) is None
                             else RunningSessionStatus(active_turn_id=turn),
                             created_at=session.created_at,
                             updated_at=session.updated_at,
@@ -288,10 +434,19 @@ class TargetRuntimeHost:
         return await self._loaded().saved_workdir(session_id) or recorded
 
     async def move_closed(
-        self, session_id: str, workdir: Path, request: OpenRequest
+        self,
+        session_id: str,
+        workdir: Path,
+        request: OpenRequest,
+        *,
+        selection: Mapping[SessionPin, str],
     ) -> SessionSnapshot:
         """Move ``session_id``, which no client has open, to ``workdir``; return it
         as the move left it.
+
+        ``selection`` is the agent and approval policy pins of the new folder's
+        context, saved once the move lands: its instructions are built for
+        that agent, which a reopen reads back.
 
         It opens with ``request``, the new folder's context and settings, moves
         as an open Session does (``SessionApiCommands.move_to``), and closes as
@@ -305,9 +460,17 @@ class TargetRuntimeHost:
         commands = cast("SessionApiCommands", opened.commands)
         try:
             await commands.move_to(str(workdir), request.derivation.session_config)
-            await cast("TargetRuntimeSession", opened.session).follow_provider(
-                request.derivation.session_config
-            )
+            session = cast("TargetRuntimeSession", opened.session)
+            await session.follow_provider(request.derivation.session_config)
+            try:
+                for pin, value in selection.items():
+                    await session.persist_pin(pin, value)
+            except Exception:
+                logger.warning(
+                    "Could not save the agent of moved target Session %s",
+                    session_id,
+                    exc_info=True,
+                )
             read = await opened.session.read(
                 HarnessSessionReadParams(
                     session_id=session_id, history_limit=request.history_limit
@@ -393,6 +556,10 @@ class TargetRuntimeHost:
 
     def turn_limit(self, session_id: str) -> int | None:
         return None if self._store is None else self._store.turn_limit(session_id)
+
+    def set_turn_limit(self, session_id: str, turn_limit: int | None) -> None:
+        if self._store is not None:
+            self._store.set_turn_limit(session_id, turn_limit)
 
     async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any:
         return await self._loaded().rewrite_session_plugins(session_id, requested)

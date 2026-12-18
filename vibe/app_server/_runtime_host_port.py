@@ -48,11 +48,7 @@ type ClosedContext = Callable[[str], Awaitable[UnifiedSessionContext]]
 change to a Session no open holds. Per call, as one host serves every channel.
 """
 
-type LocalOnlyOperation = Literal[
-    "Moving a Session to another folder",
-    "Switching agents",
-    "Changing an open Session's turn limit (max_turns)",
-]
+type LocalOnlyOperation = Literal["Moving a Session to another folder",]
 """Operations that do Vibe work before the runtime call; refuse them first."""
 
 
@@ -110,6 +106,7 @@ class OpenRequest:
     interrupt_unrecoverable_left_turn: bool = False
     plugin_lock: PluginLockV1 | None = None
     owner: object | None = None
+    client_owner: JsonValue = None
     title: str | None = None
     """A new Session's title from ``session/start``: the start renames it
     after the open, but the target runtime reads its state at the open."""
@@ -169,6 +166,10 @@ class RuntimeHost(Protocol):
     async def write_title(self, session_id: str, title: str) -> None:
         """Give the Session a generated title."""
         ...
+
+    async def stamp_owner(
+        self, session_id: str, owner: JsonValue, *, only_unstamped: bool = False
+    ) -> bool: ...
 
     async def read_closed(
         self,
@@ -233,6 +234,10 @@ class RuntimeHost(Protocol):
         """
         ...
 
+    def set_turn_limit(self, session_id: str, turn_limit: int | None) -> None:
+        """Update the turn limit of an open Session; None lifts it."""
+        ...
+
     async def rewrite_session_plugins(self, session_id: str, requested: Any) -> Any: ...
 
 
@@ -265,7 +270,7 @@ def stored_session_id(storage_root: str, short_id: str) -> str:
     if len(matches) > 1:
         raise SessionBackendError(
             ProtocolErrorCode.INVALID_PARAMS,
-            f"Unified session ID is ambiguous: {short_id}",
+            f"Session ID is ambiguous: {short_id}. Use the full session ID.",
         )
     return matches[0] if matches else short_id
 

@@ -1,33 +1,47 @@
-//! Phase 1 interactive TUI soft-migration prompt from stored Vibe API key to OIDC.
+//! Interactive TUI OIDC migration prompt (soft and forced modes) from a legacy Vibe API key.
 
 pub mod cache;
 mod flow;
+mod input;
+mod outcome;
+mod reconcile;
+mod tenant;
 
-use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::clock::UiInstant;
 use crate::focus::Focus;
-use crate::option_list::{OptionList, SingleAction};
+use crate::option_list::{OptionList, OptionView, SingleAction};
 use crate::server::Client;
 use crate::setup::auth::oidc::OidcCancel;
-use crate::setup::auth::sign_in_flow::SignInEvent;
+use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent};
+use crate::setup::auth::tenant_picker::TenantPicker;
 use crate::telemetry;
 
 pub use flow::apply_event;
+pub use input::{
+    choose, dismiss_for_paste, dismiss_for_typing, handle_key, mouse, paste, snooze, wheel,
+};
+pub use outcome::{
+    account_is_payg, is_unavailable_failure, server_migration_mode, server_offers_migration,
+    MigrationMode, MISMATCH_BYPASS_THRESHOLD, UNAVAILABLE_BYPASS_THRESHOLD,
+};
+use reconcile::ExitCancel;
+pub use reconcile::{apply_bypass_reconciled, await_exit, await_exit_cancel, BypassReconciled};
 
 /// Number of choices on the prompt screen.
 pub const CHOICE_COUNT: usize = 1;
-/// Default selection is `Switch now` (index 0); the 400 ms input guard absorbs accidental Enter/Esc on open.
+/// Default selection is index 0; the input guard absorbs accidental Enter/Esc on open.
 pub const DEFAULT_CHOICE: usize = 0;
 /// Brief grace period after opening during which Enter and Esc are ignored.
 pub const INPUT_GUARD: Duration = Duration::from_millis(400);
+/// Longer arming grace period when a deferred forced prompt opens mid-session after a turn.
+pub const DEFERRED_INPUT_GUARD: Duration = Duration::from_millis(1200);
 
 /// Background OIDC sign-in event forwarded to the main event loop.
 pub struct Event {
@@ -43,7 +57,17 @@ pub struct SignInView {
     pub verification_uri: Option<String>,
     pub verification_uri_complete: Option<String>,
     pub user_code: Option<String>,
+    pub fallback_reason: Option<OidcFallbackReason>,
     pub status: String,
+}
+
+/// State while the user picks an organization and workspace after OIDC sign-in.
+#[derive(Default)]
+pub struct SelectTenantView {
+    pub attempt_id: String,
+    pub picker: TenantPicker,
+    pub submitting: bool,
+    pub storage_notice: Option<String>,
 }
 
 #[derive(Default)]
@@ -51,158 +75,184 @@ pub enum Phase {
     #[default]
     Prompt,
     SigningIn(SignInView),
+    SelectTenant(Box<SelectTenantView>),
 }
 
-/// Bottom-app state for the soft OIDC migration prompt.
+/// Bottom-app state for the OIDC migration prompt.
 #[derive(Default)]
 pub struct OidcMigrationApp {
     pub open: bool,
     pub offered_this_session: bool,
+    pub pending_forced: bool,
+    pub deferred_open: bool,
+    pub mode: MigrationMode,
     pub is_payg_plan: bool,
     pub phase: Phase,
+    pub retry_message: Option<String>,
     pub list: OptionList<SingleAction>,
     pub opened_at: Option<UiInstant>,
     pub generation: u64,
     pub cancel: Option<OidcCancel>,
+    pub consecutive_unavailable_failures: u8,
+    pub consecutive_account_mismatches: u8,
+    pub exit_recorded: bool,
+    pub pending_exit_cancel: Option<ExitCancel>,
 }
 
-/// Whether `now` is still within the post-open input guard window.
+impl OidcMigrationApp {
+    /// Whether the mandatory forced migration prompt is currently blocking the session.
+    pub const fn is_forced_open(&self) -> bool {
+        self.open && self.mode.is_forced()
+    }
+
+    pub fn active_list(&self) -> &dyn OptionView {
+        match &self.phase {
+            Phase::SelectTenant(view) => view.picker.active_list(),
+            _ => &self.list,
+        }
+    }
+
+    pub fn list_at(&self, at: (u16, u16)) -> &dyn OptionView {
+        match &self.phase {
+            Phase::SelectTenant(view) => view.picker.list_at(at),
+            _ => &self.list,
+        }
+    }
+}
+
+/// Whether `now` is still within a post-open input guard window of `guard`.
+pub fn is_input_guarded_with(
+    opened_at: Option<UiInstant>,
+    guard: Duration,
+    now: UiInstant,
+) -> bool {
+    opened_at.is_some_and(|at| now.duration_since(at) < guard)
+}
+
+/// Whether `now` is still within the default post-open input guard window.
 pub fn is_input_guarded_at(opened_at: Option<UiInstant>, now: UiInstant) -> bool {
-    opened_at.is_some_and(|at| now.duration_since(at) < INPUT_GUARD)
+    is_input_guarded_with(opened_at, INPUT_GUARD, now)
 }
 
 /// Whether prompt input is currently ignored to absorb keystrokes typed as the overlay opens.
 pub fn input_guarded(app: &App) -> bool {
-    is_input_guarded_at(app.oidc_migration.opened_at, crate::clock::now())
+    let guard = if app.oidc_migration.deferred_open {
+        DEFERRED_INPUT_GUARD
+    } else {
+        INPUT_GUARD
+    };
+    is_input_guarded_with(app.oidc_migration.opened_at, guard, crate::clock::now())
 }
 
-/// Whether `account/read` flagged this CLI user as eligible for soft OIDC migration.
-pub fn server_offers_migration(account: &Value) -> bool {
-    account.get("offerOidcMigration").and_then(Value::as_bool) == Some(true)
-}
-
-/// Whether `account/read` describes an API (PAYG) plan rather than a Vibe chat plan.
-pub fn account_is_payg(account: &Value) -> bool {
-    account.pointer("/plan/kind").and_then(Value::as_str) == Some("api")
+fn can_open_forced_now(app: &App) -> bool {
+    !app.oidc_recovery.open
+        && !app.provider_key.open
+        && app.session.active_turn_id.is_none()
+        && app.queue.is_empty()
 }
 
 /// Pure eligibility gate combining server signal, session freshness, TTY, and local suppression.
 pub fn should_offer(app: &App, account: &Value, is_terminal: bool, now_unix: i64) -> bool {
-    is_terminal
-        && !app.oidc_migration.offered_this_session
-        && app.session.fresh_for_oidc_migration
+    let Some(mode) = server_migration_mode(account) else {
+        return false;
+    };
+    if !is_terminal || app.oidc_migration.offered_this_session {
+        return false;
+    }
+    if mode.is_forced() {
+        return can_open_forced_now(app);
+    }
+    app.session.fresh_for_oidc_migration
         && !app.view.transcript.has_server_entries()
         && app.session.active_turn_id.is_none()
         && app.queue.is_empty()
         && app.focus() == Focus::Composer
         && app.chat_input.input.is_empty()
-        && server_offers_migration(account)
         && !cache::is_suppressed(now_unix)
 }
 
-/// Open the prompt once after post-ready `account/read` if all gates pass.
-pub fn maybe_open(app: &mut App, account: &Value) {
-    if !should_offer(
-        app,
-        account,
-        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
-        crate::utils::now_unix(),
-    ) {
-        return;
-    }
+fn open_prompt(app: &mut App, mode: MigrationMode, is_payg_plan: bool, deferred: bool) {
+    app.oidc_migration.generation = app.oidc_migration.generation.wrapping_add(1);
+    app.oidc_migration.pending_forced = false;
     app.oidc_migration.open = true;
+    app.oidc_migration.deferred_open = deferred;
     app.oidc_migration.offered_this_session = true;
-    app.oidc_migration.is_payg_plan = account_is_payg(account);
+    app.oidc_migration.mode = mode;
+    app.oidc_migration.is_payg_plan = is_payg_plan;
     app.oidc_migration.phase = Phase::Prompt;
+    app.oidc_migration.retry_message = None;
+    app.oidc_migration.consecutive_unavailable_failures = 0;
+    app.oidc_migration.consecutive_account_mismatches = 0;
+    app.oidc_migration.exit_recorded = false;
+    app.oidc_migration.pending_exit_cancel = None;
     app.oidc_migration.list.select(DEFAULT_CHOICE);
     app.oidc_migration.opened_at = Some(crate::clock::now());
     telemetry::record(
         app,
         telemetry::event::OIDC_MIGRATION_PROMPT_SHOWN,
-        BTreeMap::new(),
+        telemetry::bmap(json!({ "mode": mode.as_wire() })),
     );
 }
 
-/// Close the prompt for this session when the user starts typing so the key reaches the composer.
-pub fn dismiss_for_typing(app: &mut App, key: &KeyEvent) -> bool {
-    if !matches!(app.oidc_migration.phase, Phase::Prompt) {
-        return false;
+/// Open the prompt once after post-ready `account/read` if all gates pass, or defer forced mode until idle.
+pub fn maybe_open(app: &mut App, account: &Value) {
+    let Some(mode) = server_migration_mode(account) else {
+        app.oidc_migration.pending_forced = false;
+        return;
+    };
+    let is_terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    if should_offer(app, account, is_terminal, crate::utils::now_unix()) {
+        open_prompt(app, mode, account_is_payg(account), false);
+    } else if mode.is_forced() && is_terminal && !app.oidc_migration.offered_this_session {
+        app.oidc_migration.pending_forced = true;
+    } else if !mode.is_forced() {
+        app.oidc_migration.pending_forced = false;
     }
-    let printable = matches!(key.code, KeyCode::Char(c) if !c.is_control())
-        && !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
-    if !printable {
-        return false;
-    }
-    close(app);
-    true
 }
 
-/// Close the prompt for this session when the user pastes text so it reaches the composer.
-pub fn dismiss_for_paste(app: &mut App) -> bool {
-    if !matches!(app.oidc_migration.phase, Phase::Prompt) {
-        return false;
+/// Open a deferred forced migration prompt once active work and recovery/key prompts have cleared.
+pub fn maybe_open_pending_forced(app: &mut App) {
+    if app.oidc_migration.pending_forced
+        && !app.oidc_migration.offered_this_session
+        && !app.server_closed
+        && can_open_forced_now(app)
+    {
+        open_prompt(app, MigrationMode::Forced, false, true);
     }
-    close(app);
-    true
 }
 
-/// Handle a key press while `Focus::OidcMigration` is active.
-pub fn handle_key(app: &mut App, client: &Arc<Client>, key: KeyEvent) {
-    let plain = key.modifiers.is_empty();
-    match &app.oidc_migration.phase {
-        Phase::Prompt => {
-            if input_guarded(app) {
-                return;
-            }
-            match key.code {
-                KeyCode::Enter => choose(app, client, 0),
-                KeyCode::Esc => snooze(app),
-                _ => {}
-            }
+/// Cancel an in-flight OIDC migration attempt, reconcile a tenant picker, or record a forced-prompt quit on exit.
+pub fn cancel_for_exit(app: &mut App, client: &Arc<Client>) {
+    if !app.oidc_migration.open || app.oidc_migration.exit_recorded {
+        return;
+    }
+    match app.oidc_migration.phase {
+        Phase::SigningIn(_) => {
+            app.oidc_migration.exit_recorded = true;
+            flow::cancel_for_exit(app);
         }
-        Phase::SigningIn(_) => match key.code {
-            KeyCode::Esc => flow::cancel_sign_in(app),
-            KeyCode::Char('c') if plain => flow::copy_active_link(app),
-            KeyCode::Enter if key.modifiers == KeyModifiers::NONE => flow::reopen_browser(app),
-            _ => {}
-        },
-    }
-}
-
-/// Act on choice index: 0 = Switch now.
-pub fn choose(app: &mut App, client: &Arc<Client>, index: usize) {
-    if index == 0 {
-        record_action(app, "accept");
-        flow::start_sign_in(app, client);
-    }
-}
-
-/// Snooze the prompt for 7 days and close it.
-pub fn snooze(app: &mut App) {
-    record_action(app, "later");
-    cache::record_cooldown(crate::utils::now_unix());
-    close(app);
-}
-
-/// Handle mouse click selection on the prompt list.
-pub fn select(app: &mut App, client: &Arc<Client>) {
-    if matches!(app.oidc_migration.phase, Phase::Prompt) && !input_guarded(app) {
-        choose(app, client, app.oidc_migration.list.selected());
+        Phase::SelectTenant(_) => {
+            app.oidc_migration.exit_recorded = true;
+            reconcile::abandon_for_exit(app, client);
+        }
+        Phase::Prompt if app.oidc_migration.mode.is_forced() => {
+            app.oidc_migration.exit_recorded = true;
+            outcome::record_action(app, "quit");
+        }
+        Phase::Prompt => {}
     }
 }
 
 pub(super) fn close(app: &mut App) {
+    app.oidc_migration.pending_forced = false;
     app.oidc_migration.open = false;
+    app.oidc_migration.deferred_open = false;
     app.oidc_migration.opened_at = None;
+    app.oidc_migration.phase = Phase::Prompt;
+    app.oidc_migration.retry_message = None;
     app.oidc_migration.cancel = None;
-}
-
-fn record_action(app: &mut App, action: &str) {
-    telemetry::record(
-        app,
-        telemetry::event::OIDC_MIGRATION_PROMPT_ACTION,
-        telemetry::bmap(json!({ "action": action })),
-    );
+    app.oidc_migration.consecutive_unavailable_failures = 0;
+    app.oidc_migration.consecutive_account_mismatches = 0;
+    app.oidc_migration.exit_recorded = false;
+    app.oidc_migration.pending_exit_cancel = None;
 }

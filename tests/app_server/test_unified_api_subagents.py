@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 import json
@@ -20,6 +21,8 @@ from mistralai_vibe_local_harness.protocol import (
     RustTokenUsage,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.models import (
+    BackgroundProcess,
+    BackgroundProcessesUpdatedEvent,
     CheckpointHistoryEntry,
     HistoryEntryAddedEvent,
     HistoryEntryCompletedEvent,
@@ -27,6 +30,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     RetryState,
     SessionRetryUpdatedEvent,
     SessionUpdatedEvent,
+)
+from mistralai_vibe_local_harness.session_protocol import (
+    BackgroundProcessOutputAvailable,
+    PublicBackgroundProcess,
 )
 from mistralai_vibe_local_harness.vibe import _local_actions
 from mistralai_vibe_local_harness.vibe._session_api_extensions import (
@@ -45,9 +52,13 @@ from tests.conftest import build_test_vibe_config
 from tests.core.telemetry.test_telemetry_send import _original_send_telemetry_event
 from tests.stubs.app_server import FakeSessionBackendServices
 from tests.stubs.subagent_programs import spawn_only, spawn_two
+from vibe.app_server._history_pages import before_cursor
 from vibe.app_server._process_services import ProcessServices
 from vibe.app_server._session_api_session import context_size
-from vibe.app_server._session_backend_port import SessionBackendEvent
+from vibe.app_server._session_backend_port import (
+    SessionBackendError,
+    SessionBackendEvent,
+)
 from vibe.app_server._target_observations import CompactionRecord
 from vibe.app_server.events import (
     ChildSessionUpdated,
@@ -63,6 +74,8 @@ from vibe.app_server.models import (
 from vibe.app_server.protocol import (
     ArtifactCreatedParams,
     PageRequest,
+    ProtocolErrorCode,
+    SessionHistoryListParams,
     SessionOptions,
     SessionReadParams,
     TurnStartParams,
@@ -197,6 +210,32 @@ async def test_a_subscription_replaces_a_seeded_subagent_with_its_live_state(
     assert live.updated_at > 1
     [listed] = subscription.snapshot.state.child_sessions
     assert listed.status.type == "running"
+
+
+@pytest.mark.asyncio
+async def test_a_history_cursor_of_ours_is_stale_for_a_subagent_session(
+    root: ApiAdapter,
+) -> None:
+    """*Prepare*: A root with a subagent, and a position cursor of ours.
+    *Do*: List the subagent's history from that cursor.
+    *Assert*: It is refused as stale, not read as an entry ID that no history
+        holds, which would widen the read to the whole history.
+    """
+    # Prepare
+    adapter = root.adapter
+    child_id = (await _spawn_child(root)).child_id
+    cursor = before_cursor(child_id, 0, 3)
+
+    # Do
+    with pytest.raises(SessionBackendError) as refused:
+        await adapter._history_list(
+            SessionHistoryListParams(
+                session_id=child_id, page=PageRequest(cursor=cursor, limit=10)
+            )
+        )
+
+    # Assert
+    assert refused.value.code is ProtocolErrorCode.STALE_CURSOR
 
 
 @pytest.mark.asyncio
@@ -1987,7 +2026,10 @@ async def test_child_model_execution_is_recaptured_after_real_resume(
                 async with asyncio.timeout(5):
                     while (
                         child_id not in backend._child_states
-                        or backend._child_states[child_id].session.status.type
+                        and child_id not in backend._child_listings
+                    ) or (
+                        child_id in backend._child_states
+                        and backend._child_states[child_id].session.status.type
                         == "running"
                     ):
                         await asyncio.sleep(0.01)
@@ -3093,6 +3135,12 @@ async def test_a_pr_a_subagent_creates_is_attached_to_the_root(
     )
 
 
+def _reopen_after(adapter: Any, child_id: str) -> None:
+    adapter._shell_seeded_children.clear()
+    adapter._process_seeded_children.clear()
+    adapter._opened_at_ms = adapter._child_states[child_id].session.created_at + 1
+
+
 async def _adopt_with(api: Any, child_id: str, *entries: Any) -> None:
     read, extensions = await api._read(child_id, 100)
     assert read.state.history is not None
@@ -3116,7 +3164,7 @@ async def test_an_adopted_subagent_history_is_not_detected_again_but_the_root_is
     services = _record_artifacts(adapter, monkeypatch)
     call, result = _pr_creation("shared-pr", 8)
     # A fresh process adopts the subagent with its history for the first time.
-    adapter._shell_seeded_children.clear()
+    _reopen_after(adapter, child_id)
 
     await _adopt_with(api, child_id, call, result)
     await _publish_child(
@@ -3148,6 +3196,33 @@ async def test_an_adopted_subagent_history_is_not_detected_again_but_the_root_is
 
 
 @pytest.mark.asyncio
+async def test_a_pr_a_new_subagent_made_before_its_first_read_is_detected(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    call, result = _pr_creation("fast-pr", 12)
+    adapter._shell_seeded_children.clear()
+
+    await _adopt_with(api, child_id, call, result)
+    await _publish_child(
+        adapter,
+        child_id,
+        HistoryEntryCompletedEvent(entry=result.model_copy(update={"updated_at": 3})),
+    )
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/12"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_subagent_first_read_without_history_does_not_detect_its_past(
     root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3157,7 +3232,7 @@ async def test_a_subagent_first_read_without_history_does_not_detect_its_past(
     child_id = (await _spawn_child(root)).child_id
     services = _record_artifacts(adapter, monkeypatch)
     call, result = _pr_creation("old-pr", 11)
-    adapter._shell_seeded_children.clear()
+    _reopen_after(adapter, child_id)
     read, extensions = await api._read(child_id, 100)
     without_history = read.model_copy(
         update={"state": read.state.model_copy(update={"history": None})}
@@ -3230,3 +3305,250 @@ async def test_subagent_prs_are_not_collected_with_pr_monitoring_off(
     assert not any(key[0] == child_id for key in adapter._processed_effect_ids)
     assert adapter._artifact_service.list_artifacts() == []
     assert _created_artifacts(services) == []
+
+
+def _finished_pr_process(process_id: str) -> BackgroundProcessesUpdatedEvent:
+    return BackgroundProcessesUpdatedEvent(
+        processes=[
+            BackgroundProcess(
+                process_id=process_id,
+                command="gh pr create --fill",
+                status="completed",
+                exit_code=0,
+                started_at=1,
+            )
+        ]
+    )
+
+
+def _read_pr_output(
+    adapter: Any, monkeypatch: pytest.MonkeyPatch, number: int
+) -> AsyncMock:
+    data = f"https://github.com/mistralai/vibe/pull/{number}\n".encode()
+    read = AsyncMock(
+        return_value=BackgroundProcessOutputAvailable(
+            process_id="p-1",
+            output_base64=base64.b64encode(data).decode(),
+            output_start_cursor=0,
+            next_cursor=len(data),
+            bytes_available=len(data),
+            has_more=False,
+            truncated_before=False,
+            is_final=True,
+        )
+    )
+    monkeypatch.setattr(adapter._commands, "read_background_process_output", read)
+    return read
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("subscribed", [True, False])
+@pytest.mark.parametrize("started_by", ["root", "subagent"])
+async def test_a_pr_a_background_command_creates_is_attached_to_the_root(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch, subscribed: bool, started_by: str
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    if not subscribed:
+        await _until_turn_completed(root)
+        await cast(Any, root.events).aclose()
+    assert api._has_client_consumers() is subscribed
+    services = _record_artifacts(adapter, monkeypatch)
+    read = _read_pr_output(adapter, monkeypatch, 12)
+    session_id = adapter.session_id if started_by == "root" else child_id
+
+    for _ in range(2):
+        await publish(
+            adapter,
+            StreamBatches(session_id).batch(_finished_pr_process("p-1")),
+            session_id=session_id,
+        )
+
+    artifacts = adapter._artifact_service.list_artifacts()
+    assert [a.external_key for a in artifacts] == ["github.com/mistralai/vibe/pull/12"]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+    assert [call.args[0] for call in read.await_args_list] == [session_id]
+    assert (session_id, "process:p-1") in adapter._processed_effect_ids
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_followed_without_history_does_not_detect_its_past_processes(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    read_output = _read_pr_output(adapter, monkeypatch, 13)
+    finished = _finished_pr_process("old-p")
+    _reopen_after(adapter, child_id)
+    read, extensions = await api._read(child_id, 100)
+    without_history = read.model_copy(
+        update={
+            "state": read.state.model_copy(
+                update={"history": None, "background_processes": finished.processes}
+            )
+        }
+    )
+
+    await api._adopt_child(child_id, without_history, extensions)
+    await _publish_child(adapter, child_id, finished)
+
+    read_output.assert_not_awaited()
+    assert adapter._artifact_service.list_artifacts() == []
+    assert _created_artifacts(services) == []
+
+
+@pytest.mark.asyncio
+async def test_a_subagent_pr_process_that_ended_while_the_stream_was_down_is_detected_on_the_re_read(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    _read_pr_output(adapter, monkeypatch, 14)
+    assert child_id in adapter._process_seeded_children
+    read, extensions = await api._read(child_id, 100)
+    reread = read.model_copy(
+        update={
+            "state": read.state.model_copy(
+                update={"background_processes": _finished_pr_process("gap-p").processes}
+            )
+        }
+    )
+
+    await api._adopt_child(child_id, reread, extensions)
+    await adapter._drain_pending_shell_effects()
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/14"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_new_subagents_pr_process_that_ended_before_its_first_read_is_detected(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    child_id = (await _spawn_child(root)).child_id
+    services = _record_artifacts(adapter, monkeypatch)
+    _read_pr_output(adapter, monkeypatch, 15)
+    adapter._process_seeded_children.clear()
+    read, extensions = await api._read(child_id, 100)
+    first = read.model_copy(
+        update={
+            "state": read.state.model_copy(
+                update={
+                    "history": None,
+                    "background_processes": _finished_pr_process("fast-p").processes,
+                }
+            )
+        }
+    )
+
+    await api._adopt_child(child_id, first, extensions)
+    await adapter._drain_pending_shell_effects()
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/15"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+
+
+@pytest.mark.asyncio
+async def test_waking_a_subagent_records_the_pr_process_its_adoption_queued(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    await _spawn_child(root)
+    services = _record_artifacts(adapter, monkeypatch)
+    _read_pr_output(adapter, monkeypatch, 16)
+
+    async def adopt(_streams: Any, child_id: str) -> list[Any]:
+        adapter._collect_process_effects(
+            child_id,
+            [
+                PublicBackgroundProcess(
+                    process_id="woken-p",
+                    command="gh pr create --fill",
+                    status="completed",
+                    exit_code=0,
+                    created_at="2026-10-13T10:05:00Z",
+                )
+            ],
+        )
+        return []
+
+    monkeypatch.setattr(api, "_adopt_registered_subagent", adopt)
+    assert api._streams is not None and api._streams.follow_children
+
+    await api.wake_child("idle-child")
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/16"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovering_a_subagent_records_the_pr_process_its_commit_queued(
+    root: ApiAdapter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = root.adapter
+    api = adapter._api_path
+    assert api is not None
+    streams = api._streams
+    assert streams is not None
+    services = _record_artifacts(adapter, monkeypatch)
+    _read_pr_output(adapter, monkeypatch, 17)
+    sentinel = object()
+
+    def commit(_streams: Any, child_id: str, _read: Any, _state: Any) -> list[Any]:
+        adapter._collect_process_effects(
+            child_id,
+            [
+                PublicBackgroundProcess(
+                    process_id="recovered-p",
+                    command="gh pr create --fill",
+                    status="completed",
+                    exit_code=0,
+                    created_at="2026-10-13T10:05:00Z",
+                )
+            ],
+        )
+        return []
+
+    monkeypatch.setattr(
+        streams, "active_subagents", AsyncMock(return_value=["recovered-child"])
+    )
+    monkeypatch.setattr(
+        api, "_prepare_adopted_child", AsyncMock(return_value=(sentinel, sentinel))
+    )
+    monkeypatch.setattr(api, "_commit_adopted_child_locked", commit)
+
+    assert await api._recover_children_once(streams) == "ok"
+
+    assert [a.external_key for a in adapter._artifact_service.list_artifacts()] == [
+        "github.com/mistralai/vibe/pull/17"
+    ]
+    assert [params.session_id for params in _created_artifacts(services)] == [
+        adapter.session_id
+    ]

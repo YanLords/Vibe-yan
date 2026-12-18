@@ -14,12 +14,14 @@ from vibe.core.git.worktree.repository import (
     PreparedWorktree,
     RefreshedBase,
     RetainedRepositoryMapping,
+    WorktreeBeingRemovedError,
     WorktreeCleanupState,
     WorktreeError,
     WorktreeRelease,
     WorktreeReleaseOutcome,
     WorktreeRepository,
     access_roots_at,
+    own_worktrees_root,
     parse_gitdir_pointer,
 )
 
@@ -32,6 +34,7 @@ __all__ = [
     "PreparedWorktree",
     "RefreshedBase",
     "RetainedRepositoryMapping",
+    "WorktreeBeingRemovedError",
     "WorktreeCleanupState",
     "WorktreeCreationPhase",
     "WorktreeCreationProgress",
@@ -41,5 +44,6 @@ __all__ = [
     "WorktreeReleaseOutcome",
     "WorktreeRepository",
     "access_roots_at",
+    "own_worktrees_root",
     "parse_gitdir_pointer",
 ]

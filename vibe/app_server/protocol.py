@@ -27,6 +27,14 @@ from vibe.app_server._connection_protocol import (
     CliAuthMechanism as CliAuthMechanism,
     ClientAccount as ClientAccount,
     ClientCapabilities as ClientCapabilities,
+    ClientHookCapability as ClientHookCapability,
+    ClientHookDecision as ClientHookDecision,
+    ClientHookDefinitionParams as ClientHookDefinitionParams,
+    ClientHookErrorPolicy as ClientHookErrorPolicy,
+    ClientHookInputParams as ClientHookInputParams,
+    ClientHookInvokeParams as ClientHookInvokeParams,
+    ClientHookInvokeResponse as ClientHookInvokeResponse,
+    ClientHookType as ClientHookType,
     ClientInfo as ClientInfo,
     ClientToolCapability as ClientToolCapability,
     ClientToolMethod as ClientToolMethod,
@@ -135,6 +143,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "artifacts/subscribe",
     "artifacts/sync",
     "callback/result",
+    "config/browser_domains/allow",
     "config/effective/read",
     "config/fields/read",
     "config/proxy/read",
@@ -158,6 +167,8 @@ SERVER_METHODS: tuple[str, ...] = (
     "connector_catalog/refresh",
     "connector_catalog/toggle",
     "diagnostics/logs/read",
+    "diagnostics/logLevel/read",
+    "diagnostics/logLevel/write",
     "events/read",
     "feedback/record",
     "feedback/shouldShow",
@@ -207,6 +218,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "projectLinks/inspectRoot",
     "projectLinks/resolveRoot",
     "projectLinks/unlink",
+    "commands/list",
     "projects/create",
     "projects/link",
     "projects/list",
@@ -261,6 +273,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "session/rewind/summarize",
     "session/settings/update",
     "session/shellCommand",
+    "session/sideQuestion",
     "session/start",
     "session/states/subscribe",
     "session/stop",
@@ -280,8 +293,15 @@ SERVER_METHODS: tuple[str, ...] = (
     "setup/oidc-cancel",
     "setup/oidc-probe",
     "setup/oidc-clear",
+    "setup/oidc-headers",
+    "setup/oidc-list-tenants",
+    "setup/oidc-select-tenant",
+    "setup/auth-status",
+    "setup/sign-out",
     "setup/load-credential",
     "setup/status",
+    "setup/browser-sign-in-start",
+    "setup/browser-sign-in-complete",
     "setup/store-credential",
     "setup/submit-choices",
     "shell/interrupt",
@@ -308,6 +328,7 @@ SERVER_METHODS: tuple[str, ...] = (
     "subscriptions/list",
     "subscriptions/set",
     "storage/leftovers/clean",
+    "storage/leftovers/clean/cancel",
     "storage/sessions/delete",
     "storage/usage/read",
     "vibebot/deliver",
@@ -632,8 +653,25 @@ class SessionStartParams(SessionOpenParams):
         return self
 
 
+def _is_none(value: object) -> bool:
+    return value is None
+
+
+def _require_non_blank_str(value: str) -> str:
+    if not value.strip():
+        raise ValueError("runtimeGeneration must not be empty")
+    return value
+
+
+RuntimeGeneration = Annotated[StrictStr, AfterValidator(_require_non_blank_str)]
+OptionalRuntimeGeneration = Annotated[
+    RuntimeGeneration | None, Field(exclude_if=_is_none)
+]
+
+
 class SessionStartResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionReadParams(ProtocolModel):
@@ -681,6 +719,7 @@ class SessionLeaseHolder(ProtocolModel):
 
 class SessionReadResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionLeaseUpdate(ProtocolModel):
@@ -741,6 +780,7 @@ class SessionReleasedParams(ProtocolModel):
 
 class SessionResumeResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionContinueParams(SessionOpenParams):
@@ -749,6 +789,7 @@ class SessionContinueParams(SessionOpenParams):
 
 class SessionContinueResponse(EventWatermarkResponse):
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionForkParams(ProtocolModel):
@@ -764,6 +805,7 @@ class SessionForkParams(ProtocolModel):
 class SessionForkResponse(EventWatermarkResponse):
     source_session_id: str
     state: PublicSessionState
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class SessionStopParams(ProtocolModel):
@@ -998,13 +1040,18 @@ class TurnsInFlightInterruptResponse(ProtocolModel):
     unanswered: list[UnansweredProcess] = Field(default_factory=list)
 
 
+type PendingCallbackStatus = Literal["open", "settled"]
+
+
 class PendingCallbacksReadParams(ProtocolModel):
-    """Every open approval and question of the owner's root sessions, in this
-    process and the other multiplexed processes of its Vibe home; not those
-    of a session a host runs (``SessionHosts``), a subagent's, or an archived
-    session's. A root session a local session started is listed, even when
-    that one was a host's: its own starter is local, so no host shows it.
+    """Open or recently settled approvals and questions of the owner's root
+    sessions (``status``: ``open`` across this process and its multiplexed
+    peers, or ``settled`` paginated newest first from the shared Vibe home).
     """
+
+    status: PendingCallbackStatus = "open"
+    cursor: str | None = None
+    limit: int | None = Field(default=None, ge=1, le=100)
 
 
 class PendingCallbackEntry(ProtocolModel):
@@ -1018,11 +1065,15 @@ class PendingCallbackEntry(ProtocolModel):
     # As ``callback/call`` delivers it: its choices or questions included.
     callback: PublicCallbackEntry
     opened_at: int
+    closed_at: int | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class PendingCallbacksReadResponse(ProtocolModel):
-    # Oldest first.
+    # Oldest opened_at first when status == "open"; newest closed_at first when "settled".
     entries: list[PendingCallbackEntry] = Field(default_factory=list)
+    next_cursor: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     unanswered: list[UnansweredProcess] = Field(default_factory=list)
 
 
@@ -1034,9 +1085,15 @@ class SessionStatesChangedParams(ProtocolModel):
     open callbacks of one of its owner's root sessions changed, in this
     process or another multiplexed one. ``session_id`` names the root session
     whose state changed; the client reads again what it shows of it.
+    ``settledChanged`` is set when its settled callbacks changed, the history
+    ``session/pendingCallbacks/read`` lists with ``status="settled"``: an ask
+    was filed, or the session was archived or deleted.
     """
 
     session_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    settled_changed: bool = Field(
+        default=False, exclude_if=lambda value: value is False
+    )
 
 
 class SessionStatesSubscribeParams(ProtocolModel):
@@ -1279,10 +1336,15 @@ SESSION_LIMIT_REPLY_PENDING: Final = "reply_pending"
 # `details.reason` of a session tool error. `not_delivered_in_time`: something
 # a send needed could not be reached in time, so nothing was sent.
 # `session_busy`: another app-server process holds the session and could not
-# be asked; `details.process_id` names it when known.
-type PeerToolRefusal = Literal["not_delivered_in_time", "session_busy"]
+# be asked; `details.process_id` names it when known. `session_archived` and
+# `session_not_found`: the target is archived, or no session has that id.
+type PeerToolRefusal = Literal[
+    "not_delivered_in_time", "session_busy", "session_archived", "session_not_found"
+]
 PEER_SEND_NOT_DELIVERED_IN_TIME: Final = "not_delivered_in_time"
 PEER_SESSION_BUSY: Final = "session_busy"
+PEER_SESSION_ARCHIVED: Final = "session_archived"
+PEER_SESSION_NOT_FOUND: Final = "session_not_found"
 
 # Whether a message another session sends may start a turn on an idle session.
 type PeerDelivery = Literal["queue", "start_turn"]
@@ -1496,6 +1558,7 @@ type StorageUsageRefreshReason = Literal[
     "fresh", "already_running", "running_elsewhere"
 ]
 STORAGE_USAGE_UPDATED: Final = "storage/usage/updated"
+STORAGE_LEFTOVERS_CLEAN_PROGRESS: Final = "storage/leftovers/clean/progress"
 
 
 class StorageUsageReadParams(ProtocolModel):
@@ -1586,10 +1649,6 @@ class StorageLeftoverFolder(ProtocolModel):
     id: str
     path: str
     bytes: int = 0
-    # A cleanup answered ``too_large_to_check`` for it and its top folder has
-    # not changed since: still listed, left out of ``reclaimable_bytes``;
-    # cleaning it again keeps it the same way. False from a server before it.
-    unverified: bool = False
 
 
 class StorageLeftoverCleanup(ProtocolModel):
@@ -1602,10 +1661,9 @@ class StorageLeftoverCleanup(ProtocolModel):
     """
 
     worktree_ids: list[str] = Field(default_factory=list)
-    unverified_worktree_ids: list[str] = Field(default_factory=list)
     broken_worktree_ids: list[str] = Field(default_factory=list)
     unknown_folders: list[StorageLeftoverFolder] = Field(default_factory=list)
-    # The measured healthy worktrees' sizes and the checked folders' sizes.
+    # The measured healthy worktrees' sizes and the unknown folders' sizes.
     reclaimable_bytes: int = 0
 
 
@@ -1645,21 +1703,16 @@ class StorageUsageReadResponse(ProtocolModel):
 
 
 class StorageLeftoversCleanParams(ProtocolModel):
+    # Client-chosen id echoed on ``storage/leftovers/clean/progress`` and
+    # required by ``storage/leftovers/clean/cancel``.
+    operation_id: str = Field(min_length=1)
     worktree_ids: list[str] = Field(default_factory=list)
     broken_worktree_ids: list[str] = Field(default_factory=list)
     folder_ids: list[str] = Field(default_factory=list)
 
 
-# ``too_large_to_check``: the folder's freshness walk ran out of time or
-# entries before it could tell the folder is unused.
 type StorageLeftoverKeptReason = Literal[
-    "claimed",
-    "in_use",
-    "kept_dirty",
-    "not_found",
-    "unsafe",
-    "error",
-    "too_large_to_check",
+    "claimed", "in_use", "kept_dirty", "not_found", "unsafe", "error"
 ]
 
 
@@ -1671,6 +1724,37 @@ class StorageLeftoverKept(ProtocolModel):
 class StorageLeftoversCleanResponse(ProtocolModel):
     removed: list[str] = Field(default_factory=list)
     kept: list[StorageLeftoverKept] = Field(default_factory=list)
+    # True when ``storage/leftovers/clean/cancel`` stopped the run early;
+    # items already removed stay in ``removed``.
+    cancelled: bool = False
+
+
+type StorageCleanupPhase = Literal["checking", "removing", "finishing"]
+
+
+class StorageLeftoversCleanProgressParams(ProtocolModel):
+    operation_id: str
+    phase: StorageCleanupPhase
+    # 1-based position of the item currently being processed (0 during
+    # ``finishing``).
+    item_index: int = 0
+    item_count: int = 0
+    # ``<bucket>/<name>`` of the item currently being processed; None during
+    # ``finishing``.
+    item_id: str | None = None
+    # Files and folders inspected so far during the item's freshness check.
+    entries_checked: int = 0
+    removed_count: int = 0
+    kept_count: int = 0
+
+
+class StorageLeftoversCleanCancelParams(ProtocolModel):
+    # Client-chosen id from ``storage/leftovers/clean``.
+    operation_id: str = Field(min_length=1)
+
+
+class StorageLeftoversCleanCancelResponse(ProtocolModel):
+    cancelled: bool = False
 
 
 class StorageSessionsDeleteParams(ProtocolModel):
@@ -2419,10 +2503,18 @@ class ConfigLayerValueWire(ProtocolModel):
     value: JsonValue = None
 
 
+class ConfigFieldGroupWire(ProtocolModel):
+    name: str
+    description: str = ""
+
+
 class ConfigFieldWire(ProtocolModel):
     name: str
     kind: ConfigFieldKind
     description: str
+    # Readable name and settings-screen group; empty from an older server.
+    label: str = ""
+    group: str = ""
     value: JsonValue = None
     path: str
     popular: bool = False
@@ -2435,6 +2527,9 @@ class ConfigFieldWire(ProtocolModel):
     # environment, the org's admin config), so a write would not take effect.
     # Defaulted so a client reading an older server sees every field writable.
     locked: bool = False
+    # Write targets whose write would not take effect, with the layer that
+    # keeps the value instead; empty from an older server.
+    shadowed_by: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def _origin_from_layers(self) -> Self:
@@ -2465,6 +2560,8 @@ class ConfigFieldsReadParams(ProtocolModel):
 class ConfigFieldsReadResponse(ProtocolModel):
     fields: list[ConfigFieldWire]
     targets: list[str]
+    # Settings-screen groups in display order.
+    groups: list[ConfigFieldGroupWire] = Field(default_factory=list)
 
 
 class ConfigWriteOpWire(ProtocolModel):
@@ -2503,10 +2600,12 @@ class ConfigWriteResponse(ConfigMutationResponse):
     # Why a rejected write was refused, in words the user can act on.
     reason: str | None = None
     failures: list[str] = Field(default_factory=list)
-    # Paths the write persisted that a higher layer (the environment, the org's
-    # admin config) still decides, so the session does not run the value
-    # written. A warning: the write is kept and takes effect once that layer
-    # lets go.
+    # Paths the write persisted whose value another layer still decides, so the
+    # session does not run the value written: a higher layer (the project
+    # config over the user's, the environment, the org's admin config), or the
+    # merge dropping the target's value (a project's telemetry opt-in). Session
+    # overrides and the agent profile never count. A warning: the write is kept
+    # and takes effect once that layer lets go.
     shadowed: list[ConfigShadowedWrite] = Field(default_factory=list)
 
     @property
@@ -2541,6 +2640,18 @@ class TelemetrySettingReadParams(ProtocolModel):
 
 class TelemetrySettingReadResponse(ProtocolModel):
     setting: TelemetrySettingView
+
+
+class BrowserDomainAllowParams(ProtocolModel):
+    origin: str
+
+
+class BrowserDomainAllowResponse(ProtocolModel):
+    origin: str | None = None
+    added: bool = False
+    rejected: bool = False
+    reason: str | None = None
+    failures: list[str] = Field(default_factory=list)
 
 
 class TelemetrySettingUpdateParams(ProtocolModel):
@@ -3085,6 +3196,28 @@ class DiagnosticsLogsReadResponse(ProtocolModel):
     logs: DebugLogPage
 
 
+class LogLevelReadParams(ProtocolModel):
+    pass
+
+
+class LogLevelResponse(ProtocolModel):
+    """This app-server process's log-level chain, as the settings surface reads it."""
+
+    session: str | None = None
+    env: str | None = None
+    config: str | None = None
+    effective: str
+
+
+class LogLevelWriteParams(ProtocolModel):
+    session_id: str
+    # A level for this process only, until it restarts. Absent means keep.
+    session_override: str | None = None
+    # The config layer's `log_level`: a level persists it, null clears it back
+    # to the layer default. Absent means keep.
+    config_level: str | None = None
+
+
 class ConnectorCatalogToolView(ProtocolModel):
     name: str
     description: str | None = None
@@ -3408,6 +3541,31 @@ class SessionSuggestPromptResponse(ProtocolModel):
     text: str | None = None
 
 
+class SessionSideQuestionExchange(ProtocolModel):
+    question: str
+    answer: str
+
+
+class SessionSideQuestionParams(ProtocolModel):
+    session_id: str
+    question: str = Field(min_length=1)
+    # The thread's earlier side questions and answers, oldest first.
+    previous: list[SessionSideQuestionExchange] = Field(default_factory=list)
+    # Set to stream the answer as `session/sideQuestion/delta` notifications naming it.
+    request_id: str | None = None
+
+
+class SessionSideQuestionResponse(ProtocolModel):
+    answer: str | None = None
+
+
+class SessionSideQuestionDeltaParams(ProtocolModel):
+    session_id: str
+    request_id: str
+    # The whole answer written so far: a provider retry can make it shorter.
+    text: str
+
+
 class WorkspacePromptPrepareParams(ProtocolModel):
     session_id: str
     message: str
@@ -3676,8 +3834,11 @@ type HookEventType = Literal[
     "session_start",
     "session_end",
 ]
-# Where a hooks file sits: a project's `.vibe/hooks.toml`, the user's, or a plugin's.
-type HookFileScope = Literal["project", "user", "project_plugin", "user_plugin"]
+# Where a hooks file sits: an MDM-managed file, a project's `.vibe/hooks.toml`,
+# the user's, or a plugin's.
+type HookFileScope = Literal[
+    "managed", "project", "user", "project_plugin", "user_plugin"
+]
 
 
 class HookEntry(ProtocolModel):
@@ -3822,7 +3983,7 @@ class SetupStatusResponse(ProtocolModel):
         default=False, exclude_if=lambda value: not value
     )
     # The Mistral provider `--setup` also offers when the seeded provider has
-    # no browser sign-in (a litellm or local model is active).
+    # no browser sign-in (a custom provider or local model is active).
     mistral_provider: SetupProviderView | None = None
     # ``sign_in_urls_derived`` for ``mistral_provider``.
     mistral_sign_in_urls_derived: bool = Field(
@@ -3837,6 +3998,34 @@ class SetupStatusResponse(ProtocolModel):
     # The offered Mistral provider's own credential source, so the wizard
     # warns for the provider the user picks, never the seeded one's.
     mistral_active_credential_source: ProviderCredentialSourceKind | None = None
+
+
+class SetupAuthStatusParams(ProtocolModel):
+    pass
+
+
+class SetupAuthStatusResponse(ProtocolModel):
+    """The auth surface the signed-in client reads: the same state assessment
+    the CLI's own setup wizard performs, with the pin kept as a separate flag
+    so an older client still parses (the extension folds it into one kind).
+    """
+
+    authenticated: bool
+    auth_state: Literal[
+        "signed_out",
+        "auth_not_required",
+        "os_keyring",
+        "vibe_home_env_file",
+        "process_env",
+        "unsupported_provider",
+    ]
+    sign_out_available: bool
+    custom_domain: str | None = None
+    custom_domain_locked: bool = False
+
+
+class SetupSignOutParams(ProtocolModel):
+    pass
 
 
 class SetupStoreCredentialParams(ProtocolModel):
@@ -4049,6 +4238,20 @@ class ProjectMutationResponse(ProtocolModel):
     project: LocalProjectView
 
 
+class CommandView(ProtocolModel):
+    name: str = Field(min_length=1)
+    description: str
+    input_hint: str | None = None
+
+
+class CommandsListParams(ProtocolModel):
+    pass
+
+
+class CommandsListResponse(ProtocolModel):
+    commands: list[CommandView]
+
+
 class GoalGetParams(ProtocolModel):
     session_id: str
 
@@ -4061,8 +4264,8 @@ class GoalSetParams(ProtocolModel):
     """Create, replace, or edit the session's goal.
 
     Without a current goal, or with ``replace``, this creates a new goal. Otherwise
-    it edits the current one. An omitted ``token_budget`` keeps the budget; an
-    explicit ``null`` removes it.
+    it edits the current one. An omitted ``token_budget`` or ``cost_budget_usd``
+    keeps that budget; an explicit ``null`` removes it.
     """
 
     session_id: str
@@ -4073,6 +4276,7 @@ class GoalSetParams(ProtocolModel):
     objective: str | None = None
     status: Literal["active", "paused"] | None = None
     token_budget: int | None = None
+    cost_budget_usd: float | None = None
 
 
 class GoalSetResponse(ProtocolModel):
@@ -4462,6 +4666,23 @@ class TurnEnqueueParams(_TurnQueueInputParams):
     def from_session(self) -> bool:
         return self.sent_by_session or self.sender is not None
 
+    @model_validator(mode="after")
+    def _message_fields_only_from_a_session(self) -> Self:
+        if self.from_session:
+            return self
+        if (
+            self.delivery != "start_turn"
+            or self.hops != 1
+            or self.reply
+            or self.awaiting_answer
+            or self.report
+        ):
+            raise ValueError(
+                "delivery, hops, reply, awaitingAnswer and report are for a "
+                "message from another session"
+            )
+        return self
+
 
 class TurnEnqueueResponse(ProtocolModel):
     # For a message from another session that joined the running turn rather
@@ -4563,8 +4784,24 @@ class TurnQueueResumeResponse(ProtocolModel):
     pass
 
 
+def _reconcile_delivery_id(
+    delivery_id: str | None, idempotency_key: str | None
+) -> str | None:
+    if delivery_id is None:
+        return idempotency_key
+    if not delivery_id.strip():
+        raise ValueError("deliveryId must not be empty")
+    if idempotency_key is not None and idempotency_key != delivery_id:
+        raise ValueError(
+            "deliveryId and idempotencyKey must match when both are provided"
+        )
+    return delivery_id
+
+
 class TurnStartParams(ProtocolModel):
     idempotency_key: str | None = None
+    delivery_id: str | None = None
+    expected_runtime_generation: RuntimeGeneration | None = None
     session_id: str
     message: list[ContentBlock]
     injected: bool = False
@@ -4573,6 +4810,13 @@ class TurnStartParams(ProtocolModel):
     user_display_content: UserDisplayContent | None = None
     mention_stats: MentionStats | None = None
     _context_messages: tuple[Any, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="after")
+    def _validate_delivery_id(self) -> Self:
+        self.idempotency_key = _reconcile_delivery_id(
+            self.delivery_id, self.idempotency_key
+        )
+        return self
 
     @property
     def input(self) -> list[ContentBlock]:
@@ -4590,6 +4834,10 @@ class TurnStartParams(ProtocolModel):
 
 class TurnStartResponse(EventWatermarkResponse):
     turn: PublicTurn
+    delivery_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 NOTHING_TO_RETRY_REASON = "nothing_to_retry"
@@ -4609,6 +4857,8 @@ class TurnRetryResponse(EventWatermarkResponse):
 
 class TurnSteerParams(ProtocolModel):
     idempotency_key: str | None = None
+    delivery_id: str | None = None
+    expected_runtime_generation: RuntimeGeneration | None = None
     session_id: str
     expected_turn_id: str
     message: list[ContentBlock]
@@ -4617,6 +4867,13 @@ class TurnSteerParams(ProtocolModel):
     inject_invoked_skill: bool = True
     mention_stats: MentionStats | None = None
     _context_messages: tuple[Any, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="after")
+    def _validate_delivery_id(self) -> Self:
+        self.idempotency_key = _reconcile_delivery_id(
+            self.delivery_id, self.idempotency_key
+        )
+        return self
 
     @property
     def input(self) -> list[ContentBlock]:
@@ -4634,6 +4891,14 @@ class TurnSteerParams(ProtocolModel):
 
 class TurnSteerResponse(EventWatermarkResponse):
     accepted: Literal[True] = True
+    turn_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    message_entry_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    delivery_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime_generation: OptionalRuntimeGeneration = None
 
 
 class TurnInterruptParams(ProtocolModel):
@@ -4894,6 +5159,14 @@ class SessionPeerSendResponse(ProtocolModel):
     # turn of an idle session; one that reaches a running turn or starts one
     # does not.
     queued: bool
+    # The session could not be opened to take the message, so it is kept with
+    # the session and read by its next turn after it opens again; no turn was
+    # started by it.
+    stored: bool = Field(default=False, exclude_if=lambda value: not value)
+    # Why the session could not be opened, with `stored`: a session that stays
+    # unopenable never takes the message, which the user may want to hear of.
+    open_error: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    target_opening: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 class SessionPeerArchiveParams(ProtocolModel):
@@ -5119,6 +5392,14 @@ class TurnStartedParams(EventNotificationParams):
     turn: PublicTurn
 
 
+class TurnSteeredParams(EventNotificationParams):
+    turn_id: str
+    message_entry_id: str
+    delivery_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
 class TurnCompletedParams(EventNotificationParams):
     turn: PublicTurn
 
@@ -5137,6 +5418,10 @@ class ArtifactCreatedParams(EventNotificationParams):
 
 
 class ArtifactUpdatedParams(EventNotificationParams):
+    artifact: PublicSessionArtifact
+
+
+class ArtifactDismissedParams(EventNotificationParams):
     artifact: PublicSessionArtifact
 
 
@@ -5173,6 +5458,7 @@ class ProtocolErrorCode(StrEnum):
     NOT_FOUND = auto()
     CONFLICT = auto()
     STALE_TURN = auto()
+    STALE_RUNTIME_GENERATION = auto()
     NOT_STEERABLE = auto()
     CALLBACK_CLOSED = auto()
     COMPACTION_FAILED = auto()

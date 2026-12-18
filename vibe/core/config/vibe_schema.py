@@ -64,17 +64,18 @@ from vibe.core.config._model_aliases import (
 )
 from vibe.core.config._retired_medium_3_5 import medium_3_5_notice
 from vibe.core.config._self_hosted import speech_server, transcription_server
-from vibe.core.config._shared_app_server import (
-    ignored_shared_app_server_warning,
-    without_shared_app_server_outside_user_config,
-)
 from vibe.core.config._telemetry_off_only import (
     ignored_telemetry_opt_in_warning,
     sets_telemetry_on_off_only,
     without_telemetry_opt_ins,
 )
+from vibe.core.config._user_config_only import (
+    SANDBOX_FLAG_KEY,
+    ignored_user_config_only_warnings,
+    without_user_config_only_keys_elsewhere,
+)
 from vibe.core.config.harness_files import get_harness_files_manager
-from vibe.core.config.layers.admin import AdminConfigLayer
+from vibe.core.config.layers.admin import ENFORCED_LAYERS
 from vibe.core.config.models import (
     ACTIVE_MODEL_SELECTOR,
     THINKING_LEVELS,
@@ -86,6 +87,7 @@ from vibe.core.config.models import (
     OtelRedactionMode,
     ProjectContextConfig,
     ProviderConfig,
+    SandboxConfig,
     SessionLoggingConfig,
     TranscribeModelConfig,
     TranscribeProviderConfig,
@@ -220,10 +222,17 @@ def load_dotenv_values(
     # passing a private mapping (tests) did not change where this process's
     # credentials come from.
     record_injection = environ is os.environ
+    # EnvironmentLayer parses VIBE_* case-insensitively, so a non-empty
+    # process/shell VIBE_* variable wins over a differently-cased .env entry.
+    existing_vibe_upper = {
+        k.upper() for k, v in environ.items() if v and k.upper().startswith("VIBE_")
+    }
     for key, value in env_vars.items():
         if not value:
             continue
-        if environ.get(key):
+        if environ.get(key) or (
+            key.upper().startswith("VIBE_") and key.upper() in existing_vibe_upper
+        ):
             # An explicit non-empty process/shell value wins over the .env file.
             continue
         environ[key] = value
@@ -706,6 +715,9 @@ VIBE_BOT_KEYS: frozenset[str] = frozenset({
     VIBE_BOT_LOCAL_TOOLS_KEY,
     VIBE_BOT_LOCAL_TOOL_MAX_BYTES_KEY,
 })
+# The sandbox is behind its flag: these settings stay out of the published
+# schema, and out of the settings screens and exported configs while it is off.
+SANDBOX_KEYS: frozenset[str] = frozenset({"sandbox", SANDBOX_FLAG_KEY})
 # What the bot may call on this machine: only the user's own files set it,
 # never a repository, a session's overrides, a remote layer or an admin.
 _VIBE_BOT_LOCAL_TOOL_KEYS: frozenset[str] = frozenset({
@@ -719,13 +731,14 @@ _VIBE_BOT_LOCAL_TOOL_LAYERS: frozenset[str] = frozenset({
     "user-supplied",
 })
 # Only the user's own config sets how much a Vibebot-started session may do on
-# this machine: never a repository, a session's overrides, or a remote layer.
+# this machine, and an enforced layer may only tighten it: never a repository or
+# a session's overrides.
 _VIBE_BOT_CEILING_LAYERS: frozenset[str] = frozenset({
     "default",
     "user-fragments-toml",
     "user-toml",
     "user-supplied",
-    "admin",
+    *ENFORCED_LAYERS,
 })
 
 
@@ -751,7 +764,7 @@ def _without_vibe_bot_ceiling(
             prepared.append((name, data))
             continue
         allowed = name in _VIBE_BOT_CEILING_LAYERS and (
-            name != "admin"
+            name not in ENFORCED_LAYERS
             or _POLICY_STRICTNESS.get(str(value), -1) < _POLICY_STRICTNESS.get(below, 0)
         )
         if allowed:
@@ -843,7 +856,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     def prepare_layers(
         cls, layers: list[tuple[str, dict[str, Any]]]
     ) -> list[tuple[str, dict[str, Any]]]:
-        layers = without_shared_app_server_outside_user_config(
+        layers = without_user_config_only_keys_elsewhere(
             without_telemetry_opt_ins([
                 (name, _with_policy_default(data)) for name, data in layers
             ])
@@ -992,7 +1005,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
                 warning = ignored_telemetry_opt_in_warning(name)
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
-            if warning := ignored_shared_app_server_warning(name, data):
+            for warning in ignored_user_config_only_warnings(name, data):
                 logger.warning(warning)
                 self._validation_warnings.append(warning)
         check_strict_config_env()
@@ -1045,7 +1058,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         # validators run before origins are assigned.
         config._warn_unmatched_allowed_models()
         if (
-            config.origin_of("allowed_models") == AdminConfigLayer.NAME
+            config.origin_of("allowed_models") in ENFORCED_LAYERS
             and config.allowed_models
             and not config.available_models()
         ):
@@ -1064,7 +1077,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         return config
 
     # Models
-    active_model: Annotated[str, WithReplaceMerge()] = UNPINNED_ACTIVE_MODEL
+    active_model: Annotated[str, WithReplaceMerge()] = Field(
+        default=UNPINNED_ACTIVE_MODEL,
+        description=(
+            "The model new sessions use, by its alias in `models`. Empty uses the"
+            " default model."
+        ),
+    )
     # Other names for catalog models (model ID -> names), populated at runtime
     # by the model catalog layer: a pin on one of them selects that model.
     catalog_model_aliases: Annotated[dict[str, list[str]], WithReplaceMerge()] = Field(
@@ -1077,7 +1096,14 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     # runtime by the catalog filter: the default above the recommendation.
     catalog_default_model: Annotated[str, WithReplaceMerge()] = ""
     providers: Annotated[list[ProviderConfig], WithUnionMerge(merge_key="name")] = (
-        Field(default_factory=lambda: list(DEFAULT_PROVIDERS))
+        Field(
+            default_factory=lambda: list(DEFAULT_PROVIDERS),
+            description=(
+                "The API endpoints models are served from (base URL, API key"
+                " variable). Each model in `models` names one by `provider`; an"
+                " entry replaces the built-in provider of the same name."
+            ),
+        )
     )
     models: Annotated[
         dict[str, ModelConfig],
@@ -1087,7 +1113,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         WithDeepMerge(),
         BeforeValidator(normalize_model_configs),
         AfterValidator(_non_empty),
-    ] = Field(default_factory=lambda: normalize_model_configs(DEFAULT_MODELS))
+    ] = Field(
+        default_factory=lambda: normalize_model_configs(DEFAULT_MODELS),
+        description=(
+            "The models you can pick, each with its provider, alias and request"
+            " settings. Entries add to or adjust the built-in models."
+        ),
+    )
     allowed_models: Annotated[list[str], WithReplaceMerge()] = Field(
         default_factory=list,
         description=(
@@ -1325,6 +1357,26 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "(enterprise) config to forbid auto-approving tool calls."
         ),
     )
+    experimental_enable_sandbox: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Experimental: offer the OS sandbox for shell commands and its"
+            " [sandbox] settings. Only your config.toml (or config.d), your"
+            " organization's config or the vibe_cli_sandbox experiment sets it;"
+            " a project's .vibe/config.toml or an agent profile cannot."
+        ),
+    )
+    # Deep: a layer overrides only the switches and filesystem rules it names,
+    # so a lower layer cannot drop or reopen a rule the admin layer sets.
+    sandbox: Annotated[SandboxConfig, WithDeepMerge()] = Field(
+        default_factory=SandboxConfig,
+        description=(
+            "Experimental: OS sandbox for shell commands: whether it is on,"
+            " whether sandboxed commands skip approval, whether the agent may ask"
+            " to run a blocked command outside it, and the filesystem and network"
+            " rules. Needs experimental_enable_sandbox."
+        ),
+    )
 
     # Skills
     skill_paths: Annotated[
@@ -1392,7 +1444,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "List the models of Mistral's model catalog, fetched from the"
             " Mistral provider and cached per account on disk. Requires a"
             " Mistral provider and API key; without them, or when the fetch"
-            " fails, Vibe uses the built-in models."
+            " fails, Vibe uses the built-in models. A server off Mistral's"
+            " public API (self-hosted, private cloud, or the server a sign-in"
+            " moved the session to) that has no catalog (404) gets the chat"
+            " models its /v1/models lists instead."
         ),
     )
     enable_builtin_models: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1406,11 +1461,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     experimental_enable_bash_descriptions: Annotated[bool, WithReplaceMerge()] = Field(
-        default=False,
+        default=True,
         description=(
-            "Experimental: let the agent add a short description to each bash"
-            " command, which clients may show in place of the command. Set by"
-            " the vibe_cli_bash_descriptions experiment. Read when a session"
+            "Let the agent add a short description to each bash command, which"
+            " clients may show in place of the command. Read when a session"
             " opens."
         ),
     )
@@ -1440,7 +1494,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "Detect pull requests and merge requests a session or its"
             " subagents create or check out (gh pr create, gh pr checkout,"
             " glab mr create, glab mr checkout, or a GitHub/GitLab MCP or connector"
-            " tool that creates one), persist them as session artifacts,"
+            " tool that creates one), and the one of the branch a session continues"
+            " in a linked git worktree, including one it starts in or moves to;"
+            " persist them as session artifacts,"
             " keep their status in sync with the provider, and expose them via"
             " the artifacts/ RPC namespace. Requires gh/glab (system-installed or"
             " bundled)."
@@ -1462,6 +1518,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "Turn PR auto-fix on for each new GitHub pull request a Vibe Desktop"
             " local session creates, or whose branch it continues, in its own"
             " linked git worktree, unless another session already auto-fixes it."
+            " Not for the PR of a worktree the session only started in or moved to."
             " Applied once per pull request; its own switch decides afterwards."
             " Needs experimental_enable_pr_auto_fix."
         ),
@@ -1483,6 +1540,15 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " allow auto-merge keeps it off. Needs experimental_enable_pr_auto_fix."
         ),
     )
+    wake_on_process_end: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Wake an idle Vibe Desktop local session when a background process"
+            " its agent started completes or fails, so the agent can end its"
+            " turn instead of waiting for the process. Needs"
+            " enable_background_processes."
+        ),
+    )
     experimental_local_runtime_session_api: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(
@@ -1497,8 +1563,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description=(
             "Experimental, not active yet: the interactive CLIs of one install"
             " share one app server instead of starting one each. Only your"
-            " config.toml or your organization's config sets it, and the CLI picks"
-            " up a change one launch late. For one launch,"
+            " config.toml or your organization's config sets it, or, when neither"
+            " does, the vibe_cli_shared_app_server rollout; the CLI picks up a"
+            " change one launch late. For one launch,"
             " VIBE_EXPERIMENTAL_SHARED_APP_SERVER=1 or 0 wins over your"
             " config.toml, never over your organization's."
         ),
@@ -1546,7 +1613,13 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     console_base_url: Annotated[str, WithReplaceMerge()] = DEFAULT_CONSOLE_BASE_URL
 
     # Top-level scalars
-    theme: Annotated[str, WithReplaceMerge()] = DEFAULT_THEME
+    theme: Annotated[str, WithReplaceMerge()] = Field(
+        default=DEFAULT_THEME,
+        description=(
+            "Color theme. 'auto' picks the light or dark theme to match the"
+            " terminal background."
+        ),
+    )
     applied_migrations: Annotated[list[str], WithConcatMerge()] = Field(
         default_factory=list
     )
@@ -1569,7 +1642,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             "directory."
         ),
     )
-    autocopy_to_clipboard: Annotated[bool, WithReplaceMerge()] = True
+    autocopy_to_clipboard: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description="Copy selected text to the clipboard as soon as you select it.",
+    )
     enable_mouse_capture: Annotated[bool, WithReplaceMerge()] = Field(
         default=True,
         description=(
@@ -1588,7 +1664,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         default=True,
         description=(
             "Show occasional tips about Vibe CLI shortcuts and commands while a "
-            "turn runs or after a reply."
+            "turn runs."
         ),
     )
     collapse_turn_details: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1607,7 +1683,9 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     file_watcher_for_autocomplete: Annotated[bool, WithReplaceMerge()] = True
-    ask_confirmation_on_exit: Annotated[bool, WithReplaceMerge()] = True
+    ask_confirmation_on_exit: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True, description="Ask for a second Ctrl+D before quitting."
+    )
     displayed_workdir: Annotated[str, WithReplaceMerge()] = Field(
         default="",
         deprecated="Ignored by Unified execution; remove this setting from your config.",
@@ -1618,7 +1696,10 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         deprecated="Ignored by Unified execution; remove this setting from your config.",
         description="Deprecated: accepted for older configs, with no effect on Unified execution.",
     )
-    voice_mode_enabled: Annotated[bool, WithReplaceMerge()] = False
+    voice_mode_enabled: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description="Dictate prompts by voice: Vibe transcribes your speech into the input.",
+    )
     narrator_enabled: Annotated[bool, WithReplaceMerge()] = False
     show_thinking_nodes: Annotated[bool, WithReplaceMerge()] = True
     show_subagent_status_list: Annotated[bool, WithReplaceMerge()] = Field(
@@ -1626,6 +1707,18 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         description=(
             "Show the subagent status list and read-only transcript views in the "
             "interactive prompt."
+        ),
+    )
+    max_resident_sessions: Annotated[int, WithReplaceMerge()] = Field(
+        default=16,
+        ge=0,
+        description=(
+            "Maximum number of sessions an app server keeps open for clients"
+            " that can reopen them. Beyond it, the least recently used idle"
+            " session nobody views is released, and reopens when it is used"
+            " again. A session that is busy, viewed or used in the last minute"
+            " is kept, so more can stay open. 0 sets no limit. A changed value"
+            " applies when a session is next opened or used."
         ),
     )
     worktree_limit: Annotated[int, WithReplaceMerge()] = Field(
@@ -1655,13 +1748,25 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             " in the repository's .git/config. Falls back to a normal checkout."
         ),
     )
-    bypass_tool_permissions: Annotated[bool, WithReplaceMerge()] = False
+    bypass_tool_permissions: Annotated[bool, WithReplaceMerge()] = Field(
+        default=False,
+        description=(
+            "Run every tool call without asking for approval, like --auto-approve."
+            " Has no effect when enable_auto_approve is off."
+        ),
+    )
     raise_on_compaction_failure: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
         deprecated="Ignored by Unified execution; remove this setting from your config.",
         description="Deprecated: accepted for older configs, with no effect on Unified execution.",
     )
-    enable_telemetry: Annotated[bool, WithReplaceMerge()] = True
+    enable_telemetry: Annotated[bool, WithReplaceMerge()] = Field(
+        default=True,
+        description=(
+            "Send usage telemetry to Mistral. A project config or an agent profile"
+            " can only turn it off."
+        ),
+    )
     system_prompt_id: Annotated[str, WithReplaceMerge()] = SystemPrompt.CLI
     # The system prompt's behavior, supplied at runtime by the GrowthBook layer.
     # When set, the Unified runtime uses it in place of the ``system_prompt_id``
@@ -1736,7 +1841,6 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
         ),
     )
     enable_update_checks: Annotated[bool, WithReplaceMerge()] = True
-    enable_auto_update: Annotated[bool, WithReplaceMerge()] = True
     enable_notifications: Annotated[bool, WithReplaceMerge()] = True
     keep_awake: Annotated[bool, WithReplaceMerge()] = Field(
         default=False,
@@ -1910,7 +2014,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
             for alias, model in self.models.items()
             if self._matches_allowed(model)
         }
-        if self.origin_of("allowed_models") == "admin":
+        if self.origin_of("allowed_models") in ENFORCED_LAYERS:
             # An administrator's policy must fail closed: an invalid policy must
             # not allow a user-configured model to run.
             return allowed
@@ -2341,7 +2445,7 @@ class VibeConfigSchema(ConfigSchema):  # noqa: PLR0904 - the effective config re
     def _warn_unmatched_allowed_models(self) -> None:
         # An admin allowlist may name models a user has not defined: only a
         # user's own unmatched entry is likely a typo worth a notice.
-        from_admin = self.origin_of("allowed_models") == AdminConfigLayer.NAME
+        from_admin = self.origin_of("allowed_models") in ENFORCED_LAYERS
         for pattern in self.allowed_models:
             if not (pattern or "").strip():
                 continue
@@ -2486,11 +2590,23 @@ def outside_workdir_denied(config: VibeConfigSchema) -> bool:
     )
 
 
+def sandbox_feature_enabled(config: VibeConfigSchema) -> bool:
+    """Whether shell commands run in the OS sandbox: its flag and ``[sandbox]`` are on."""
+    return config.experimental_enable_sandbox and config.sandbox.enabled
+
+
+def hidden_config_keys(config: VibeConfigSchema | None) -> frozenset[str]:
+    """The flag-gated settings users do not see; ``None`` (sessionless) hides them all."""
+    if config is not None and config.experimental_enable_sandbox:
+        return VIBE_BOT_KEYS
+    return VIBE_BOT_KEYS | SANDBOX_KEYS
+
+
 def create_default_config() -> dict[str, Any]:
     from vibe.core.tools.manager import discover_tool_defaults
 
     config_dict = VibeConfigSchema.model_construct().model_dump(
-        mode="json", exclude_none=True
+        mode="json", exclude_none=True, exclude=set(SANDBOX_KEYS)
     )
     if isinstance(config_dict.get("models"), dict):
         config_dict["models"] = serialize_model_configs(config_dict["models"])

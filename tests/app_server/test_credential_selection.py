@@ -8,14 +8,17 @@ from unittest.mock import AsyncMock
 from pydantic import SecretStr
 import pytest
 
+from vibe.app_server import _credential_selection
 from vibe.app_server._connection_protocol import (
     ClientCapabilities,
     ClientInfo,
+    InitializeResponse,
     PlatformCredentialsCapability,
 )
 from vibe.app_server._credential_selection import (
     ConnectionCredentialSelection,
     DesktopCredentialUnavailable,
+    ExtensionCredentialProvider,
     select_platform_credentials,
 )
 from vibe.app_server._platform_credentials import ConnectionPlatformCredentialProvider
@@ -30,6 +33,10 @@ from vibe.core.platform_auth import (
     PlatformCredentialRequired,
     PlatformCredentialSnapshot,
     PlatformCredentialTarget,
+)
+from vibe.setup.auth._auth_mechanism import (
+    AuthMechanism,
+    write_persisted_auth_mechanism,
 )
 from vibe.setup.auth._cli_oidc_platform_credentials import (
     CliOidcPlatformCredentialProvider,
@@ -137,6 +144,98 @@ async def test_a_desktop_without_its_sign_in_borrows_neither_the_cli_session_nor
     assert resolved == PlatformCredentialRequired(reason="credential_unavailable")
     assert not provider.has_credential()
     assert provider.cached_principal() is None
+
+
+def test_the_extension_oidc_pair_uses_the_extensions_own_key_first(monkeypatch):
+    # The Vibe extension spawns its app server with the CLI OIDC flow on and
+    # its own key-fallback gate: the pair nothing else sets. Its connection
+    # authenticates with its own persisted API key — the method the old ACP
+    # agent used — and only falls to the borrowed OIDC session when no key
+    # resolves.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    assert isinstance(_select("desktop"), ExtensionCredentialProvider)
+
+
+@pytest.mark.asyncio
+async def test_the_extension_pair_prefers_the_stored_key_over_the_oidc_session(
+    monkeypatch,
+):
+    # A persisted API key always wins: a stale or rotated OIDC snapshot (the
+    # CLI rotates the refresh token on use) must never shadow the working
+    # key.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.setenv("MISTRAL_API_KEY", "stored-key")
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    provider = _select("desktop")
+    assert isinstance(provider, ExtensionCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.kind == "api_key"
+    assert resolved.headers == {"Authorization": "Bearer stored-key"}
+    assert provider.has_credential()
+
+
+@pytest.mark.asyncio
+async def test_the_extension_pair_falls_to_the_oidc_session_when_no_key_resolves(
+    monkeypatch,
+):
+    # OIDC-only sign-in stores the marker, which the key provider refuses to
+    # send; the borrowed OIDC session answers instead. With the store empty
+    # (keyring disabled in tests) that is the sign-in-again reason.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.OIDC)
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    provider = _select("desktop")
+    assert isinstance(provider, ExtensionCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert resolved == PlatformCredentialRequired(reason="reauthentication_required")
+
+
+@pytest.mark.asyncio
+async def test_the_extension_pair_survives_an_api_key_persisted_mechanism(monkeypatch):
+    # Regression: with a MISTRAL_API_KEY in .env — the extension's own setup,
+    # e2e harness included — the persisted CLI mechanism is inferred as
+    # api_key. The extension's spawned app-server must still authenticate with
+    # its own key, not be refused as a Desktop connection without its sign-in.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    write_persisted_auth_mechanism(AuthMechanism.API_KEY)
+    monkeypatch.setenv("MISTRAL_API_KEY", "extension-key")
+    monkeypatch.setenv("VIBE_TEST_DISABLE_KEYRING", "1")
+    provider = _select("desktop")
+    assert isinstance(provider, ExtensionCredentialProvider)
+
+    resolved = await provider.resolve(
+        PlatformCredentialTarget(base_url="https://api.mistral.ai/v1")
+    )
+    assert isinstance(resolved, PlatformCredentialSnapshot)
+    assert resolved.kind == "api_key"
+    assert resolved.headers == {"Authorization": "Bearer extension-key"}
+
+
+def test_the_extension_key_fallback_gate_alone_lends_nothing(monkeypatch):
+    # OIDC is default-on now; the pair is incomplete only when the flag is off.
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
+
+
+def test_the_oidc_flag_without_the_extension_gate_still_refuses_desktop(monkeypatch):
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("VIBE_EXTENSION_KEY_FALLBACK", raising=False)
+    assert isinstance(_select("desktop"), DesktopCredentialUnavailable)
 
 
 @pytest.mark.asyncio
@@ -363,6 +462,36 @@ def test_a_connection_keeps_its_cli_provider_across_flag_changes_and_reads_api_k
     assert after_flag_on_api_key is not first_api_key
 
 
+def test_a_connection_caches_its_extension_provider(monkeypatch):
+    """*Prepare*: An extension connection (desktop entrypoint plus the spawned
+      env pair).
+    *Do*: Ask for the Mistral credential twice, then invalidate.
+    *Assert*: Both calls return the same provider — the borrowed OIDC session
+      keeps its withheld/refreshed state instead of a fresh provider dropping
+      it each call — and invalidation reaches the wrapped OIDC provider.
+    """
+    # Prepare
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "true")
+    selection = ConnectionCredentialSelection(
+        client=_client("desktop"), connection=None, tenants=OidcTenantResolver()
+    )
+
+    # Do
+    first = selection("MISTRAL_API_KEY")
+    second = selection("MISTRAL_API_KEY")
+
+    # Assert
+    assert isinstance(first, ExtensionCredentialProvider)
+    assert second is first
+
+    invalidated: list[bool] = []
+    monkeypatch.setattr(first._oidc, "invalidate", lambda: invalidated.append(True))
+    selection.invalidate_cli_oidc()
+    assert invalidated
+
+
 @pytest.mark.asyncio
 async def test_persisted_api_key_selection_survives_restart_and_flag_enablement(
     monkeypatch, process_services: ProcessServices
@@ -506,6 +635,7 @@ async def test_another_cli_setup_does_not_switch_existing_connection_but_applies
             authorization_url="https://auth.mistral.ai/authorize",
             status="completed",
             detail=None,
+            storage_notice=None,
         )
         service = SimpleNamespace(
             start=AsyncMock(return_value=attempt),
@@ -792,7 +922,7 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
         assert not AUTH_MECHANISM_FILE.path.exists()
 
     monkeypatch.setenv("MISTRAL_API_KEY", "ambient-cli-mistral-key")
-    monkeypatch.setenv("LITELLM_API_KEY", "third-party-gateway-key")
+    monkeypatch.setenv("CUSTOM_API_KEY", "custom-provider-key")
     # Enable the real catalogue fetcher factory (conftest clears it) to verify
     # Desktop session start never resolves CLI OIDC or ambient MISTRAL_API_KEY
     # for the Mistral model catalogue either.
@@ -864,7 +994,7 @@ async def test_desktop_connection_never_touches_cli_oidc_keyring_or_ambient_mist
         with server._server._api_key_policy():
             assert uses_cli_oidc_credential("MISTRAL_API_KEY") is False
             assert resolve_api_key("MISTRAL_API_KEY") is None
-            assert resolve_api_key("LITELLM_API_KEY") == "third-party-gateway-key"
+            assert resolve_api_key("CUSTOM_API_KEY") == "custom-provider-key"
             assert (
                 _catalogue_endpoint(
                     ProviderConfig(
@@ -1568,3 +1698,106 @@ def test_cli_oidc_error_messages_mention_override_when_shell_key_ignored() -> No
     assert "VIBE_AUTH_MECHANISM=api_key" in str(config_err_ignored)
     assert "/logout" in str(config_err_ignored)
     assert "export MISTRAL_API_KEY" not in str(config_err_ignored)
+
+
+async def _initialize_cli_on_a_cold_legacy_keyring(
+    monkeypatch: pytest.MonkeyPatch,
+    process_services: ProcessServices,
+    *,
+    keyring_delay_s: float = 0.5,
+) -> tuple[InitializeResponse, float]:
+    """A legacy setup (no mechanism chosen yet) with a ``MISTRAL_API_KEY`` and
+    a CLI sign-in, both only in a keyring that takes ``keyring_delay_s`` and
+    that nothing has read yet; a CLI connection initialized on the loop the
+    reads are kept off.
+    What it answered, and how long it took.
+    """
+    import asyncio
+    import os
+
+    from tests.stubs.slow_keyring import SlowKeyring
+    from tests.stubs.slow_oidc_keyring import SlowOidcKeyring
+    from vibe.setup.auth._oidc_config import OidcConfig
+    from vibe.utils.api_keys import process_keyring_reads
+
+    for name in list(os.environ):
+        if name.startswith("VIBE_CLI_OIDC_"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "true")
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    config = OidcConfig.from_env(require_flag=False)
+    signed_in = OidcTokens(
+        issuer=config.issuer,
+        client_id=config.client_id,
+        audience=config.audience,
+        subject="subject-1",
+        access_token=SecretStr("access-secret"),
+        refresh_token=SecretStr("refresh-secret"),
+        id_token=SecretStr("id-secret"),
+        expires_at=time.time() + 3600,
+        id_token_expires_at=time.time() + 3600,
+    )
+    SlowOidcKeyring(signed_in, delay_s=keyring_delay_s).install(monkeypatch)
+    SlowKeyring("MISTRAL_API_KEY", "sk-legacy", delay_s=keyring_delay_s).install(
+        monkeypatch
+    )
+    client_transport, server_transport = memory_transport_pair()
+    server = await create_harness_server(
+        server_transport,
+        transport_kind="in_process",
+        process=HarnessProcess(services=process_services),
+    )
+    client = AppServerClient(client_transport, run_peer=server.serve)
+    try:
+        with process_keyring_reads().off_loop(on_read=lambda: None):
+            started = time.monotonic()
+            initialized = await client.initialize(_client("cli"), ClientCapabilities())
+            took = time.monotonic() - started
+            # No read left running into the next test.
+            assert await asyncio.to_thread(process_keyring_reads().wait_for_reads, 5)
+    finally:
+        await client.close()
+    return initialized, took
+
+
+@pytest.mark.asyncio
+async def test_a_cli_connection_on_a_cold_keyring_binds_what_the_keyring_holds(
+    monkeypatch, process_services: ProcessServices
+):
+    """*Prepare*: A legacy setup (no mechanism chosen yet) with a
+        ``MISTRAL_API_KEY`` and a CLI sign-in, both only in a keyring that
+        takes 0.5 s and that nothing has read yet.
+    *Do*: Initialize a CLI connection on the loop the reads are kept off.
+    *Assert*: It binds OIDC, as the stored sign-in decides: the connection
+        keeps it for its lifetime, so it never binds the API key the loop's
+        cold answer would guess.
+    """
+    # Do
+    initialized, _took = await _initialize_cli_on_a_cold_legacy_keyring(
+        monkeypatch, process_services
+    )
+
+    # Assert
+    assert initialized.cli_auth_mechanism == "oidc"
+
+
+@pytest.mark.asyncio
+async def test_a_cli_connection_waits_for_the_keyring_no_longer_than_its_cap(
+    monkeypatch, process_services: ProcessServices
+):
+    """*Prepare*: The same cold legacy keyring, at 2 s per read, and the wait
+        for it capped at 0.05 s, as 15 s keeps it under the CLI's 30 s
+        deadline for a shared server.
+    *Do*: Initialize a CLI connection.
+    *Assert*: ``initialize`` answers once the cap ran out, before the keyring.
+    """
+    # Prepare
+    monkeypatch.setattr(_credential_selection, "CLI_MECHANISM_WAIT_SECONDS", 0.05)
+
+    # Do
+    _initialized, took = await _initialize_cli_on_a_cold_legacy_keyring(
+        monkeypatch, process_services, keyring_delay_s=2.0
+    )
+
+    # Assert
+    assert took < 1.0

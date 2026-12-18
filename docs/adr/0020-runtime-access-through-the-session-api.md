@@ -28,11 +28,18 @@ runtime connection moves. Ownership stays as in
   open follows the saved owner, read apart from the rest of `meta.json`, and is
   never retried on the other runtime. The app server drives target Sessions
   through the Session API, serving file tools, host `bash`, background
-  processes, host-configured MCP servers, Mistral connectors, skills, and
+  processes, host-configured MCP servers (and the MCP Apps those configured
+  servers expose), Mistral connectors, skills, hooks, and
   subagents (plain ones and the agents folders' agent types, which bind to
   their root's folder, and to their root's credential unless they run on
-  another Mistral provider); what they do not support yet (such as plugins,
-  hooks, and MCP Apps)
+  another Mistral provider). Configured-server MCP App requests
+  (`session/mcpApp/readResource` and `session/mcpApp/callTool`) terminate at
+  the app server's configured-MCP host boundary (`TargetSessionMCP` and
+  target `pre_tool_call` hooks) rather than crossing the Session API; plugin-owned
+  MCP servers remain explicitly excluded from target MCP Apps (refused with
+  `mcp_app_unknown_server` and emitting no `mcp_app` metadata). What target
+  Sessions do not support yet (such as client-supplied environments on resume
+  or unsupported provider API styles)
   is refused with `NOT_IMPLEMENTED` and reason `target_runtime_unsupported`.
 - **Direct calls are gaps.** On that path, a direct call to a runtime object is
   allowed only where the Session API has no procedure or field for the request.
@@ -80,7 +87,10 @@ stops new target Sessions without stranding the ones that exist.
 - Read the Session's pinned value, never the switch, after the Session opens.
 - Route an existing Session by its saved `runtime`, never by
   `experimental_target_runtime`; read the flag only when a client creates a
-  Session. Reach a Session's runtime through its `RuntimeHost`
+  Session. One exception: the app server guesses it once at startup
+  (`_target_preload.py`) to decide whether to import the target runtime before
+  its GC freeze; a wrong guess changes cost, never a Session's runtime. Reach a
+  Session's runtime through its `RuntimeHost`
   (`_runtime_host.py`), which refuses what its runtime does not support.
   Branch on `runtime_type` only where a route's own work differs by runtime,
   such as pinning a closed Session the target runtime cannot read.

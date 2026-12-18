@@ -686,6 +686,14 @@ class SessionBackendTurnWork(Protocol):
     def has_turn_work(self) -> bool: ...
 
 
+@runtime_checkable
+class SessionBackendRuntimeGeneration(Protocol):
+    """Opaque per-attachment runtime generation token stamped when a session opens."""
+
+    @property
+    def runtime_generation(self) -> str | None: ...
+
+
 type OwnTurnStatus = Literal["running", "waiting_for_user", "none"]
 
 
@@ -872,6 +880,22 @@ class SessionBackendOidcMigration(Protocol):
     async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility: ...
 
 
+@runtime_checkable
+class SessionBackendOidcTenantSwitch(Protocol):
+    """Optional in-session OIDC tenant switch reservation hook on the active session."""
+
+    def tenant_switch_reservation(
+        self, session_id: str
+    ) -> AbstractAsyncContextManager[None]: ...
+
+
+@runtime_checkable
+class SessionBackendExperimentsRefresh(Protocol):
+    """Optional mid-session GrowthBook re-evaluation on auth or tenant switches."""
+
+    def refresh_experiments_for_auth_change(self) -> None: ...
+
+
 class SessionBackendHost(Protocol):
     @property
     def harness_kind(self) -> SessionBackendKind: ...
@@ -895,6 +919,15 @@ class SessionBackendHost(Protocol):
     ) -> SessionTitleUpdateResponse: ...
 
     async def shutdown(self) -> None: ...
+
+
+@runtime_checkable
+class SessionBackendHostMailbox(Protocol):
+    """Optional durable inbox for a session no process can open."""
+
+    async def leave_session_message(
+        self, session_id: str, enqueue: dict[str, Any]
+    ) -> None: ...
 
 
 @runtime_checkable
