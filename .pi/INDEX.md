@@ -1,13 +1,13 @@
 # INDEX DES CONNAISSANCES & ARCHITECTURE : FORK MISTRAL VIBE
 
-*Dernière mise à jour : 2026-12-14*
+*Dernière mise à jour : 2026-12-18*
 
 ## 1. État du Fork
 
-- **Phase actuelle :** Merge upstream **v3.2.3** intégré et vert : 1482 scénarios client-e2e, 818 tests `isolated`, 3807 `units`.
-- **Dernière action :** Réparation des 7 scénarios rouges — cause racine : le dock todo du fork, actif sous replay, coupait les batches d'événements ; dock rendu inactif en replay (`is_replaying()`) et `client-e2e/` restauré à l'identique d'upstream.
-- **Prochaine étape logique :** `.pi/research/vibe-rs-loop.md` (boucle d'événements et canaux bornés), puis purge des dettes §5.
-- **Base upstream :** v3.2.3 (`35af0100`) · 8 commits d'avance · sauvegarde pré-merge : `backup/pre-3.2.3-vibeyan`.
+- **Phase actuelle :** Merge upstream **v3.2.4 + v3.2.5** intégré (`367b6926c`) + modèles `mistral-5-flash` / `mistral-5-nano` (`830e85b35`) : `client-e2e` 1579 verts (1 skipped), 4110 tests `units` + 7 `isolated` session_exit verts, tests Python ciblés verts.
+- **Dernière action :** Merge v3.2.5 (11 conflits) ; découverte multi-fichiers d'instructions (`AGENTS.override.md`, `CLAUDE.md`…) ré-appliquée sur la nouvelle API harness 0.1.49 ; `SKILL.md` du fork réaligné sur upstream ; `vibeyan` réinstallé depuis `/Volumes/SSD/Dev/Vibe-yan` ; caches de build déplacés sur APFS (volume exFAT corrupteur).
+- **Prochaine étape logique :** rejouer la suite `isolated` complète et `make lint` ; puis `.pi/research/vibe-rs-loop.md` et purge des dettes §5.
+- **Base upstream :** v3.2.5 (`36bdc8d1b`) · 15 commits d'avance · sauvegarde pré-merge : `backup/pre-3.2.5-vibeyan`.
 
 ## 2. Cartographie des modules (Upstream vs Fork)
 
@@ -32,7 +32,7 @@ Vibe-yan/
 ├── vibe/app_server/              # [Origine] Serveur Python : sessions, RPC, capacités (ADR 0018/0019)
 ├── vibe/core/teleport/           # [Fork] Restauré : git, nuage, orchestrator, télémetrie
 ├── vibe/core/vibe_code_project/  # [Fork] Étendu : client, picker_service, selection, project_store
-├── vibe/core/config/vibe_schema.py # [Modifié] Schéma de config élargi
+├── vibe/core/config/vibe_schema.py # [Modifié] Schéma de config élargi + catalogue opencode-go + Mistral 5 Flash/Nano
 ├── harness/core/                 # [Origine] Moteur déterministe Rust (PyO3) : compaction, checkpoint
 ├── harness/runtimes/             # [Origine] Runtime unifié
 ├── client-e2e/                   # [Origine] Scénarios déclaratifs + goldens SVG/RPC
@@ -78,3 +78,4 @@ Dépendances Python notables : `mistralai-vibe-harness==0.1.40` (moteur externe,
 4. **`thiserror` absent** alors que la règle fork l'exige pour les erreurs typées : `anyhow` seul aujourd'hui. À appliquer aux nouveaux modules uniquement, pas de refactor massif.
 5. **`ruff` local (0.17.7) vs pre-commit (0.15.13)** : la règle `context-manager-iterator` sort 10 erreurs sur du code upstream intact ; autorité = pre-commit, ne pas « corriger » sans rebuild du pin.
 6. **`src/lib.rs`** expose ~160 modules racine sans regroupement : dette de navigation, pas de bug.
+7. **Volume exFAT `/Volumes/SSD`** : caches de build corrompus (fichier source tronqué, `.rmeta` cargo invalides) et fichiers `._*` AppleDouble qui cassent les tests Rust qui scannent les sources. Les target dirs (`vibe/cli-rust/target`, `.native-build/harness-target`, `.native-build/vibe-rs-target`) sont des symlinks vers `~/Library/Caches/vibe-yan/`, le venv vers `~/.venvs/vibe-yan` (via `UV_PROJECT_ENVIRONMENT`). Ne pas recréer ces dossiers sur exFAT.
