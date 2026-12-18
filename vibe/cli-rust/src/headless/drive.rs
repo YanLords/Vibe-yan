@@ -173,7 +173,7 @@ async fn close_app_server(state: &Arc<Mutex<RunState>>) {
         let mut state = state.lock().unwrap();
         (state.client.clone(), state.connection.take())
     };
-    if let (Some(client), Some(Connection::Child(child))) = (client, connection) {
+    if let (Some(client), Some(Connection::Process(child))) = (client, connection) {
         client.close_stdin().await;
         child.wait_with_grace().await;
     }
@@ -194,7 +194,7 @@ fn turn_outcome(stop_reason: Option<TurnStop>) -> RunOutcome {
 /// wire in lower case, as the app server's `TurnErrorCode` StrEnum values.
 pub fn turn_error_outcome(code: Option<&str>) -> RunOutcome {
     match code {
-        Some("invalid_api_key") | Some("invalid_model") | Some("pricing_unavailable") => {
+        Some("invalid_api_key" | "sign_in_expired" | "invalid_model" | "pricing_unavailable") => {
             RunOutcome::ConfigError
         }
         Some("context_too_long") | Some("response_too_long") => RunOutcome::Length,

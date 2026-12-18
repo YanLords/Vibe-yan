@@ -22,6 +22,8 @@ from vibe.app_server.models import (
     ApprovalGate,
     GenericEffectDetail,
     GrantScopeKind,
+    WebSearchEffectDetail,
+    WebSearchEffectInput,
 )
 from vibe.core.tools.builtins.bash import command_session_pattern
 from vibe.core.tools.models import ApprovedRule
@@ -614,6 +616,30 @@ def test_an_unscoped_grant_names_what_it_covers(
     assert _scopes(_smart_detail(tool_name=tool_name)) == [(kind, None)]
 
 
+@pytest.mark.parametrize("tool_name", ["file_system.edit", "file_system.write_file"])
+@pytest.mark.parametrize("gate", [ApprovalGate.ASK, ApprovalGate.CLASSIFY])
+def test_an_edit_inside_the_workspace_is_offered_only_for_the_session(
+    tool_name: str, gate: ApprovalGate
+) -> None:
+    detail = _smart_detail(tool_name=tool_name, gate=gate)
+
+    assert _SESSION in detail.choices
+    assert _ALWAYS not in detail.choices
+    assert _ALWAYS not in detail.grant_scopes
+
+
+def test_an_edit_outside_the_workspace_can_still_be_kept_for_good() -> None:
+    detail = _smart_detail(
+        _outside_permission(
+            "/Users/me/notes/todo.md", path_scope_root=None, reads_only=False
+        ),
+        tool_name="file_system.write_file",
+        gate=ApprovalGate.ASK,
+    )
+
+    assert _scopes(detail, _ALWAYS) == [(GrantScopeKind.PATH, "~/notes/todo.md")]
+
+
 def test_a_smart_grant_widens_outside_home_below_a_top_level_directory() -> None:
     detail = _smart_detail(
         _outside_permission("/opt/homebrew/etc/x.conf", path_scope_root=None)
@@ -682,6 +708,47 @@ def test_an_unscoped_provided_tool_grant_names_the_tool_as_the_prompt_shows_it()
     )
 
     assert _scopes(detail) == [(GrantScopeKind.TOOL, "Create issue")]
+
+
+def test_web_search_tool_grant_uses_stable_noun_instead_of_per_call_summary() -> None:
+    detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=WebSearchEffectDetail(
+                tool_name="vibe.web_search",
+                input=WebSearchEffectInput(query="latest release of Python 3.13"),
+                display=EffectCallDisplay(
+                    summary="Searching the web: 'latest release of Python 3.13'",
+                    status_text="Searching the web",
+                ),
+            ),
+            gate=ApprovalGate.ASK,
+        ),
+        home=_HOME,
+    )
+
+    assert _scopes(detail, _SESSION) == [(GrantScopeKind.TOOL, "web search")]
+    assert _scopes(detail, _ALWAYS) == [(GrantScopeKind.TOOL, "web search")]
+    assert grant_scope_text(detail.grant_scopes[_SESSION]) == "every web search call"
+    assert grant_scope_text(detail.grant_scopes[_ALWAYS]) == "every web search call"
+
+
+def test_unprojected_vibe_web_search_tool_grant_uses_web_search_subject() -> None:
+    detail = with_grant_scope(
+        ApprovalCallbackDetail(
+            effect=GenericEffectDetail(
+                tool_name="vibe.web_search",
+                display=EffectCallDisplay(
+                    summary="Searching the web: 'query'",
+                    status_text="Searching the web",
+                ),
+            ),
+            gate=ApprovalGate.ASK,
+        ),
+        home=_HOME,
+    )
+
+    assert _scopes(detail, _ALWAYS) == [(GrantScopeKind.TOOL, "web search")]
+    assert grant_scope_text(detail.grant_scopes[_ALWAYS]) == "every web search call"
 
 
 @pytest.mark.parametrize(

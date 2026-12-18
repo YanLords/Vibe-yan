@@ -16,6 +16,12 @@ pub enum LinkKind {
     Attachment,
     /// An inline image, named by `inline_images::target`, written to a file when clicked.
     InlineImage,
+    /// One collapsed paste of a sent prompt, named by its `transcript::paste_key`: a click shows or collapses that paste.
+    Paste,
+    /// The `/btw` side chat's row in the main chat: a click reopens the side chat.
+    SideChat,
+    /// A `/btw` thread's input box: a click gives it the keyboard.
+    SideInput,
 }
 
 #[derive(Clone)]
@@ -153,11 +159,17 @@ impl LinkedLines {
 
     /// Insert `span(index)` at the start of each line, shifting its runs by the span's width.
     pub fn prefix(&mut self, span: impl Fn(usize) -> Span<'static>) {
+        self.prefix_from(0, span);
+    }
+
+    /// [`Self::prefix`] for the lines from `start` on; `index` counts from `start`.
+    pub fn prefix_from(&mut self, start: usize, span: impl Fn(usize) -> Span<'static>) {
         let rows = self
             .lines
             .iter_mut()
             .zip(&mut self.runs)
-            .zip(&mut self.folds);
+            .zip(&mut self.folds)
+            .skip(start);
         for (index, ((line, runs), fold)) in rows.enumerate() {
             let span = span(index);
             let width = span.width();
@@ -273,9 +285,22 @@ impl Link {
         &self.rows
     }
 
-    /// Hovering any row of a wrapped label highlights every row of it.
+    /// Hovering any row of a wrapped label highlights every row of it; a paste takes the faint hover tint.
     pub fn paint_hover(&self, buffer: &mut Buffer) {
         for &(y, x, w) in &self.rows {
+            // A /btw input box is a field to type in: the hand alone, no tint.
+            if self.kind == LinkKind::SideInput {
+                continue;
+            }
+            if self.kind == LinkKind::Paste {
+                crate::ui::list_hover::tint(buffer, Rect::new(x, y, w, 1));
+                continue;
+            }
+            // A side chat's row is a button.
+            if self.kind == LinkKind::SideChat {
+                crate::ui::list_hover::paint_button(buffer, Rect::new(x, y, w, 1));
+                continue;
+            }
             for x in x..x + w {
                 buffer[(x, y)].set_style(theme::link_hover_style());
             }

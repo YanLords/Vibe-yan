@@ -7,6 +7,7 @@ pub mod context;
 mod domain;
 pub mod flow;
 pub mod mouse;
+mod oidc_tenant;
 pub mod paint;
 pub mod provider_choice;
 pub mod screens;
@@ -26,6 +27,8 @@ use crate::setup::auth::rpc::SetupStatus;
 /// The welcome screen's typing-animation text.
 pub const WELCOME_TEXT: &str = "Welcome to Mistral Vibe - Let's get you started!";
 
+pub use crate::setup::auth::tenant_picker::TenantPicker;
+
 /// Which wizard screen is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
@@ -36,6 +39,7 @@ pub enum Screen {
     SignInTarget,
     CustomDomain,
     BrowserSignIn,
+    TenantSelection,
     ApiKey,
 }
 
@@ -97,6 +101,9 @@ pub struct OnboardingState {
     pub custom_domain_feedback: usize,
     pub api_key_input: OnboardingInput,
     pub browser_sign_in: BrowserSignInState,
+    pub tenant_picker: TenantPicker,
+    pub tenant_auth_mechanism: Option<crate::server::CliAuthMechanism>,
+    pub oidc_storage_notice: Option<String>,
     pub welcome_char_index: usize,
     pub welcome_done: bool,
     pub welcome_timer: Option<UiInstant>,
@@ -154,6 +161,9 @@ impl Default for OnboardingState {
             custom_domain_feedback: 0,
             api_key_input: OnboardingInput::default(),
             browser_sign_in: BrowserSignInState::default(),
+            tenant_picker: TenantPicker::default(),
+            tenant_auth_mechanism: None,
+            oidc_storage_notice: None,
             welcome_char_index: 0,
             welcome_done: false,
             welcome_timer: None,
@@ -176,7 +186,12 @@ pub enum Action {
     Cancel,
     SelectTheme(usize),
     SubmitApiKey(String),
-    CompleteOidc(Option<crate::server::CliAuthMechanism>),
+    CompleteOidc(Option<crate::server::CliAuthMechanism>, Option<String>),
+    SelectTenant {
+        organization_id: String,
+        workspace_id: String,
+    },
+    SkipTenantSelection,
     StartBrowserSignIn,
     RetrySignIn,
     /// Switch to the API key screen, cancelling any in-flight sign-in flow

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 import os
@@ -9,6 +10,7 @@ from threading import Lock
 import time
 
 import keyring
+import keyring.backends.null
 from keyring.errors import (
     KeyringError,
     KeyringLocked,
@@ -42,21 +44,54 @@ class _SecretServiceLockedError(KeyringLocked):
     pass
 
 
+class KeyringSecretTooLargeError(KeyringError):
+    pass
+
+
+_WINDOWS_ERROR_BAD_STUB_DATA = 1783
+_WINDOWS_CREDENTIAL_FUNCTIONS = frozenset({"CredRead", "CredWrite", "CredDelete"})
+
+
 _cache_lock = Lock()
 _api_key_cache: dict[str, str | None | _ReadFailure] = {}
 _read_locks: dict[str, Lock] = {}
 # A Keychain that timed out on one key would make every other key wait it out again.
 _keychain_timeout: _ReadFailure | None = None
+# Whether the keyring held a key when an app server's loop last had it probed
+# on a thread (``keyring_holds_api_key``), and when. Apart from
+# ``_api_key_cache``, which a probe never fills: probed again once
+# ``READ_FAILURE_TTL_SECONDS`` have passed, so a key another process stores
+# later is still found.
+_probe_cache: dict[str, tuple[bool, float]] = {}
+# Bumped by every write, delete or forget of a cached key: a probe that started
+# before one never records its answer, which may predate it.
+_probe_generation = 0
 # Substring in security's output when an item doesn't exist.
 _SECURITY_NOT_FOUND = "could not be found"
 
 
-def _is_keyring_disabled() -> bool:
+def is_keyring_disabled() -> bool:
     return os.environ.get(_DISABLE_KEYRING_ENV_VAR) == "1"
 
 
+def _is_keyring_disabled() -> bool:
+    return is_keyring_disabled()
+
+
 def _should_use_macos_security() -> bool:
-    return sys.platform == "darwin"
+    return sys.platform == "darwin" and not _has_installed_keyring_backend()
+
+
+def _has_installed_keyring_backend() -> bool:
+    # A backend class from outside the keyring package, installed with
+    # keyring.set_keyring by a test or script (a fake, a mock), must win:
+    # /usr/bin/security would read, write and delete the user's real Keychain
+    # items behind its back. keyring's own backends do not count, even null or
+    # fail: keyring loads them itself from a user's PYTHON_KEYRING_BACKEND or
+    # keyringrc once anything calls get_keyring. To keep a script off the
+    # Keychain without a fake backend, set VIBE_TEST_DISABLE_KEYRING=1.
+    backend = getattr(keyring.core, "_keyring_backend", None)
+    return backend is not None and not type(backend).__module__.startswith("keyring.")
 
 
 _SECURITY_ERR_ITEM_NOT_FOUND = 44
@@ -100,6 +135,20 @@ def _delete_macos_password(service: str, username: str) -> None:
         raise KeyringError("Can't delete password in macOS Keychain") from exc
 
 
+def _raise_windows_credential_error(exc: Exception, action: str) -> None:
+    # keyring maps only "not found"; other win32cred pywintypes.error escape as is.
+    funcname = getattr(exc, "funcname", None)
+    if funcname not in _WINDOWS_CREDENTIAL_FUNCTIONS:
+        return
+    # CredWrite fails with 1783 for a secret over 2560 bytes.
+    too_large = (
+        funcname == "CredWrite"
+        and getattr(exc, "winerror", None) == _WINDOWS_ERROR_BAD_STUB_DATA
+    )
+    error = KeyringSecretTooLargeError if too_large else KeyringError
+    raise error(f"Can't {action} Windows Credential Manager: {exc}") from exc
+
+
 def _set_password(
     service: str, username: str, password: str, *, allow_any_app: bool = True
 ) -> None:
@@ -108,6 +157,9 @@ def _set_password(
             keyring.set_password(service, username, password)
         except ImportError as exc:
             raise NoKeyringError("Can't load keyring backend") from exc
+        except Exception as exc:
+            _raise_windows_credential_error(exc, "store password in")
+            raise
         return
 
     try:
@@ -166,22 +218,7 @@ def _may_hold_secret_service_item(service: str, username: str) -> bool:
 
 def _get_password(service: str, username: str) -> str | None:
     if _should_use_macos_security():
-        try:
-            result = _run_security([
-                "find-generic-password",
-                "-s",
-                service,
-                "-a",
-                username,
-                "-w",
-            ])
-        except subprocess.CalledProcessError as exc:
-            if _is_security_not_found(exc):
-                return None
-            detail = (exc.stderr or "").strip()
-            message = "Can't get password from macOS Keychain"
-            raise KeyringError(f"{message}: {detail}" if detail else message) from exc
-        return result.stdout.removesuffix("\n")
+        return _find_macos_password(service, username, read_secret=True)
 
     try:
         if not _may_hold_secret_service_item(service, username):
@@ -189,6 +226,30 @@ def _get_password(service: str, username: str) -> str | None:
         return keyring.get_password(service, username)
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc
+    except Exception as exc:
+        _raise_windows_credential_error(exc, "get password from")
+        raise
+
+
+def _find_macos_password(
+    service: str, username: str, *, read_secret: bool
+) -> str | None:
+    """The item's secret, or ``""`` when ``read_secret`` is off and it exists.
+
+    Without -w, security reads only the item's attributes, which its ACL does
+    not guard: an item another binary wrote (the legacy service, written by
+    Python keyring) raises no "security wants to use" dialog.
+    """
+    args = ["find-generic-password", "-s", service, "-a", username]
+    try:
+        result = _run_security([*args, "-w"] if read_secret else args)
+    except subprocess.CalledProcessError as exc:
+        if _is_security_not_found(exc):
+            return None
+        detail = (exc.stderr or "").strip()
+        message = "Can't get password from macOS Keychain"
+        raise KeyringError(f"{message}: {detail}" if detail else message) from exc
+    return result.stdout.removesuffix("\n") if read_secret else ""
 
 
 def _delete_password(service: str, username: str) -> None:
@@ -197,16 +258,22 @@ def _delete_password(service: str, username: str) -> None:
         return
 
     try:
+        if isinstance(keyring.get_keyring(), keyring.backends.null.Keyring):
+            raise NoKeyringError("No usable keyring backend")
         keyring.delete_password(service, username)
     except ImportError as exc:
         raise NoKeyringError("Can't load keyring backend") from exc
+    except Exception as exc:
+        _raise_windows_credential_error(exc, "delete password in")
+        raise
 
 
 def read_keyring_secret(service: str, username: str) -> str | None:
     """Read a secret for ``(service, username)`` using Vibe's OS keyring backend.
 
     On macOS, routes through ``/usr/bin/security`` with a bounded timeout so
-    items are not pinned to a single Python binary's ``cdhash`` ACL. On Linux,
+    items are not pinned to a single Python binary's ``cdhash`` ACL, unless a
+    test or script installed its own backend with ``keyring.set_keyring``. On Linux,
     checks Secret Service availability without unlocking an empty collection.
     """
     if _is_keyring_disabled():
@@ -276,6 +343,19 @@ def _get_uncached_password(
     return None
 
 
+def _holds_uncached_password(username: str) -> bool:
+    if not _should_use_macos_security():
+        return bool(
+            _get_uncached_password(
+                username, search_legacy_services=True, migrate_legacy=False
+            )
+        )
+    return any(
+        _find_macos_password(service, username, read_secret=False) is not None
+        for service in (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES)
+    )
+
+
 def get_api_key_from_keyring(
     env_key: str, *, search_legacy_services: bool = True
 ) -> str | None:
@@ -285,15 +365,33 @@ def get_api_key_from_keyring(
     ``search_legacy_services=False``: on macOS every service tried is a separate
     ``security`` subprocess, and a miss otherwise pays for all of them.
     """
+    value, _answered = _read_api_key(
+        env_key, search_legacy_services=search_legacy_services
+    )
+    return value
+
+
+def fill_api_key_cache(env_key: str) -> bool:
+    """``get_api_key_from_keyring(env_key)`` for its cache alone: whether the
+    keyring answered, the answer then cached. ``False`` only on a host with no
+    keyring backend, whose answer is never cached.
+    """
+    _value, answered = _read_api_key(env_key, search_legacy_services=True)
+    return answered
+
+
+def _read_api_key(
+    env_key: str, *, search_legacy_services: bool
+) -> tuple[str | None, bool]:
     if not env_key:
-        return None
+        return None, True
     if _is_keyring_disabled():
-        return None
+        return None, True
 
     with _cache_lock:
         _drop_expired_failure(env_key)
         if env_key in _api_key_cache:
-            return _value(_api_key_cache[env_key])
+            return _value(_api_key_cache[env_key]), True
         read_lock = _read_locks.setdefault(env_key, Lock())
 
     # One read per key at a time: on a locked Keychain every concurrent read
@@ -302,7 +400,7 @@ def get_api_key_from_keyring(
         with _cache_lock:
             _drop_expired_failure(env_key)
             if env_key in _api_key_cache:
-                return _value(_api_key_cache[env_key])
+                return _value(_api_key_cache[env_key]), True
             recent_timeout = _recent_keychain_timeout()
         result: str | None | _ReadFailure
         try:
@@ -310,7 +408,7 @@ def get_api_key_from_keyring(
                 env_key, search_legacy_services=search_legacy_services
             )
         except NoKeyringError:
-            return None
+            return None, False
         except KeyringError as exc:
             logger.warning("Keyring read failed for %s: %s", env_key, exc)
             result = _ReadFailure(str(exc) or type(exc).__name__, time.monotonic())
@@ -322,7 +420,34 @@ def get_api_key_from_keyring(
         # them. Safe only because the two sets of names are disjoint -- env var keys
         # on one side, MCP OAuth aliases on the other.
         with _cache_lock:
-            return _value(_api_key_cache.setdefault(env_key, result))
+            return _value(_api_key_cache.setdefault(env_key, result)), True
+
+
+def cached_keyring_answer(env_key: str) -> tuple[str | None, bool]:
+    """What ``get_api_key_from_keyring`` would answer from its cache alone,
+    and whether it would read the keyring first: nothing is cached for
+    ``env_key`` yet, or its cached failure has expired. Never reads the keyring.
+    """
+    if not env_key or _is_keyring_disabled():
+        return None, False
+    with _cache_lock:
+        if env_key not in _api_key_cache:
+            return None, True
+        cached = _api_key_cache[env_key]
+    if isinstance(cached, _ReadFailure):
+        return None, _is_expired(cached)
+    return cached, False
+
+
+def remember_keyring_read_failure(env_key: str, error: Exception) -> None:
+    """Cache a read that raised outside ``KeyringError`` (a broken backend) as
+    ``get_api_key_from_keyring`` caches a ``KeyringError``: its reason is named
+    (``keyring_read_failure``), and the keyring is read again once
+    ``READ_FAILURE_TTL_SECONDS`` have passed. An answer cached meanwhile stands.
+    """
+    failure = _ReadFailure(str(error) or type(error).__name__, time.monotonic())
+    with _cache_lock:
+        _api_key_cache.setdefault(env_key, failure)
 
 
 def keyring_read_failure(env_key: str) -> str | None:
@@ -377,6 +502,28 @@ def probe_api_key_from_keyring(env_key: str) -> str | None:
     does: the store cannot hold a key, so the source is checked-and-empty, not
     unavailable. Only a keyring that exists but cannot be read raises.
     """
+    return _probe(
+        env_key,
+        lambda: _get_uncached_password(
+            env_key, search_legacy_services=True, migrate_legacy=False
+        ),
+    )
+
+
+def keyring_has_api_key(env_key: str) -> bool:
+    """Whether the keyring holds an item for ``env_key``, raising as
+    ``probe_api_key_from_keyring`` does.
+
+    On macOS this checks existence only, never reading a secret the cache does
+    not hold: reading an item another binary wrote asks the user to let
+    ``security`` use it, unprompted by anything they did. An item whose secret
+    the user denied, or that is empty, counts as held there. Elsewhere the
+    secret is read, and an empty one is no key.
+    """
+    return bool(_probe(env_key, lambda: _holds_uncached_password(env_key)))
+
+
+def _probe[T](env_key: str, read: Callable[[], T]) -> str | T | None:
     if not env_key or _is_keyring_disabled():
         return None
     with _cache_lock:
@@ -396,9 +543,7 @@ def probe_api_key_from_keyring(env_key: str) -> str | None:
         if recent_timeout is not None:
             raise KeyringError(recent_timeout.reason)
         try:
-            return _get_uncached_password(
-                env_key, search_legacy_services=True, migrate_legacy=False
-            )
+            return read()
         except NoKeyringError:
             return None
         except _KeychainTimeoutError as exc:
@@ -406,6 +551,72 @@ def probe_api_key_from_keyring(env_key: str) -> str | None:
                 _ReadFailure(str(exc) or type(exc).__name__, time.monotonic())
             )
             raise
+
+
+def keyring_holds_api_key(env_key: str) -> bool:
+    """Whether the keyring holds ``env_key``, as ``keyring_has_api_key``
+    tells it (on macOS an item whose secret cannot be read is held), a keyring
+    that cannot be searched reading as no; remembered for
+    ``cached_probe_answer``.
+    """
+    held, _changed = _probe_and_remember(env_key)
+    return held
+
+
+def refresh_probe_answer(env_key: str) -> bool:
+    """``keyring_holds_api_key`` for ``cached_probe_answer`` alone: whether
+    what it answers changed (first answer, another answer, or one a write or
+    delete of the key made stale meanwhile, not remembered).
+    """
+    _held, changed = _probe_and_remember(env_key)
+    return changed
+
+
+def _probe_and_remember(env_key: str) -> tuple[bool, bool]:
+    generation = probe_generation()
+    try:
+        held = keyring_has_api_key(env_key)
+    except KeyringError:
+        held = False
+    return held, remember_probe_answer(env_key, held, generation=generation)
+
+
+def probe_generation() -> int:
+    """To pass to ``remember_probe_answer`` for a probe starting now."""
+    with _cache_lock:
+        return _probe_generation
+
+
+def remember_probe_answer(env_key: str, held: bool, *, generation: int) -> bool:
+    """Remember a probe that started at ``generation``, unless the key was
+    written, deleted or forgotten since; whether ``cached_probe_answer``
+    answers differently now (a stale probe not remembered counts).
+    """
+    with _cache_lock:
+        if generation != _probe_generation:
+            return True
+        before = _probe_cache.get(env_key)
+        _probe_cache[env_key] = (held, time.monotonic())
+    return before is None or before[0] != held
+
+
+def cached_probe_answer(env_key: str) -> tuple[bool | None, bool]:
+    """What ``keyring_holds_api_key`` would answer from the caches alone
+    (``None``: never probed), and whether to probe first: never probed, or
+    probed ``READ_FAILURE_TTL_SECONDS`` ago. Never reads the keyring.
+    """
+    if not env_key or _is_keyring_disabled():
+        return False, False
+    with _cache_lock:
+        _drop_expired_failure(env_key)
+        if env_key in _api_key_cache:
+            cached = _api_key_cache[env_key]
+            return isinstance(cached, str) and bool(cached), False
+        probed = _probe_cache.get(env_key)
+    if probed is None:
+        return None, True
+    held, probed_at = probed
+    return held, time.monotonic() - probed_at >= READ_FAILURE_TTL_SECONDS
 
 
 def set_api_key_in_keyring(env_key: str, api_key: str) -> None:
@@ -423,7 +634,9 @@ def set_api_key_in_keyring(env_key: str, api_key: str) -> None:
     remember_api_key_in_keyring_cache(env_key, api_key)
 
 
-def delete_api_key_from_keyring(env_key: str) -> None:
+def delete_api_key_from_keyring(
+    env_key: str, *, search_legacy_services: bool = True
+) -> None:
     if _is_keyring_disabled():
         forget_api_key_in_keyring_cache(env_key)
         return
@@ -431,8 +644,9 @@ def delete_api_key_from_keyring(env_key: str) -> None:
     missing_error: PasswordDeleteError | None = None
     operation_error: KeyringError | None = None
     delete_succeeded = False
+    legacy = _LEGACY_KEYRING_SERVICES if search_legacy_services else ()
     try:
-        for service in (_KEYRING_SERVICE, *_LEGACY_KEYRING_SERVICES):
+        for service in (_KEYRING_SERVICE, *legacy):
             try:
                 _delete_password(service, env_key)
                 delete_succeeded = True
@@ -449,21 +663,28 @@ def delete_api_key_from_keyring(env_key: str) -> None:
 
 
 def remember_api_key_in_keyring_cache(env_key: str, api_key: str) -> None:
+    global _probe_generation
     if not env_key:
         return
     with _cache_lock:
         _api_key_cache[env_key] = api_key
+        _probe_generation += 1
 
 
 def forget_api_key_in_keyring_cache(env_key: str) -> None:
+    global _probe_generation
     if not env_key:
         return
     with _cache_lock:
         _api_key_cache.pop(env_key, None)
+        _probe_cache.pop(env_key, None)
+        _probe_generation += 1
 
 
 def clear_api_key_keyring_cache() -> None:
-    global _keychain_timeout
+    global _keychain_timeout, _probe_generation
     with _cache_lock:
         _api_key_cache.clear()
+        _probe_cache.clear()
+        _probe_generation += 1
         _keychain_timeout = None

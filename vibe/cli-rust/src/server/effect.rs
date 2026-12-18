@@ -142,14 +142,15 @@ impl EffectEntry {
                     None => format_effect_output(self.detail_kind(), self.output()),
                 };
             }
-            // A hook that replaces a tool result leaves no structured output; the
-            // model-facing text lives in outputText.
-            Some("completed") => {
+            // A hook replacing a tool result leaves no structured output, a running call only its stream: show outputText.
+            status if status == Some("completed") || !self.is_terminal() => {
                 let fallback = clean_output(self.output_text());
-                match fallback.trim() {
-                    "" => Vec::new(),
-                    text => text.lines().map(str::to_owned).collect(),
-                }
+                fallback
+                    .trim_end()
+                    .lines()
+                    .skip_while(|line| line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect()
             }
             _ => Vec::new(),
         };
@@ -160,6 +161,11 @@ impl EffectEntry {
     /// `sleep` is not one: its program still runs around it.
     pub fn is_model_wait(&self) -> bool {
         self.tool_name() == Some("self.wait")
+    }
+
+    /// The deprecated `subagent.wait` for one subagent, kept only for persisted sessions.
+    pub fn is_subagent_wait(&self) -> bool {
+        self.tool_name() == Some("subagent.wait")
     }
 
     /// The state carries a settled verdict.
@@ -183,10 +189,10 @@ impl EffectEntry {
     }
 
     /// Whether the folded result section has anything to
-    /// unfold; a running call mounts no result section yet.
+    /// unfold; a running call unfolds the output it has streamed so far.
     pub fn has_body(&self) -> bool {
         if !self.is_terminal() {
-            return false;
+            return !clean_output(self.output_text()).trim().is_empty();
         }
         if self.status() != Some("completed") {
             return true;
@@ -199,7 +205,8 @@ impl EffectEntry {
             || !self.warnings().is_empty()
     }
 
-    /// The streamed `state.outputText`, shown live under a running call.
+    /// `state.outputText`: a running call's output so far, shown in its
+    /// unfolded body, or a settled call's output.
     pub fn output_text(&self) -> &str {
         self.state
             .as_ref()

@@ -76,9 +76,14 @@ impl HarnessEngine {
         config: HarnessConfig,
         initial_history: Vec<crate::core::Message>,
         conversation: Option<crate::core::ConversationSeed>,
+        token_usage: Option<crate::core::CommittedTokenUsage>,
     ) -> Result<SessionHandle, RestoreError> {
-        let session =
-            HarnessSession::create_with_conversation(config, initial_history, conversation)?;
+        let session = HarnessSession::create_with_conversation(
+            config,
+            initial_history,
+            conversation,
+            token_usage,
+        )?;
         Ok(self.insert(session)?)
     }
 
@@ -138,6 +143,28 @@ impl HarnessEngine {
         handle: SessionHandle,
     ) -> Result<Vec<crate::core::Message>, String> {
         self.with_session(handle, |session| session.pending_model_input())
+    }
+
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn core_tool_names(
+        &self,
+        handle: SessionHandle,
+    ) -> Result<Vec<&'static str>, String> {
+        self.with_session(handle, |session| session.core_tool_names())
+    }
+
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn offers_tool_discovery(&self, handle: SessionHandle) -> Result<bool, String> {
+        self.with_session(handle, |session| session.offers_tool_discovery())
+    }
+
+    #[cfg(feature = "python-binding")]
+    pub(crate) fn direct_tool_keys(
+        &self,
+        handle: SessionHandle,
+        names: &[String],
+    ) -> Result<Vec<Option<crate::core::HookToolKey>>, String> {
+        self.with_session(handle, |session| session.direct_tool_keys(names))
     }
 
     pub(crate) fn close(&self, handle: SessionHandle) -> Result<(), String> {
@@ -219,6 +246,7 @@ mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
+    use std::time::Instant;
 
     use serde_json::Value;
     use serde_json::json;
@@ -234,6 +262,7 @@ mod tests {
                 turn: TurnSettings {
                     max_iterations: Some(8),
                     max_identical_tool_failures: None,
+                    post_compaction_context_percent: None,
                     output_limit_recovery: Default::default(),
                 },
                 context: ContextSettings {
@@ -246,6 +275,7 @@ mod tests {
                     model_facts: crate::core::testing::test_model_facts(),
                     compaction_model_input_modalities: None,
                     compaction_model_window: None,
+                    compaction_model_max_images: None,
                     instructions: Default::default(),
                     catalogs: Default::default(),
                 },
@@ -259,6 +289,7 @@ mod tests {
                         max_operations: 1024,
                         max_elapsed_ms: 60_000,
                         max_sleep_ms: 30_000,
+                        max_round_ms: None,
                     },
                     large_output: crate::core::LargeOutputPolicy::Disabled,
                     subagents: SubagentMode::enabled(),
@@ -268,6 +299,7 @@ mod tests {
                     command_environment: CommandEnvironment::Unix,
                     bash_timeout: None,
                     bash: Default::default(),
+                    sessions: Default::default(),
                     permissions: None,
                 },
                 prompts: Default::default(),
@@ -420,6 +452,8 @@ mod tests {
             .collect::<Vec<_>>();
         let active = Arc::new(AtomicUsize::new(0));
         let maximum = Arc::new(AtomicUsize::new(0));
+        // A hang guard: overlapping operations meet at once, however slow the machine.
+        let deadline = Instant::now() + Duration::from_secs(10);
 
         std::thread::scope(|scope| {
             for handle in handles {
@@ -431,7 +465,11 @@ mod tests {
                         .with_session(handle, |_| {
                             let count = active.fetch_add(1, Ordering::SeqCst) + 1;
                             maximum.fetch_max(count, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(10));
+                            // Stay in until another operation is in too, rather than for a
+                            // set time another thread may not start within.
+                            while maximum.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+                                std::thread::yield_now();
+                            }
                             active.fetch_sub(1, Ordering::SeqCst);
                         })
                         .unwrap();

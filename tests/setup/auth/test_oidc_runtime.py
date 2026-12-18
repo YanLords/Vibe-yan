@@ -43,18 +43,15 @@ from vibe.utils.http import (
 
 
 def test_oidc_ignores_every_api_key_source(monkeypatch, tokens):
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
 
     monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
     record_env_value_origin(
         "MISTRAL_API_KEY", "env-key", EnvValueOrigin.VIBE_HOME_ENV_FILE
     )
     monkeypatch.setattr(
-        "vibe.utils.api_keys.get_api_key_from_keyring",
+        "vibe.utils.keyring_reads.get_api_key_from_keyring",
         lambda _: pytest.fail("API keyring read"),
     )
     try:
@@ -68,15 +65,21 @@ def test_oidc_ignores_every_api_key_source(monkeypatch, tokens):
         forget_env_value_origin("MISTRAL_API_KEY")
 
 
+@pytest.fixture
+def extension_fallback(monkeypatch):
+    """The VS Code extension's app-server context: its spawn sets
+    VIBE_EXTENSION_KEY_FALLBACK, so its process serves stored keys where
+    the CLI's contract would refuse them.
+    """
+    monkeypatch.setenv("VIBE_EXTENSION_KEY_FALLBACK", "1")
+
+
 @pytest.mark.parametrize("missing", [True, False])
-def test_oidc_never_falls_back_when_missing_or_configuration_changed(
-    monkeypatch, tokens, missing
+def test_oidc_without_a_stored_session_falls_back_to_the_api_key(
+    monkeypatch, tokens, missing, extension_fallback
 ):
-    from vibe.core.config import (
-        EnvValueOrigin,
-        forget_env_value_origin,
-        record_env_value_origin,
-    )
+    from tests.conftest import forget_env_value_origin
+    from vibe.core.config import EnvValueOrigin, record_env_value_origin
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,
@@ -131,7 +134,9 @@ def test_stored_oidc_callers_agree_on_issuer_client_and_audience_mismatch(
     assert _probe_stored_oidc_session() is None
 
 
-def test_unreadable_oidc_storage_reads_as_signed_out(monkeypatch, tokens):
+def test_unreadable_oidc_storage_falls_back_to_the_api_key(
+    monkeypatch, tokens, extension_fallback
+):
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,
@@ -148,7 +153,9 @@ def test_unreadable_oidc_storage_reads_as_signed_out(monkeypatch, tokens):
     assert _oidc_runtime.has_stored_oidc_session() is False
 
 
-def test_invalid_oidc_configuration_reads_as_signed_out(monkeypatch, tokens):
+def test_invalid_oidc_configuration_falls_back_to_the_api_key(
+    monkeypatch, tokens, extension_fallback
+):
     from vibe.setup.auth._auth_mechanism import (
         AuthMechanism,
         write_persisted_auth_mechanism,
@@ -174,7 +181,7 @@ async def test_expired_oidc_session_requires_platform_reauthentication(
 
 
 def test_api_key_mode_does_not_read_oidc(monkeypatch, tokens):
-    monkeypatch.delenv("VIBE_CLI_OIDC_ENABLED")
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
     monkeypatch.setattr(
         OidcCredentialStore, "_load", lambda self: pytest.fail("OIDC read")

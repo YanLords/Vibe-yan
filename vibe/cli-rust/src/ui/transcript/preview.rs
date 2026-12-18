@@ -10,6 +10,7 @@ use super::entry::{self, ExpansionView, QueueView};
 use super::layout::{self, DetailsContext};
 use super::sticky;
 use super::viewport::{document_height, render, Hitmaps, Viewport};
+use super::Outline;
 use crate::selection::{Fold, RowChrome, RowSpan};
 use crate::transcript::Transcript;
 use crate::ui::{markdown, theme};
@@ -31,6 +32,8 @@ pub struct Tail {
     pub links: Vec<markdown::Link>,
     /// `(top, bottom, header, id)` screen rows of each painted entry, for clicks.
     pub entries: Vec<(u16, u16, Option<u16>, String)>,
+    /// The outlines of the painted folded-open groups, for clicks.
+    pub outlines: Vec<Outline>,
     /// The document's height in rows, for keeping a clicked fold in place.
     pub total: u16,
 }
@@ -85,7 +88,7 @@ pub fn draw_tail(
         expanded,
         transcript,
         (false, false, details),
-        u16::MAX,
+        None,
     );
     let Some(layout) = built else {
         return Tail::default();
@@ -107,13 +110,14 @@ pub fn draw_tail(
         top: 1,
         height: area.height,
         width,
+        max_scroll: overflow,
         enabled: sticky,
     };
     let pinned = sticky::measure(&pin, hidden);
     let top = i32::from(area.y) - i32::from(hidden);
     let (mut entries, mut links, mut chrome, mut raws, mut hangs) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut tables, mut rows, mut cat) = (Vec::new(), Vec::new(), None);
+    let (mut tables, mut rows, mut cat, mut outlines) = (Vec::new(), Vec::new(), None, Vec::new());
     render(
         expanded,
         markdown_cache,
@@ -121,6 +125,7 @@ pub fn draw_tail(
             entries: &mut entries,
             links: &mut links,
             chrome: &mut chrome,
+            outlines: &mut outlines,
             raws: &mut raws,
             tables: &mut tables,
             rows: &mut rows,
@@ -142,8 +147,10 @@ pub fn draw_tail(
             selected_table: None,
             paused: false,
             queue_hints: &[],
+            queue_note: None,
             raw: false,
             rewind: None,
+            highlight: None,
         },
     );
     let covered = sticky::paint(f, area, pinned.as_ref()).map_or(0, |rect| rect.height);
@@ -210,6 +217,14 @@ pub fn draw_tail(
         .filter(|(_, bottom, _, _)| *bottom > first)
         .map(|(top, bottom, header, id)| (top.max(first), bottom, header, id))
         .collect();
+    let outlines = outlines
+        .into_iter()
+        .filter(|outline| outline.rows.end > first)
+        .map(|outline| Outline {
+            rows: outline.rows.start.max(first)..outline.rows.end,
+            ..outline
+        })
+        .collect();
     Tail {
         folds,
         row_chrome: chrome,
@@ -221,8 +236,11 @@ pub fn draw_tail(
         links: links
             .into_iter()
             .filter(|link| !link_covered(link, first))
+            // A /btw row reopens a thread of the live session only.
+            .filter(|link| link.kind() != crate::ui::markdown::LinkKind::SideChat)
             .collect(),
         entries,
+        outlines,
         total,
     }
 }

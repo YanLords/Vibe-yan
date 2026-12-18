@@ -4,6 +4,10 @@ from pathlib import Path
 
 AGENTS_MD_FILENAME = "AGENTS.md"
 
+# The most bytes of AGENTS.md docs one read of a file below a project root
+# brings in, all docs together: past it, a doc is cut with a note.
+AGENTS_MD_MAX_BYTES = 1024 * 1024
+
 # Instruction files loaded from the user config dir, the working directory, and
 # its parents. Ordered by precedence: the first match wins per directory, so an
 # ``AGENTS.override.md`` replaces the ``AGENTS.md`` sitting beside it.

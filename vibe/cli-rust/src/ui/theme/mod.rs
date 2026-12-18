@@ -177,11 +177,6 @@ pub fn block_hover_bg(base: Color) -> Color {
         false => blend(base, auto_contrast(), 0.1),
     }
 }
-/// A text field's block caret (and its selection) over `base`, in block-cursor colors.
-pub fn block_caret(base: Style) -> Style {
-    base.fg(block_cursor_fg()).bg(block_cursor_bg())
-}
-
 /// Input caret block, including the light-theme `$foreground 70%` rule.
 pub fn input_cursor_bg() -> Color {
     if !is_ansi() && !is_dark() {
@@ -227,7 +222,7 @@ pub fn gauge_track() -> Color {
     }
 }
 
-/// Scrollbar thumb ($scrollbar).
+/// Scrollbar thumb: a neutral gray, see `registry::ALL`.
 pub fn scrollbar() -> Color {
     active().scrollbar
 }
@@ -250,15 +245,6 @@ pub fn channels(color: Color) -> Option<[u8; 3]> {
     match color {
         Color::Rgb(r, g, b) => Some([r, g, b]),
         _ => None,
-    }
-}
-
-/// The copy light's band on ANSI themes: bright white over ansi-dark's blue, bright cyan on ansi-light, whose background is often white.
-pub fn ansi_copy_light() -> Color {
-    if is_dark() {
-        Color::White
-    } else {
-        Color::LightCyan
     }
 }
 

@@ -46,6 +46,7 @@ def test_local_desktop_file_guidance_preserves_the_selected_prompt(
         variant=variant,
         surface="desktop",
         loadable_skills={"desktop:desktop"},
+        final_message=False,
     )
 
     assert instructions == "\n\n".join([
@@ -59,7 +60,9 @@ def test_local_desktop_file_guidance_preserves_the_selected_prompt(
     assert "Percent-encode spaces" in instructions
     assert "active worktree" in instructions
     assert "Keep line numbers in the link label" not in instructions
-    assert "files outside the current session workspace" in instructions
+    prose = " ".join(instructions.split())
+    assert "/tmp or an additional working directory" in prose
+    assert "remote sandbox files" in prose
 
 
 @pytest.mark.asyncio

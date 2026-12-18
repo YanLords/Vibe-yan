@@ -24,8 +24,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from vibe.app_server._dispatch import DispatchResult, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
+from vibe.app_server._dispatch import DispatchResult, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
 from vibe.app_server.protocol import (
     VOICE_NARRATION_DONE_METHOD,
     VOICE_NARRATION_ERROR_METHOD,
@@ -56,6 +56,7 @@ from vibe.cli.voice_manager.voice_manager_port import (
     VoiceManagerListener,
     VoiceManagerPort,
 )
+from vibe.core.telemetry.build_metadata import build_request_metadata
 from vibe.observability.logging import logger
 
 if TYPE_CHECKING:
@@ -63,6 +64,7 @@ if TYPE_CHECKING:
     from vibe.app_server.telemetry_port import ClientTelemetry
     from vibe.cli.turn_summary.port import TurnSummaryGenerator
     from vibe.core.platform_auth import PlatformCredentialFactory
+    from vibe.core.telemetry.types import LaunchContext
 
 
 __all__ = ["VOICE_METHODS", "VoiceController", "VoiceNotifier"]
@@ -179,6 +181,7 @@ class VoiceController:
         *,
         require_session: Callable[[str], None],
         config_getter: Callable[[], ConfigView],
+        launch_context_getter: Callable[[], LaunchContext | None] | None = None,
         summary_generator: TurnSummaryGenerator,
         telemetry: ClientTelemetry | None,
         notify: VoiceNotifier,
@@ -186,19 +189,38 @@ class VoiceController:
     ) -> None:
         self._require_session = require_session
         self._config_getter = config_getter
+        self._launch_context_getter = launch_context_getter
         self._summary_generator = summary_generator
         self._telemetry = telemetry
         self._notify = notify
         self._platform_credentials = platform_credentials
+        self._session_id: str | None = None
         self._voice_manager: VoiceManagerPort | None = None
         self._narrator_manager: NarratorManagerPort | None = None
         self._voice_listener: _VoiceListener | None = None
         self._narrator_listener: _NarratorListener | None = None
 
     def _command(self, model: type[_ParamsT], raw_params: dict[str, Any]) -> _ParamsT:
-        params = validate_wire(model, raw_params)
+        params = validate_params(model, raw_params)
         self._require_session(params.session_id)
+        self._session_id = params.session_id
         return params
+
+    def _request_metadata(self) -> dict[str, str]:
+        launch_context = (
+            self._launch_context_getter()
+            if self._launch_context_getter is not None
+            else None
+        )
+        metadata = build_request_metadata(
+            launch_context=launch_context,
+            session_id=self._session_id,
+            call_type="secondary_call",
+        )
+        return {
+            key: str(value)
+            for key, value in metadata.model_dump(exclude_none=True).items()
+        }
 
     def _ensure_managers(self) -> None:
         if self._voice_manager is not None:
@@ -217,7 +239,7 @@ class VoiceController:
         self._voice_manager = create_default_voice_manager(
             config_getter=self._config_getter,
             telemetry_client=self._telemetry,
-            request_metadata_getter=None,
+            request_metadata_getter=self._request_metadata,
             platform_credentials=self._platform_credentials,
         )
         self._voice_manager.add_listener(self._voice_listener)
@@ -226,7 +248,7 @@ class VoiceController:
             config_getter=self._config_getter,
             summary_generator=self._summary_generator,
             telemetry_client=self._telemetry,
-            request_metadata_getter=None,
+            request_metadata_getter=self._request_metadata,
             platform_credentials=self._platform_credentials,
         )
         self._narrator_manager.add_listener(self._narrator_listener)

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use crate::clock::UiInstant;
 
-use crate::setup::auth::sign_in_flow::{SignInEvent, SignInStatus};
+use crate::setup::auth::sign_in_flow::{OidcFallbackReason, SignInEvent, SignInStatus};
 
 use super::Action;
 
@@ -33,6 +33,7 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
             verification_uri,
             verification_uri_complete,
             user_code,
+            fallback_reason,
         } => {
             let copy_url = verification_uri_complete
                 .clone()
@@ -43,41 +44,40 @@ pub fn apply_sign_in_event(state: &mut BrowserSignInState, event: SignInEvent) {
                 verification_uri,
                 verification_uri_complete,
                 user_code,
+                fallback_reason,
             });
             state.show_url_help = true;
             state.reveal_sign_in_url = false;
             state.sign_in_started_at = Some(crate::clock::now());
         }
-        SignInEvent::StatusChanged(status) => {
-            match status {
-                SignInStatus::OpeningBrowser => {
-                    state.step = SignInStep::Open;
-                    state.message = "Opening your browser...".into();
-                }
-                SignInStatus::Waiting => {
-                    state.step = SignInStep::Confirm;
-                    state.message = "Waiting for you to finish signing in...".into();
-                }
-                SignInStatus::Exchanging => {
-                    state.step = SignInStep::Finish;
-                    state.message = "Finishing setup...".into();
-                }
-                SignInStatus::Completed => {
-                    // The finish step shows "Sign-in complete" for the dwell.
-                    state.step = SignInStep::Finish;
-                    state.variant = SignInVariant::Success;
-                    state.message = "Sign-in complete".into();
-                }
+        SignInEvent::StatusChanged(status) => match status {
+            SignInStatus::OpeningBrowser => {
+                state.step = SignInStep::Open;
+                state.message = "Opening your browser...".into();
             }
-        }
+            SignInStatus::Waiting => {
+                state.step = SignInStep::Confirm;
+                state.message = "Waiting for you to finish signing in...".into();
+            }
+            SignInStatus::Exchanging => {
+                state.step = SignInStep::Finish;
+                state.message = "Finishing setup...".into();
+            }
+            SignInStatus::Completed => state.mark_complete(),
+        },
         SignInEvent::Completed { api_key } => state.finish(Action::SubmitApiKey(api_key)),
-        SignInEvent::OidcCompleted { cli_auth_mechanism } => {
-            state.finish(Action::CompleteOidc(cli_auth_mechanism))
-        }
-        SignInEvent::Failed { message } => {
+        SignInEvent::OidcCompleted {
+            cli_auth_mechanism,
+            storage_notice,
+            ..
+        } => state.finish(Action::CompleteOidc(cli_auth_mechanism, storage_notice)),
+        SignInEvent::OidcTenantSelectionRequired { .. }
+        | SignInEvent::OidcTenantSelectionFailed { .. } => {}
+        SignInEvent::Failed { message, .. } => {
             state.variant = SignInVariant::Error;
             state.message = message;
             state.running = false;
+            state.finished = None;
             // Keep the copy help when a URL exists.
             state.show_url_help = state.sign_in_url.is_some();
         }
@@ -98,6 +98,7 @@ pub struct DeviceCodeInfo {
     pub verification_uri: String,
     pub verification_uri_complete: Option<String>,
     pub user_code: String,
+    pub fallback_reason: Option<OidcFallbackReason>,
 }
 
 /// Browser sign-in view state.
@@ -126,7 +127,20 @@ impl BrowserSignInState {
         self.variant == SignInVariant::Pending && self.step == SignInStep::Confirm
     }
 
+    /// Whether sign-in is finalizing (exchanging tokens or dwelling on success) and cannot back out.
+    pub fn is_finishing(&self) -> bool {
+        self.variant == SignInVariant::Success
+            || (self.variant == SignInVariant::Pending && self.step == SignInStep::Finish)
+    }
+
+    fn mark_complete(&mut self) {
+        self.step = SignInStep::Finish;
+        self.variant = SignInVariant::Success;
+        self.message = "Sign-in complete".into();
+    }
+
     fn finish(&mut self, action: Action) {
+        self.mark_complete();
         self.finished = Some((crate::clock::now() + SUCCESS_DWELL, action));
     }
 

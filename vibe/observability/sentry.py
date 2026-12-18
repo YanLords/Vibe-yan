@@ -3,17 +3,23 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 import errno
 import os
+from pathlib import Path
 import platform
 import re
+import signal
 from typing import TYPE_CHECKING, Any, cast
 import uuid
 
 from vibe import __version__
+from vibe.core.utils.exceptions import leaf_exceptions
+from vibe.observability import held_reports
 from vibe.utils.secrets import redact
 
 if TYPE_CHECKING:
     import asyncio
 
+    from sentry_sdk.envelope import Envelope
+    from sentry_sdk.transport import Transport
     from sentry_sdk.types import Event, Hint
 
 # Injected at release time by scripts/ci/inject-sentry-dsn.sh, for vibe-acp only.
@@ -28,6 +34,8 @@ _LAUNCH_ID = str(uuid.uuid4())
 
 # Set once init returns: mid-import, `sys.modules` holds a half-built SDK module.
 _started = False
+# The bound client writes to disk until the config gate is known.
+_holding = False
 # The app server for the terminal clients reports exceptions only, never error logs.
 _cli = False
 
@@ -41,7 +49,9 @@ _FILTERED_EXCEPTIONS: tuple[type[BaseException], ...] = (
 
 # Benign exception class names to drop without importing their modules.
 _FILTERED_EXCEPTION_NAMES: frozenset[str] = frozenset({
-    "RealtimeTranscriptionException"
+    "RealtimeTranscriptionException",
+    # Vibe was updated under a running agent; it asks for a restart.
+    "BackgroundWorkerOutdatedError",
 })
 
 
@@ -63,6 +73,12 @@ _FILTERED_LOG_PREFIXES: tuple[str, ...] = (
     "Error in post_writer",
     # MCP streamable-http client logging a non-SSE response from a misbehaving server.
     "Unexpected content type",
+    # MCP stdio client logging a non-JSON stdout line from a server; the line is skipped.
+    "Failed to parse JSONRPC message from server",
+    # MCP streamable-http client forwarding an SSE message to a stream torn down mid-read.
+    "Error parsing SSE message",
+    # ACP SDK logging a request handler failure, already reported by the handler.
+    "Unhandled error while handling request",
 )
 
 # Benign exception messages to drop; substring match against str(exc).
@@ -79,12 +95,28 @@ _HOME_RE = re.compile(
     r"(?<![\w\\/])(?:[A-Za-z]:[\\/]|~?[\\/])(?:Users|home)[\\/]"
     r"[^\s\"'`\\/]++(?!(?:[ ]+[^\s\"'`\\/]+)*+[\\/][^\s\"'`\\/])"
 )
+# UNC paths (\\host\share\..., //host/share/...), also with repr/JSON-escaped separators.
+_UNC_RE = re.compile(
+    r"(?<![\w:\\/])(?:\\{4}|\\{2}|//)[^\s\"'`\\/]+"
+    r"(?:(?:\\{1,2}|/)[^\s\"'`\\/]+(?:[ ]+[^\s\"'`\\/]+)*(?=[\\/]))*"
+    r"(?:\\{1,2}|/)[^\s\"'`\\/]+"
+)
+_UNC_SEP_RE = re.compile(r"\\{1,2}|/")
 _FILTERED = "[Filtered]"
+
+
+def _scrub_unc_path(match: re.Match[str]) -> str:
+    _host, *parents, name = _UNC_SEP_RE.split(match[0].lstrip("\\/"))
+    # A bare share or home directory is often named after the user.
+    if not parents or parents[-1].lower() in {"home", "users"}:
+        return _FILTERED
+    return f"{_FILTERED}/{name}"
 
 
 def scrub_paths(value: Any) -> Any:
     match value:
         case str():
+            value = _UNC_RE.sub(_scrub_unc_path, value)
             return _PATH_RE.sub(rf"{_FILTERED}/\1", _HOME_RE.sub(_FILTERED, value))
         case dict():
             return {key: scrub_paths(item) for key, item in value.items()}
@@ -102,6 +134,9 @@ def _is_benign_oserror(exc: OSError) -> bool:
         return True
     # Environmental filesystem faults: disk full, permission denied, read-only mount.
     if exc.errno in {errno.ENOSPC, errno.EACCES, errno.EROFS}:
+        return True
+    # The OS refused a file, e.g. macOS privacy controls; os.kill's EPERM has no file.
+    if exc.errno == errno.EPERM and exc.filename is not None:
         return True
     # The user deleted the directory Vibe runs in, so every cwd lookup fails.
     return (
@@ -131,13 +166,68 @@ def _is_environmental(exc: BaseException) -> bool:
     )
 
 
+def _is_environmental_failure(exc: BaseException) -> bool:
+    """The chain has an environmental link, or every leaf of a group's chain has one."""
+    return any(_is_environmental(link) for link in _exception_chain(exc)) or all(
+        any(_is_environmental(link) for link in _exception_chain(leaf))
+        for leaf in leaf_exceptions(exc)
+    )
+
+
+# Exit codes of a worker stopped from outside; crash signals (SIGSEGV, SIGABRT) stay reported.
+_TERMINATED_EXIT_CODES: frozenset[int] = frozenset(
+    -sig
+    for name in ("SIGTERM", "SIGINT", "SIGKILL", "SIGHUP")
+    if (sig := getattr(signal, name, None)) is not None
+)
+
+
+def _is_signal_killed_worker(exc: BaseException) -> bool:
+    """A background worker stopped by a signal, e.g. SIGTERM when the editor quits."""
+    if type(exc).__name__ != "BackgroundWorkerDiedError" or not exc.args:
+        return False
+    return exc.args[0] in _TERMINATED_EXIT_CODES
+
+
+def _is_acp_request_error(exc: BaseException) -> bool:
+    """An answer to the editor, not a crash; matched by name to skip importing acp."""
+    return any(
+        cls.__name__ == "RequestError" and cls.__module__.partition(".")[0] == "acp"
+        for cls in type(exc).__mro__
+    )
+
+
+def _is_invalid_acp_notification(message: str, exc: BaseException) -> bool:
+    """The ACP SDK rejecting an editor notification that fails schema validation."""
+    if not message.startswith("Unhandled error while handling notification"):
+        return False
+    return any(
+        cls.__name__ == "ValidationError"
+        and cls.__module__.partition(".")[0] in {"pydantic", "pydantic_core"}
+        for cls in type(exc).__mro__
+    )
+
+
+def _is_interrupted_shutdown(exc: BaseException) -> bool:
+    """A close cut short by a signal: its steps were interrupted or cancelled."""
+    from asyncio import CancelledError
+
+    return isinstance(exc, BaseExceptionGroup) and all(
+        isinstance(leaf, KeyboardInterrupt | CancelledError)
+        for leaf in leaf_exceptions(exc)
+    )
+
+
 def _is_benign_exception(exc: BaseException) -> bool:
     if isinstance(exc, _FILTERED_EXCEPTIONS):
         return True
     # Walk the cause/context chain: filtered types are often wrapped in a
     # generic RuntimeError.
     if any(
-        type(e).__name__ in _FILTERED_EXCEPTION_NAMES for e in _exception_chain(exc)
+        isinstance(e, KeyboardInterrupt)
+        or type(e).__name__ in _FILTERED_EXCEPTION_NAMES
+        or _is_signal_killed_worker(e)
+        for e in _exception_chain(exc)
     ):
         return True
     # Clean exits (sys.exit(0) / sys.exit(None)) propagating through asyncio tasks.
@@ -151,7 +241,11 @@ def _is_benign_exception(exc: BaseException) -> bool:
         for msg in _FILTERED_EXCEPTION_MESSAGES
     ):
         return True
-    return False
+    # A group is benign when every failure in it is, e.g. several full-disk writes.
+    return _is_interrupted_shutdown(exc) or (
+        isinstance(exc, BaseExceptionGroup)
+        and all(_is_benign_exception(leaf) for leaf in leaf_exceptions(exc))
+    )
 
 
 def _scrub_pii(event: Event) -> None:
@@ -185,10 +279,17 @@ def _before_send(event: Event, hint: Hint) -> Event | None:
         return None
 
     log_record = hint.get("log_record")
-    if log_record is not None and log_record.getMessage().startswith(
-        _FILTERED_LOG_PREFIXES
-    ):
-        return None
+    if log_record is not None:
+        message = log_record.getMessage()
+        if message.startswith(_FILTERED_LOG_PREFIXES):
+            return None
+        if exc_info is not None and (
+            _is_acp_request_error(exc_info[1])
+            or _is_invalid_acp_notification(message, exc_info[1])
+            # A remote config fetch (e.g. GrowthBook) failed; the cache keeps its last value.
+            or type(exc_info[1]).__name__ == "RemoteFetchFailedError"
+        ):
+            return None
 
     _scrub_pii(event)
     return event
@@ -196,9 +297,7 @@ def _before_send(event: Event, hint: Hint) -> Event | None:
 
 def _before_send_cli(event: Event, hint: Hint) -> Event | None:
     exc_info = hint.get("exc_info")
-    if exc_info is not None and any(
-        _is_environmental(e) for e in _exception_chain(exc_info[1])
-    ):
+    if exc_info is not None and _is_environmental_failure(exc_info[1]):
         return None
     if _before_send(event, hint) is None:
         return None
@@ -222,12 +321,63 @@ def init_sentry(*, enabled: bool, headless: bool, tags: Mapping[str, str]) -> bo
     return _init(enabled=enabled, headless=headless, tags=tags, cli=False)
 
 
+def hold_crash_reports(
+    directory: Path, *, headless: bool, tags: Mapping[str, str]
+) -> bool:
+    """Captures what fails before the config gate is known, to disk only."""
+    return _init(
+        enabled=True,
+        headless=headless,
+        tags=tags,
+        cli=False,
+        transport=_hold_transport(directory),
+    )
+
+
+def release_held_crash_reports(directory: Path) -> None:
+    """Sends *directory*'s held reports through the bound client."""
+    # Without a live client, as in a DSN-less build, they wait.
+    if (transport := _live_transport()) is None:
+        return
+    from sentry_sdk.envelope import Envelope
+
+    held_reports.release(
+        directory,
+        send=lambda data: transport.capture_envelope(Envelope.deserialize(data)),
+    )
+
+
+def _live_transport() -> Transport | None:
+    if not _started or _holding:
+        return None
+    import sentry_sdk
+
+    return sentry_sdk.get_client().transport
+
+
+def _hold_transport(directory: Path) -> Transport:
+    from sentry_sdk.transport import Transport
+
+    class HoldTransport(Transport):
+        def capture_envelope(self, envelope: Envelope) -> None:
+            held_reports.hold(directory, envelope.serialize())
+
+    return HoldTransport()
+
+
 def init_cli_sentry(*, enabled: bool, headless: bool, tags: Mapping[str, str]) -> bool:
     return _init(enabled=enabled, headless=headless, tags=tags, cli=True)
 
 
-def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) -> bool:
-    global _started, _cli
+def _init(
+    *,
+    enabled: bool,
+    headless: bool,
+    tags: Mapping[str, str],
+    cli: bool,
+    transport: Transport | None = None,
+) -> bool:
+    global _started, _cli, _holding
     if not enabled:
         _close_sentry()
         return False
@@ -238,18 +388,30 @@ def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) 
 
     import sentry_sdk
 
+    if _holding and transport is None:
+        _close_sentry()
     if sentry_sdk.is_initialized():
         _started = True
         return True
 
+    # Pass `transport` only when holding: an explicit `None` would replace the
+    # transport tests inject through `sentry_sdk.init`.
+    transport_kwargs: dict[str, Any] = (
+        {} if transport is None else {"transport": transport}
+    )
     sentry_sdk.init(
         dsn=dsn,
         release=f"vibe@{__version__}",
-        integrations=_cli_integrations() if cli else _acp_integrations(),
+        # Holding, only explicit captures: before the gate, error logs come
+        # from loading the config and quote its values.
+        integrations=_cli_integrations()
+        if cli or transport is not None
+        else _acp_integrations(),
         auto_enabling_integrations=False,
         server_name="vibe-app-server" if cli else "vibe-acp",
         include_local_variables=False,
         before_send=_before_send_cli if cli else _before_send,
+        **transport_kwargs,
     )
     if not sentry_sdk.is_initialized():
         return False
@@ -263,6 +425,10 @@ def _init(*, enabled: bool, headless: bool, tags: Mapping[str, str], cli: bool) 
     scope = sentry_sdk.get_global_scope()
     for key, value in global_tags.items():
         scope.set_tag(key, value)
+    _holding = transport is not None
+    if not cli and not _holding:
+        # Release health: the SDK never starts a session itself; atexit ends it.
+        sentry_sdk.start_session()
     _started = True
     _cli = cli
     return True
@@ -282,14 +448,16 @@ def _cli_integrations() -> list[Any]:
 
 
 def _close_sentry() -> None:
-    global _started
+    global _started, _holding
     # Never started means nothing to close: keep the disabled path import-free.
     if not _started:
         return
     import sentry_sdk
 
     _started = False
+    _holding = False
     if sentry_sdk.is_initialized():
+        sentry_sdk.get_isolation_scope().end_session()
         sentry_sdk.get_client().close()
         sentry_sdk.get_global_scope().set_client(None)
 
@@ -357,8 +525,10 @@ __all__ = [
     "capture_sentry_exception",
     "claim_cli_crash_report_dsn",
     "cli_crash_reporting_available",
+    "hold_crash_reports",
     "init_cli_sentry",
     "init_sentry",
+    "release_held_crash_reports",
     "report_unhandled_asyncio_errors",
     "scrub_paths",
     "set_sentry_tags",

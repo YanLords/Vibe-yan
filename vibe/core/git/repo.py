@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 from typing import TYPE_CHECKING, Self
 
 # GitPython resolves the git executable at import time and raises when it is
@@ -23,11 +25,19 @@ from vibe.core.git.errors import (
     GitUnavailableError,
 )
 from vibe.core.git.fetch import UnsafeGitFetchError, fetch_remote
-from vibe.core.git.remote import GitHubRemoteInfo, find_github_remote, find_remote_url
+from vibe.core.git.remote import (
+    GitHubRemoteInfo,
+    find_github_remote,
+    find_remote_url,
+    names_github_repository,
+)
 from vibe.core.trusted_folders import TrustedFoldersManager, trusted_folders_manager
+from vibe.core.utils.process_tree import kill_process_tree
+from vibe.observability.logging import logger
 from vibe.utils.platform import (
     configure_git_python_executable,
     git_python_import_environment,
+    session_git_executable,
 )
 
 _GIT_USAGE_ERROR_STATUS = 129
@@ -108,38 +118,116 @@ class _GitPython:
     no_such_path_error: type[NoSuchPathError]
 
 
-def _require_git_executable(cwd: Path | None = None) -> None:
-    if configure_git_python_executable(cwd=cwd) is None:
-        raise GitUnavailableError(
-            "Git operations require a trusted Git executable. Install Git or set "
-            "GIT_PYTHON_GIT_EXECUTABLE to an absolute path."
-        )
-
-
-def _git_python() -> _GitPython:
-    executable = configure_git_python_executable()
+def _require_git_executable(cwd: Path | None = None) -> str:
+    executable = session_git_executable(cwd=cwd)
     if executable is None:
         raise GitUnavailableError(
             "Git operations require a trusted Git executable. Install Git or set "
             "GIT_PYTHON_GIT_EXECUTABLE to an absolute path."
         )
+    return executable
+
+
+def _git_python(cwd: Path | None = None) -> _GitPython:
+    """GitPython, with ``repo`` opening repositories that run the git of the
+    session running here, as found for work in ``cwd``.
+
+    GitPython's own pin, ``Git.GIT_PYTHON_GIT_EXECUTABLE``, is one per process:
+    on a shared server, another terminal's git. It stays the process's, for the
+    import and the few GitPython paths that ignore a repository's git.
+    """
+    executable = _require_git_executable(cwd)
+    # Without a git of its own, the process imports with the session's.
+    pinned = configure_git_python_executable()
     try:
-        with git_python_import_environment(executable):
+        with git_python_import_environment(pinned or executable):
             from git import Git, InvalidGitRepositoryError, Repo, refresh
             from git.exc import GitCommandError, GitCommandNotFound, NoSuchPathError
     except ImportError as e:
         raise GitUnavailableError("Git operations require git to be installed.") from e
     try:
-        if Git.GIT_PYTHON_GIT_EXECUTABLE != executable:
-            refresh(executable)
+        if pinned is not None and Git.GIT_PYTHON_GIT_EXECUTABLE != pinned:
+            refresh(pinned)
     except (GitCommandNotFound, PermissionError) as e:
         raise GitUnavailableError("Git operations require git to be installed.") from e
     return _GitPython(
-        repo=Repo,
+        repo=_repo_running(executable, Git, Repo),
         invalid_git_repository_error=InvalidGitRepositoryError,
         git_command_error=GitCommandError,
         no_such_path_error=NoSuchPathError,
     )
+
+
+@lru_cache(maxsize=16)
+def _repo_running(executable: str, git: type[Git], repo: type[Repo]) -> type[Repo]:
+    """``Repo`` whose commands run ``executable``: GitPython reads the
+    executable off each command's ``Git`` object, falling back to the class.
+    """
+
+    class _ExecutableGit(git):
+        GIT_PYTHON_GIT_EXECUTABLE = executable
+
+    class _ExecutableRepo(repo):
+        GitCommandWrapperType = _ExecutableGit
+
+    return _ExecutableRepo
+
+
+def import_git_python() -> None:
+    """Import GitPython now, if this machine has a trusted git.
+
+    Its first import sets ``GIT_PYTHON_GIT_EXECUTABLE`` in the process
+    environment for the import's own refresh. A process that serves many
+    connections does it before serving, so that write never races a command
+    another session starts. Without git, the import waits for the first git
+    operation, which then fails as it always did.
+    """
+    with suppress(GitUnavailableError):
+        _git_python()
+
+
+async def prewarm_git_python(timeout: float) -> None:
+    """Run :func:`import_git_python` and wait for it, ``timeout`` seconds at
+    most. A failure or a timeout is logged, never raised: the import then
+    happens at the first git operation, as without the warm-up.
+
+    The import runs on a daemon thread, not on the loop's executor: closing
+    the loop waits for the executor's threads, so a ``git version`` that
+    hangs would hold up the process's exit. The wait ends as soon as the
+    import does, however it ends.
+    """
+    loop = asyncio.get_running_loop()
+    done: asyncio.Future[None] = loop.create_future()
+
+    def finish() -> None:
+        if not done.done():
+            done.set_result(None)
+
+    def run() -> None:
+        try:
+            import_git_python()
+        except Exception:
+            logger.warning("Could not import GitPython ahead of use", exc_info=True)
+        finally:
+            try:
+                loop.call_soon_threadsafe(finish)
+            except RuntimeError:  # The loop closed while git ran.
+                pass
+
+    try:
+        threading.Thread(target=run, name="vibe-git-import", daemon=True).start()
+    except RuntimeError:  # No thread left: "can't start new thread".
+        logger.warning(
+            "Could not start importing GitPython ahead of use", exc_info=True
+        )
+        return
+    try:
+        # Shielded: a timeout leaves the import running on its thread.
+        await asyncio.wait_for(asyncio.shield(done), timeout)
+    except TimeoutError:
+        logger.warning(
+            "GitPython is still importing after %ss; carrying on without it", timeout
+        )
 
 
 @dataclass(frozen=True)
@@ -216,6 +304,14 @@ def untrusted_status_options(
         if repository_is_trusted(repo, trust_store, trust_root=trust_root)
         else ("--ignore-submodules=all",)
     )
+
+
+def commit_is_stored(repo: Repo, commit: str) -> bool:
+    try:
+        repo.git.rev_parse("--quiet", "--verify", f"{commit}^{{commit}}")
+    except _git_python().git_command_error:
+        return False
+    return True
 
 
 def has_indexed_submodules(repo: Repo, *, base_commit: str | None = None) -> bool:
@@ -314,7 +410,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     those read .git/HEAD and the loose ref files, and a reftable repository
     keeps only the placeholder "ref: refs/heads/.invalid" there. The one
     exception, :meth:`has_commits_on_disk`, is for paths that must not start
-    git, and asks git for a reftable repository.
+    git, and asks git for a reftable or SHA-256 repository.
     """
 
     def __init__(
@@ -380,8 +476,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         trust_store: TrustedFoldersManager | None = None,
         trust_root: Path | None = None,
     ) -> Self:
-        _require_git_executable(base)
-        git = _git_python()
+        git = _git_python(base)
         try:
             return cls(
                 git.repo(base, search_parent_directories=True),
@@ -397,8 +492,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     # repository it is linked to, so the commit read is that worktree's HEAD.
     @classmethod
     def head_commit_at(cls, target: Path) -> str:
-        _require_git_executable(target)
-        git = _git_python()
+        git = _git_python(target)
         try:
             repo = git.repo(target)
         except (git.invalid_git_repository_error, git.no_such_path_error) as e:
@@ -481,6 +575,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         except GitError:
             return None
 
+    def pushes_to(self, branch: str, repository: str) -> bool:
+        url = self.push_remote_url(branch)
+        return url is not None and names_github_repository(url, repository)
+
     def has_commits(self) -> bool:
         # Refs only: peeling HEAD to its commit opens the packs, which takes
         # seconds in a partial clone with thousands of them.
@@ -496,16 +594,22 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     def has_commits_on_disk(self) -> bool:
         """:meth:`has_commits` read from the ref files, without starting git.
 
-        A reftable repository keeps its refs where GitPython cannot read them;
-        only there does this ask git. Unlike :meth:`has_commits`, it does not
-        see what git would refuse, such as a repository of another owner.
+        GitPython reads neither a reftable repository's refs nor SHA-256
+        commit ids; only there does this ask git. Unlike :meth:`has_commits`,
+        it does not see what git would refuse, such as a repository of another
+        owner.
         """
         from git.refs.symbolic import SymbolicReference
 
         try:
             SymbolicReference.dereference_recursive(self._repo, "HEAD")
         except ValueError:
-            if (Path(self._repo.common_dir) / "reftable").is_dir():
+            if (Path(self._repo.common_dir) / "reftable").is_dir() or (
+                self._repo.config_reader("repository").get_value(
+                    "extensions", "objectformat", "sha1"
+                )
+                != "sha1"
+            ):
                 return self.has_commits()
             return False
         # GitPython asserts and indexes its way through a malformed ref file.
@@ -659,6 +763,13 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         except self._gitpy.git_command_error as e:
             raise GitError(f"Failed to read the HEAD commit: {e}") from e
 
+    def is_linked_worktree(self) -> bool:
+        try:
+            common_git_dir = Path(self._repo.common_dir).resolve()
+        except OSError as e:
+            raise GitError(f"Failed to read the repository layout: {e}") from e
+        return Path(self._repo.git_dir).resolve() != common_git_dir
+
     # Derived on first use, not in __init__: reading the repository layout can
     # fail on a linked worktree with a separate git directory, and a caller that
     # only wanted to open the repository must not pay for that.
@@ -726,6 +837,10 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
     def remote_default_branch_ref(self, remote: str = _DEFAULT_REMOTE) -> str | None:
         """The remote-tracking ref for the remote's default branch.
 
+        Fully qualified (``refs/remotes/<remote>/<branch>``): a local branch or
+        tag named ``<remote>/<branch>`` makes the short name ambiguous, and git
+        refuses it as a start point.
+
         None when the remote is absent, or when its HEAD is not recorded
         locally, which is the case for clones made with --single-branch.
         """
@@ -733,13 +848,12 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
             ref = self._repo.git.symbolic_ref("--quiet", f"refs/remotes/{remote}/HEAD")
         except self._gitpy.git_command_error:
             return None
-        prefix = "refs/remotes/"
-        return ref[len(prefix) :] if ref.startswith(prefix) else None
+        return ref if ref.startswith("refs/remotes/") else None
 
     def remote_branch_ref(
         self, branch: str, remote: str = _DEFAULT_REMOTE
     ) -> str | None:
-        """``<remote>/<branch>``, fetched fresh when the remote answers.
+        """``refs/remotes/<remote>/<branch>``, fetched fresh when the remote answers.
 
         A failed fetch falls back to the tip last fetched, as the default
         branch does, so a branch the clone already knew is still continued.
@@ -747,8 +861,8 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         """
         with suppress(GitError):
             self.fetch_branch(remote, branch)
-        ref = f"{remote}/{branch}"
-        return ref if self._has_ref(f"refs/remotes/{ref}") else None
+        ref = f"refs/remotes/{remote}/{branch}"
+        return ref if self._has_ref(ref) else None
 
     def fetch_branch(self, remote: str, branch: str) -> None:
         # Use an explicit destination refspec so callers see the fetched tip
@@ -775,8 +889,7 @@ class GitRepo:  # noqa: PLR0904 - every git operation goes through here
         try:
             _, stderr = proc.communicate(timeout=_FETCH_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired as e:
-            proc.kill()
-            proc.communicate()
+            kill_process_tree(proc, process_group=True)
             raise GitError(
                 f"Timed out fetching {remote}/{branch} after {_FETCH_TIMEOUT_SECONDS}s."
             ) from e

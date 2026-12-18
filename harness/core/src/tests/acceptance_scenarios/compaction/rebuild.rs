@@ -33,7 +33,7 @@ fn a_new_tool_result_stays_out_of_the_summary_request_and_goes_back_after_it() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -120,7 +120,7 @@ fn a_long_request_is_carried_at_a_quarter_of_the_room_and_the_new_tool_result_go
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -201,7 +201,7 @@ fn a_huge_task_message_and_a_new_tool_result_over_the_threshold_both_give_way() 
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -249,7 +249,7 @@ fn new_items_larger_than_the_threshold_come_back_as_a_reduced_view() {
             tool_result.clone(),
             running(turn_id)
                 .dispatch(compaction_call("automatic", 1, 1))
-                .observe_completed_tool_result(&tool_action, &tool_result),
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
         )
         .only_action();
 
@@ -277,6 +277,68 @@ fn new_items_larger_than_the_threshold_come_back_as_a_reduced_view() {
     let resumed_text = Value::from(action_messages(&resumed).to_vec()).to_string();
     assert!(!resumed_text.contains(&tool_output));
     assert!(!resumed_text.contains("\"role\":\"tool\""));
+}
+
+/// *Prepare*: Automatic compaction is enabled with a 20,000-token threshold,
+/// after an earlier exchange.
+/// *Do*: Send a message that alone exceeds the threshold, with its request at
+/// its start, then answer the summary request.
+/// *Assert*: The message is the request the model has to answer, so the
+/// rebuilt history puts it back as the last message, cut in the middle to the
+/// room left, with its start and its end, rather than as a clipped line of a
+/// reduced view. Core warns with `compaction_inputs_reduced`.
+#[test]
+fn a_new_message_larger_than_the_threshold_comes_back_cut_as_the_last_message() {
+    let turn_id = "turn-message-too-large";
+    let mut runtime = SynchronousRuntime::new_with_history(
+        automatic_compaction_config_with_threshold(20_000),
+        vec![
+            Message::user_text("Reply with exactly: Output 1"),
+            assistant_text("Output 1"),
+        ],
+    );
+    let request = format!(
+        "Reply with exactly: Output 2\n{}\nend of the message",
+        "0123456789abcdef".repeat(6_000)
+    );
+    let compaction = runtime
+        .apply(
+            user_message(turn_id, &request, "queue"),
+            running(turn_id)
+                .dispatch(compaction_call("automatic", 0, 1))
+                .observe(turn_started(turn_id, &request)),
+        )
+        .only_action();
+
+    let resumed = runtime
+        .apply(
+            summary_completion(&compaction, "summary"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(context_compacted(turn_id, &compaction, "summary"))
+                .observe(inputs_reduced_with_cuts(turn_id, 2, None, 1)),
+        )
+        .only_action();
+    let messages = action_messages(&resumed);
+    let texts = messages.iter().filter_map(message_text).collect::<Vec<_>>();
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.starts_with(REDUCED_VIEW_HEADER)),
+        "nothing is left for a reduced view: {texts:?}"
+    );
+    let last = messages.last().expect("the rebuilt history has messages");
+    assert_eq!(last["role"], "user");
+    let cut = message_text(last).expect("the last message has text");
+    assert!(cut.starts_with("Reply with exactly: Output 2\n0123456789abcdef"));
+    assert!(cut.ends_with("0123456789abcdef\nend of the message"));
+    assert!(cut.contains(TRUNCATION_MARKER_END));
+    assert!(
+        cut.len() > request.len() / 2,
+        "the cut keeps most of the room: {} of {} bytes",
+        cut.len(),
+        request.len()
+    );
 }
 
 #[test]
@@ -490,4 +552,147 @@ fn automatic_compaction_failure_preserves_canonical_history() {
     assert!(action_messages(&resumed).iter().any(|message| {
         message_text(message).is_some_and(|text| text.contains("request retained after failure"))
     }));
+}
+
+/// *Prepare*: Automatic compaction is enabled with a 20,000-token threshold.
+/// An earlier turn left a large request in history, and a connector has
+/// guidance.
+/// *Do*: Search the connector's tools, read a file whose result crosses the
+/// threshold, return a summary, then search again in the same turn.
+/// *Assert*: Both searches print the connector's guidance: the compaction may
+/// have dropped the first result, so the turn prints it again.
+#[test]
+fn a_compaction_in_the_turn_prints_connector_guidance_again() {
+    let mut config = automatic_compaction_config_with_threshold(20_000);
+    config.capabilities.tool_groups = serde_json::from_value(json!([{
+        "name": "github",
+        "description": "Repositories you can reach: alpha, beta.",
+        "tools": [{
+            "name": "search_issues",
+            "description": "Search GitHub issues",
+            "input_schema": {"type": "object"},
+            "exposure": "programmatic",
+        }],
+    }]))
+    .expect("tool discovery configuration is valid");
+    let mut runtime = SynchronousRuntime::new_with_history(
+        config,
+        vec![
+            Message::user_text(format!(
+                "earlier request {}",
+                "0123456789abcdef".repeat(2_500)
+            )),
+            assistant_text("earlier answer"),
+        ],
+    );
+    let turn_id = "turn-guidance-after-compaction";
+    let request = "find GitHub issues";
+    let search_result = "---\nmode: best_match\nrelevantFunctionCount: 1\nrelatedFunctionCount: 1\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 1\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_issues - 17.5\n\n# Connector Guidance\n\n<connector-guidance>\n  <connector>\n    <name>github</name>\n    <status>connected</status>\n    <guidance>Repositories you can reach: alpha, beta.</guidance>\n  </connector>\n</connector-guidance>";
+    let discovery_finished = |call_id: &str| {
+        json!({
+            "type": "tool_discovery_finished",
+            "turn_id": turn_id,
+            "call_id": call_id,
+            "summary": {
+                "kind": "best_match",
+                "tool_count": 1,
+                "connector_notice_count": 0,
+                "group_namespaces": ["github"],
+            },
+        })
+    };
+    let search_success = json!({
+        "type": "success",
+        "content": [{"type": "text", "text": search_result}],
+    });
+    let first_search = vec![tool_call(
+        "search-before",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+    let read_arguments = json!({"path": "large.txt"});
+    let read = vec![tool_call("large-read", "read_file", read_arguments.clone())];
+    let second_search = vec![tool_call(
+        "search-after",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+
+    let first_agent = runtime
+        .apply(
+            user_message(turn_id, request, "queue"),
+            running(turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(turn_id, request)),
+        )
+        .only_action();
+    let second_agent = runtime
+        .apply(
+            tool_call_completion(action_id(&first_agent), first_search.clone()),
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &first_agent,
+                    &first_search,
+                ))
+                .observe(core_tool_execution_started(turn_id, "search-before"))
+                .observe(discovery_finished("search-before"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-before",
+                    search_success.clone(),
+                )),
+        )
+        .only_action();
+    let tool_action = runtime
+        .complete_with_tool_calls(
+            turn_id,
+            &second_agent,
+            &read,
+            [runtime_tool("file_system.read_file", read_arguments)],
+        )
+        .only_action();
+    let tool_output = format!("large file contents {}", "0123456789abcdef".repeat(2_500));
+    let tool_result = file_read_success(&tool_action, &tool_output);
+    let compaction = runtime
+        .apply(
+            tool_result.clone(),
+            running(turn_id)
+                .dispatch(compaction_call("automatic", 2, 1))
+                .observe_completed_tool_result(&tool_action, &tool_result, 1),
+        )
+        .only_action();
+    let third_agent = runtime
+        .apply(
+            summary_completion(&compaction, "issues searched, file read"),
+            running(turn_id)
+                .dispatch(llm_call(2))
+                .observe(context_compacted(
+                    turn_id,
+                    &compaction,
+                    "issues searched, file read",
+                )),
+        )
+        .only_action();
+    let fourth_agent = runtime
+        .apply(
+            tool_call_completion(action_id(&third_agent), second_search.clone()),
+            running(turn_id)
+                .dispatch(llm_call(3))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &third_agent,
+                    &second_search,
+                ))
+                .observe(core_tool_execution_started(turn_id, "search-after"))
+                .observe(discovery_finished("search-after"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-after",
+                    search_success,
+                )),
+        )
+        .only_action();
+    runtime.finish_turn_with_text(turn_id, &fourth_agent, "issues found");
 }

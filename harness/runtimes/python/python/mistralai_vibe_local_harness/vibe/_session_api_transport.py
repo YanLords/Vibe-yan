@@ -10,11 +10,12 @@ The transport serves the procedures that act on one open session. Creating,
 forking, clearing, cancelling and deleting sessions belong to the Host and are
 refused with ``UnsupportedSessionProcedureError``.
 
-Context messages differ from the Session API's description in two ways. This
-Runtime carries a message or context messages, not both: ``message/send`` and
-``turn/steer`` with both are refused with ``UnsupportedSessionProcedureError``.
-And public history shows no entry for context sent alone, even for a Turn it
-starts.
+Context messages differ from the Session API's description in two ways. Public
+history shows no entry for context sent alone, even for a Turn it starts. And a
+``turn/steer`` refused as stale after its context reached the Runtime leaves
+that context for the next Turn: a client that sends the message again with
+``turn/start`` gives it the steer's message entry ID (or, for a steer with
+none, its idempotency key), or the model reads the context twice.
 
 ``LocalSessionApiHost`` serves the Host procedures the local Host performs for
 any Session it stores, open or not: ``app_server/catalog/delete``.
@@ -23,7 +24,8 @@ any Session it stores, open or not: ``app_server/catalog/delete``.
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
+from functools import partial
 import hashlib
 import json
 import logging
@@ -64,6 +66,10 @@ from mistralai_vibe_local_harness.session_api.app_server.session.models import (
     TurnState,
 )
 from mistralai_vibe_local_harness.session_api.app_server.session.procedures import (
+    BackgroundProcessOutputChunk,
+    BackgroundProcessOutputParams,
+    BackgroundProcessStopParams,
+    BackgroundProcessStopResponse,
     CallbackResultParams,
     CallbackResultResponse,
     CallbacksTreeParams,
@@ -105,6 +111,9 @@ from mistralai_vibe_local_harness.session_api.app_server.session.transport impor
     SessionConfigRejectedError as ApiSessionConfigRejectedError,
 )
 from mistralai_vibe_local_harness.session_protocol import (
+    BackgroundProcessOutputRead,
+    BackgroundProcessOutputResult,
+    BackgroundProcessStopResult,
     JsonObject,
     PublicSessionState,
     SessionReadParams as RuntimeReadParams,
@@ -152,6 +161,12 @@ from mistralai_vibe_local_harness.vibe._session_api_extensions import (
     VibeExtensionProducer,
     VibeSessionReadParams,
     VibeSessionReadResponse,
+)
+from mistralai_vibe_local_harness.vibe._session_api_processes import (
+    OUTPUT_PROCEDURE,
+    STOP_PROCESS_PROCEDURE,
+    output_chunks,
+    stop_process,
 )
 from mistralai_vibe_local_harness.vibe._session_api_state import (
     SessionApiStateError,
@@ -219,6 +234,14 @@ class RuntimeSession(Protocol):
 
     async def compact(self, params: object) -> object: ...
 
+    async def stop_background_process(
+        self, process_id: str
+    ) -> BackgroundProcessStopResult: ...
+
+    async def read_background_process_output(
+        self, request: BackgroundProcessOutputRead
+    ) -> BackgroundProcessOutputResult: ...
+
     async def read_plugin_info(self) -> Any: ...
 
     @property
@@ -264,6 +287,15 @@ class ChildSessions(Protocol):
         self, root_session_id: str, child_session_id: str
     ) -> RuntimeSession | None: ...
 
+    async def read_child_background_process_output(
+        self,
+        root_session_id: str,
+        child_session_id: str,
+        request: BackgroundProcessOutputRead,
+    ) -> BackgroundProcessOutputResult:
+        """Also serves a subagent that is not loaded, from its store."""
+        ...
+
 
 _CHILD_PROCEDURES = frozenset({
     "app_server/session/read",
@@ -274,6 +306,7 @@ _CHILD_PROCEDURES = frozenset({
     "app_server/session/callback/result",
     "app_server/session/config/read",
     "app_server/session/plugin/info",
+    STOP_PROCESS_PROCEDURE,
 })
 """What a client may ask of a subagent's Session: read it, interrupt its Turn
 and answer its callbacks. Starting, steering or messaging it belongs to its
@@ -495,6 +528,22 @@ class LocalSessionApiTransport:
         async for batch in self._log.follow_appends(params.after_event_id):
             yield batch
 
+    def read_background_process_output(
+        self, params: BackgroundProcessOutputParams
+    ) -> AsyncIterator[BackgroundProcessOutputChunk]:
+        read = (
+            self._session.read_background_process_output
+            if params.session_id == self.session_id
+            else partial(
+                self._subagents_serving(
+                    params.session_id, OUTPUT_PROCEDURE
+                ).read_child_background_process_output,
+                self.root_session_id,
+                params.session_id,
+            )
+        )
+        return output_chunks(read, params)
+
     async def read_with_extensions(
         self, params: SessionReadParams
     ) -> tuple[SessionReadResponse, VibeSessionReadResponse]:
@@ -523,6 +572,7 @@ class LocalSessionApiTransport:
             "app_server/session/plugin/info": self._plugin_info,
             _CONFIG_READ_PROCEDURE: self._read_config,
             _CONFIG_WRITE_PROCEDURE: self._write_config,
+            STOP_PROCESS_PROCEDURE: self._stop_process,
         }
 
     async def _read_config(self, _params: ConfigReadParams) -> ConfigReadResponse:
@@ -635,9 +685,6 @@ class LocalSessionApiTransport:
     async def _send_message(self, params: MessageSendParams) -> MessageSendResponse:
         if params.message is None:
             return await self._send_context(params)
-        _refuse_message_with_context(
-            "app_server/session/message/send", params.context_messages
-        )
         cached = _lookup_receipt(self.view, params.idempotency_key)
         if cached is not None:
             return MessageSendResponse.model_validate(cached)
@@ -656,6 +703,11 @@ class LocalSessionApiTransport:
             if start_saved
             else await self._steer_running_turn(params, params.message, entry_id)
         )
+        # TODO: one order still fails. A steer is saved under this key, the
+        # process stops before the send receipt is saved, and the Turn ends; the
+        # retry then starts a Turn under the same key, which Core refuses with
+        # HarnessCommandConflictError. A settled receipt drops its params, so the
+        # fix needs the steer receipt's response to carry the Turn ID.
         if turn_id is None:
             try:
                 started = await self._start_turn(
@@ -664,6 +716,7 @@ class LocalSessionApiTransport:
                         session_id=params.session_id,
                         message_entry_id=entry_id,
                         message=params.message,
+                        context_messages=params.context_messages,
                     )
                 )
             except HarnessTurnConflictError as exc:
@@ -698,12 +751,10 @@ class LocalSessionApiTransport:
                 started = await self._start_runtime_turn(
                     params.idempotency_key,
                     fingerprint,
-                    _RuntimeMessage.of(
+                    _RuntimeMessage.context_alone(
                         params.session_id,
-                        _context_blocks(params.context_messages),
+                        params.context_messages,
                         idempotency_key=params.idempotency_key,
-                        message_entry_id=None,
-                        as_context=True,
                     ),
                 )
             except HarnessTurnConflictError as exc:
@@ -775,6 +826,7 @@ class LocalSessionApiTransport:
                     expected_turn_id=running,
                     message_entry_id=entry_id,
                     message=message,
+                    context_messages=params.context_messages,
                 )
             )
         except SessionTurnConflictError:
@@ -788,6 +840,7 @@ class LocalSessionApiTransport:
             _RuntimeMessage.of(
                 params.session_id,
                 params.message,
+                params.context_messages,
                 idempotency_key=params.idempotency_key,
                 message_entry_id=params.message_entry_id,
             ),
@@ -837,31 +890,27 @@ class LocalSessionApiTransport:
     ) -> TurnSteerResponse:
         """Steer ``expected_turn_id`` with a message, or give it context alone.
 
-        A ``turn/steer`` of context alone never starts or extends a Turn: the
+        The model reads a message's context right before the message. A
+        ``turn/steer`` of context alone never starts or extends a Turn: the
         running Turn's model reads it, or it waits for the next Turn's start
         when that Turn does not run. ``extends_turn`` is for a ``message/send``
         of context alone, which steers (extends) the running Turn instead.
         """
-        if params.message is not None:
-            _refuse_message_with_context(
-                "app_server/session/turn/steer", params.context_messages
-            )
         message = (
             _RuntimeMessage.of(
                 params.session_id,
                 params.message,
+                params.context_messages,
                 idempotency_key=params.idempotency_key,
                 message_entry_id=params.message_entry_id,
                 expected_turn_id=params.expected_turn_id,
             )
             if params.message is not None
-            else _RuntimeMessage.of(
+            else _RuntimeMessage.context_alone(
                 params.session_id,
-                _context_blocks(params.context_messages),
+                params.context_messages,
                 idempotency_key=params.idempotency_key,
-                message_entry_id=None,
                 expected_turn_id=params.expected_turn_id,
-                as_context=True,
                 extends_turn=extends_turn,
             )
         )
@@ -939,6 +988,13 @@ class LocalSessionApiTransport:
             state=self.view.session_state(state),
             last_event_id=last_event_id,
             summary=result.response["summary"],
+        )
+
+    async def _stop_process(
+        self, params: BackgroundProcessStopParams
+    ) -> BackgroundProcessStopResponse:
+        return await stop_process(
+            self._session.stop_background_process, self._settled_state, params
         )
 
     async def _plugin_info(self, _params: PluginInfoParams) -> PluginInfoResponse:
@@ -1462,18 +1518,6 @@ class _RuntimeResourceBlock:
     type: str = "resource"
 
 
-def _refuse_message_with_context(
-    method: str, context_messages: list[ContextMessage]
-) -> None:
-    """Refuse a message sent with context: this Runtime cannot carry both at once."""
-    if context_messages:
-        raise UnsupportedSessionProcedureError(
-            method=method,
-            backend=_BACKEND,
-            reason="this Runtime takes a message or context messages, not both",
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class _RuntimeMessage:
     """Turn input in the shape the Runtime session's command methods read."""
@@ -1485,6 +1529,8 @@ class _RuntimeMessage:
     expected_turn_id: str | None = None
     user_display_content: None = None
     injected: bool = False
+    # The context sent with the message, each context message's blocks as sent.
+    context: list[list[object]] = field(default_factory=list)
     # ``message`` is model-only context, not a user message.
     as_context: bool = False
     # Context sent alone with ``message/send``: it steers (extends) the running
@@ -1497,12 +1543,11 @@ class _RuntimeMessage:
         cls,
         session_id: str,
         message: list[ContentBlock],
+        context_messages: Sequence[ContextMessage] = (),
         *,
         idempotency_key: str | None,
         message_entry_id: str | None,
         expected_turn_id: str | None = None,
-        as_context: bool = False,
-        extends_turn: bool = False,
     ) -> "_RuntimeMessage":
         return cls(
             session_id=session_id,
@@ -1510,12 +1555,43 @@ class _RuntimeMessage:
             idempotency_key=idempotency_key,
             client_user_message_id=message_entry_id,
             expected_turn_id=expected_turn_id,
-            as_context=as_context,
+            context=_runtime_context(context_messages),
+        )
+
+    @classmethod
+    def context_alone(
+        cls,
+        session_id: str,
+        context_messages: Sequence[ContextMessage],
+        *,
+        idempotency_key: str | None,
+        expected_turn_id: str | None = None,
+        extends_turn: bool = False,
+    ) -> "_RuntimeMessage":
+        """Context sent with no message: one Core context message of all their blocks.
+
+        ``context`` keeps each context message's blocks apart, so the model reads each in
+        its own `<Context>` block; ``message`` holds them all, as the params save them.
+        """
+        context = _runtime_context(context_messages)
+        return cls(
+            session_id=session_id,
+            message=[block for blocks in context for block in blocks],
+            idempotency_key=idempotency_key,
+            client_user_message_id=None,
+            expected_turn_id=expected_turn_id,
+            context=context,
+            as_context=True,
             extends_turn=extends_turn,
         )
 
     def model_dump(self, **_kwargs: object) -> dict[str, JsonValue]:
-        """The params the Runtime saves with its command receipt."""
+        """The params the Runtime saves with its command receipt.
+
+        They leave out the context sent with a message, which its own commands
+        save: a Turn command that a build dropping the context saved still
+        matches its retry. Context sent alone is the ``message`` they save.
+        """
         return {
             "sessionId": self.session_id,
             "idempotencyKey": self.idempotency_key,
@@ -1619,8 +1695,11 @@ def published_runtime_state(value: dict[str, Any]) -> PublicSessionState:
     )
 
 
-def _context_blocks(context_messages: list[ContextMessage]) -> list[ContentBlock]:
-    return [block for item in context_messages for block in item.content]
+def _runtime_context(context_messages: Sequence[ContextMessage]) -> list[list[object]]:
+    return [
+        [_runtime_block(block) for block in context.content]
+        for context in context_messages
+    ]
 
 
 def _context_fingerprint(context_messages: list[ContextMessage]) -> str:

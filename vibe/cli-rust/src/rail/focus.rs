@@ -19,6 +19,8 @@ pub fn enter(app: &mut App) -> bool {
     }
     crate::completion_manager::dismiss(app);
     crate::selection::blur_composer(app);
+    // The /btw box gives the keyboard back too; Enter on it in the mode takes it again.
+    crate::side_question::blur(app);
     // One telemetry entry per stay in the mode.
     if !reentering {
         let landed_on = match (conversation, chrome) {
@@ -41,6 +43,19 @@ pub fn enter(app: &mut App) -> bool {
         crate::session_nav::enter(app);
     }
     true
+}
+
+/// Navigation mode set over an approval or a question: Esc and Ctrl+C come back to it.
+pub fn over_answer(app: &App) -> bool {
+    app.focus() == crate::focus::Focus::Rail && (app.approval.open || app.question_app.open)
+}
+
+/// A picker navigation mode opened over the approval or question it set aside; the loop list, which `leave_box` hands to the rail, is not one.
+pub fn picker_over_answer(app: &App) -> bool {
+    app.rail.above_answer
+        && (app.approval.open || app.question_app.open)
+        && app.picker_focused()
+        && app.focus() != crate::focus::Focus::Loops
 }
 
 /// Hand the keyboard back to the prompt; the jump letters go with the focus.

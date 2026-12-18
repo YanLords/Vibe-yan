@@ -124,7 +124,7 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
                 direct_result.clone(),
                 running(&turn_id)
                     .dispatch(llm_call(1))
-                    .observe_completed_tool_result(&direct_action, &direct_result),
+                    .observe_completed_tool_result(&direct_action, &direct_result, 0),
             )
             .only_action();
         let source = format!(
@@ -147,7 +147,7 @@ fn command_environments_change_model_tools_without_changing_the_runtime_route() 
                 program_result.clone(),
                 running(&turn_id)
                     .dispatch(llm_call(2))
-                    .observe_tool_result(&program_action, &program_result)
+                    .observe_tool_result(&program_action, &program_result, 0)
                     .observe_tool_execution_finished("program-command", outer_program_result),
             )
             .only_action();
@@ -464,7 +464,7 @@ fn restoring_with_commands_disabled_accepts_an_existing_command_result() {
             command_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&command_action, &command_result),
+                .observe_completed_tool_result(&command_action, &command_result, 0),
         )
         .only_action();
 
@@ -783,6 +783,201 @@ fn tool_discovery_reports_the_returned_count_when_matches_exceed_the_limit() {
 }
 
 ///
+/// *Prepare*: A session exposes one connector with guidance and two tools.
+/// *Do*: In one Turn, search twice in one reply, search again in the next reply, restart from the
+/// checkpoint, and search once more; then search in the next Turn.
+/// *Assert*: The Turn's first result prints the guidance and its later results leave it out, also
+/// after the restart; the next Turn's first result prints it again.
+///
+#[test]
+fn connector_guidance_is_printed_once_per_turn() {
+    // Prepare
+    let turn_id = "turn-guidance-once";
+    let next_turn_id = "turn-guidance-next";
+    let mut harness_config = config();
+    harness_config.capabilities.tool_groups = serde_json::from_value(json!([{
+        "name": "github",
+        "description": "Repositories you can reach: alpha, beta.",
+        "tools": [
+            {
+                "name": "search_issues",
+                "description": "Search GitHub issues",
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic",
+            },
+            {
+                "name": "search_pull_requests",
+                "description": "Search GitHub pull requests",
+                "input_schema": {"type": "object"},
+                "exposure": "programmatic",
+            },
+        ],
+    }]))
+    .expect("tool discovery configuration is valid");
+    let issues_with_guidance = "---\nmode: best_match\nrelevantFunctionCount: 2\nrelatedFunctionCount: 2\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 1\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_issues - 16.0\n2. github.search_pull_requests - 6.9\n\n# Connector Guidance\n\n<connector-guidance>\n  <connector>\n    <name>github</name>\n    <status>connected</status>\n    <guidance>Repositories you can reach: alpha, beta.</guidance>\n  </connector>\n</connector-guidance>";
+    let pull_requests_without_guidance = "---\nmode: best_match\nrelevantFunctionCount: 2\nrelatedFunctionCount: 2\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 0\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_pull_requests - 25.0\n2. github.search_issues - 6.9";
+    let issues_without_guidance = "---\nmode: best_match\nrelevantFunctionCount: 2\nrelatedFunctionCount: 2\nrelatedConnectorCount: 1\nrelevantConnectorNoticeCount: 0\n---\n\n# Best Matching Tool Candidates\n\n1. github.search_issues - 16.0\n2. github.search_pull_requests - 6.9";
+    let discovery_finished = |turn_id: &str, call_id: &str| {
+        json!({
+            "type": "tool_discovery_finished",
+            "turn_id": turn_id,
+            "call_id": call_id,
+            "summary": {
+                "kind": "best_match",
+                "tool_count": 2,
+                "connector_notice_count": 0,
+                "group_namespaces": ["github"],
+            },
+        })
+    };
+    let text_result = |text: &str| {
+        json!({
+            "type": "success",
+            "content": [{"type": "text", "text": text}],
+        })
+    };
+    let mut runtime = SynchronousRuntime::new(harness_config.clone());
+    let first_completion = runtime.start_turn(turn_id, "find GitHub work");
+    let parallel_searches = vec![
+        tool_call(
+            "search-issues",
+            "search_tool_functions",
+            json!({"query": "search issues"}),
+        ),
+        tool_call(
+            "search-pull-requests",
+            "search_tool_functions",
+            json!({"query": "search pull requests"}),
+        ),
+    ];
+    let later_search = vec![tool_call(
+        "search-issues-again",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+    let search_after_restart = vec![tool_call(
+        "search-issues-after-restart",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+    let next_turn_search = vec![tool_call(
+        "search-issues-next-turn",
+        "search_tool_functions",
+        json!({"query": "search issues"}),
+    )];
+
+    // Do
+    let second_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&first_completion), parallel_searches.clone()),
+            running(turn_id)
+                .dispatch(llm_call(1))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &first_completion,
+                    &parallel_searches,
+                ))
+                .observe(core_tool_execution_started(turn_id, "search-issues"))
+                .observe(core_tool_execution_started(turn_id, "search-pull-requests"))
+                .observe(discovery_finished(turn_id, "search-issues"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-issues",
+                    text_result(issues_with_guidance),
+                ))
+                .observe(discovery_finished(turn_id, "search-pull-requests"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-pull-requests",
+                    text_result(pull_requests_without_guidance),
+                )),
+        )
+        .only_action();
+    let third_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&second_completion), later_search.clone()),
+            running(turn_id)
+                .dispatch(llm_call(2))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &second_completion,
+                    &later_search,
+                ))
+                .observe(core_tool_execution_started(turn_id, "search-issues-again"))
+                .observe(discovery_finished(turn_id, "search-issues-again"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-issues-again",
+                    text_result(issues_without_guidance),
+                )),
+        )
+        .only_action();
+    runtime.restart_from_checkpoint_with_config(harness_config.clone());
+    let fourth_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&third_completion), search_after_restart.clone()),
+            running(turn_id)
+                .dispatch(llm_call(3))
+                .observe(assistant_tool_calls_committed(
+                    turn_id,
+                    &third_completion,
+                    &search_after_restart,
+                ))
+                .observe(core_tool_execution_started(
+                    turn_id,
+                    "search-issues-after-restart",
+                ))
+                .observe(discovery_finished(turn_id, "search-issues-after-restart"))
+                .observe(tool_execution_finished(
+                    turn_id,
+                    "search-issues-after-restart",
+                    text_result(issues_without_guidance),
+                )),
+        )
+        .only_action();
+    runtime.finish_turn_with_text(turn_id, &fourth_completion, "GitHub work found");
+    let next_turn_completion = runtime
+        .apply(
+            user_message(next_turn_id, "find more GitHub work", "queue"),
+            running(next_turn_id)
+                .dispatch(llm_call(0))
+                .observe(turn_started(next_turn_id, "find more GitHub work")),
+        )
+        .only_action();
+    let next_turn_second_completion = runtime
+        .apply(
+            tool_call_completion(action_id(&next_turn_completion), next_turn_search.clone()),
+            running(next_turn_id)
+                .dispatch(llm_call(1))
+                .observe(assistant_tool_calls_committed(
+                    next_turn_id,
+                    &next_turn_completion,
+                    &next_turn_search,
+                ))
+                .observe(core_tool_execution_started(
+                    next_turn_id,
+                    "search-issues-next-turn",
+                ))
+                .observe(discovery_finished(next_turn_id, "search-issues-next-turn"))
+                .observe(tool_execution_finished(
+                    next_turn_id,
+                    "search-issues-next-turn",
+                    text_result(issues_with_guidance),
+                )),
+        )
+        .only_action();
+    runtime.finish_turn_with_text(
+        next_turn_id,
+        &next_turn_second_completion,
+        "more GitHub work found",
+    );
+
+    // Assert
+    assert_eq!(fourth_completion["iteration"], 3);
+    assert_eq!(next_turn_second_completion["iteration"], 1);
+}
+
+///
 /// *Prepare*: A Runtime owns one pending completion and then loses both model-input caches.
 /// *Do*: Request a full model-input resynchronization and complete the refreshed Action.
 /// *Assert*: Core refreshes the same Action with complete replacement payloads and does not change the turn.
@@ -874,14 +1069,14 @@ fn three_programmatic_tool_calls_resume_the_model_and_complete_the_turn() {
         running(turn_id)
             .keep(&second_tool)
             .keep(&third_tool)
-            .observe_tool_result(&first_tool, &first_result),
+            .observe_tool_result(&first_tool, &first_result, 1),
     );
     let second_result = file_read_success(&second_tool, "second");
     runtime.apply(
         second_result.clone(),
         running(turn_id)
             .keep(&third_tool)
-            .observe_tool_result(&second_tool, &second_result),
+            .observe_tool_result(&second_tool, &second_result, 2),
     );
     let third_result = file_read_success(&third_tool, "third");
     let outer_result = run_typescript_success(json!({
@@ -894,7 +1089,7 @@ fn three_programmatic_tool_calls_resume_the_model_and_complete_the_turn() {
             third_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&third_tool, &third_result)
+                .observe_tool_result(&third_tool, &third_result, 3)
                 .observe_tool_execution_finished("program-three-reads", outer_result),
         )
         .only_action();
@@ -978,7 +1173,7 @@ fn programs_read_embedded_resources_next_to_text() {
             read_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&read, &read_result)
+                .observe_tool_result(&read, &read_result, 1)
                 .observe_tool_execution_finished(
                     call_id,
                     json!({
@@ -1163,7 +1358,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
         race_first_result.clone(),
         running(turn_id)
             .keep(&race_second)
-            .observe_tool_result(&race_first, &race_first_result),
+            .observe_tool_result(&race_first, &race_first_result, 1),
     );
 
     let race_second_result = file_read_success(&race_second, "race second");
@@ -1179,7 +1374,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
                     "file_system.read_file",
                     json!({"path": "any-second.txt"}),
                 ))
-                .observe_tool_result(&race_second, &race_second_result),
+                .observe_tool_result(&race_second, &race_second_result, 2),
         )
         .actions();
     let [any_first, any_second]: [Value; 2] = any_actions
@@ -1191,7 +1386,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
         any_first_result.clone(),
         running(turn_id)
             .keep(&any_second)
-            .observe_tool_result(&any_first, &any_first_result),
+            .observe_tool_result(&any_first, &any_first_result, 1),
     );
 
     let any_second_result = file_read_success(&any_second, "any second");
@@ -1204,7 +1399,7 @@ fn promise_selection_waits_for_each_pending_programmatic_batch() {
             any_second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&any_second, &any_second_result)
+                .observe_tool_result(&any_second, &any_second_result, 2)
                 .observe_tool_execution_finished(call_id, outer_result),
         )
         .only_action();
@@ -1315,7 +1510,7 @@ fn completed_programmatic_sibling_is_observed_before_another_sibling_resumes() {
             callback_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_tool_result(&callback_action, &callback_result)
+                .observe_tool_result(&callback_action, &callback_result, 0)
                 .observe_tool_execution_finished(
                     pending_call_id,
                     run_typescript_success(json!({
@@ -1367,7 +1562,7 @@ fn multiple_completion_and_tool_rounds_complete_one_turn() {
         first_result.clone(),
         running(turn_id)
             .keep(&second_tool)
-            .observe_completed_tool_result(&first_tool, &first_result),
+            .observe_completed_tool_result(&first_tool, &first_result, 1),
     );
     let second_result = text_tool_success(&second_tool, "second contents");
     let second_completion = runtime
@@ -1375,7 +1570,7 @@ fn multiple_completion_and_tool_rounds_complete_one_turn() {
             second_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(1))
-                .observe_completed_tool_result(&second_tool, &second_result),
+                .observe_completed_tool_result(&second_tool, &second_result, 2),
         )
         .only_action();
     runtime.assert_last_model_message_update(
@@ -1409,7 +1604,7 @@ fn multiple_completion_and_tool_rounds_complete_one_turn() {
             third_result.clone(),
             running(turn_id)
                 .dispatch(llm_call(2))
-                .observe_completed_tool_result(&third_tool, &third_result),
+                .observe_completed_tool_result(&third_tool, &third_result, 1),
         )
         .only_action();
     runtime.assert_last_model_message_update(

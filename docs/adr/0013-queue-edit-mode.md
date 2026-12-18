@@ -12,16 +12,23 @@ In selection mode:
 - Up and Down move between queued prompts.
 - Backspace or Ctrl+C removes the selected prompt through
   `session/turn/queue/remove`.
-- Enter loads the selected prompt into the input for editing.
+- Enter loads the selected prompt into the input for editing and acquires a
+  server-side edit hold via `session/turn/queue/edit/start`, preventing the
+  server from promoting or wait-steering the item while the user edits it.
 - Escape exits queue mode and restores the original draft.
 
-Submitting an edit calls `session/turn/queue/replace`. The server
-keeps the prompt's queue ID and FIFO position. Saving the edit also
+Submitting an edit calls `session/turn/queue/edit/save` when an edit hold is
+active (falling back to `session/turn/queue/replace` when the backend does not
+support edit holds or the item had no server id yet). The server keeps the
+prompt's queue ID and FIFO position, releases the hold, and drains the queue if
+the previous turn already finished. Saving the edit also
 exits queue selection mode entirely: the highlight, edit state, and
 consumed-edit state are cleared and the pre-queue draft is restored,
 so the normal bindings resume — a later empty Enter steers the running
-turn and Escape interrupts it. Escape while editing still discards
-the edit and returns to selection with its controls hint. Shell
+turn and Escape interrupts it. Escape while editing discards
+the edit, releases the hold via `session/turn/queue/edit/cancel`, and returns
+to selection with its controls hint. Switching sessions abandons any active
+hold via `session/turn/queue/edit/abandon`. Shell
 commands and slash commands are never present because the app-server
 queue accepts user turns only.
 
@@ -88,6 +95,31 @@ the next authoritative session snapshot resolves whether the message entered
 history, remained queued, or started through normal promotion. The client never
 re-enqueues an uncertain request.
 
+## Server-owned queue and busy state
+
+Every `turn/queueUpdated` and session snapshot is authoritative: a prompt the
+server no longer holds leaves the local queue and the transcript. The one
+exception is the head a `turn/queueUpdated` takes off an unpaused queue to
+start it while no turn runs: it stays shown until `turn/started` or
+`turn/completed` names it, and any other turn start means it was removed. A
+snapshot is the whole picture, so it never leaves a prompt being promoted: its
+`turns[].queueItemId` tells a prompt that ran during a disconnect from a
+removed one, and both leave the queue.
+
+Resuming a held queue shows the loader at once, since the server starts its
+head next; a refused `session/turn/queue/resume` holds the queue again and
+says why.
+
+The loader runs while a turn runs or while the server will start a queued
+prompt on its own: one is being promoted, or the sent head waits on no pause,
+edit hold, or interrupt. A completed turn followed by a queued one therefore
+never flickers idle, and its completion notice waits until the client lands
+idle.
+
+Escape before the server started the work interrupts exactly that work's
+turn, named by its queue item ID (or `/retry`'s pending start), whenever it
+starts; another turn starting settles the interrupt without touching it.
+
 ## State ownership
 
 `QueueController` (`vibe/cli-rust/src/message_queue.rs`) owns the queued
@@ -146,6 +178,8 @@ persistent input history with temporary app-server queue entries.
 - Re-prepare edited prompts so file mentions and images match the new text.
 - Resolve edits and removals by transcript entry ID immediately before sending
   the app-server request.
+- Apply every queue snapshot as authoritative; derive busy and idle from the
+  server's turns and queue, never from a timer or a guess.
 - Keep queued entries pinned until the matching steering history entry arrives;
   do not infer steering from assistant output or subagent completion.
 - Reconcile an uncertain queued-steer request from the session snapshot; never

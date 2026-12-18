@@ -2,13 +2,13 @@
 
 use std::sync::Arc;
 
-use crate::app::{App, Severity, Status};
+use crate::app::{App, Severity};
 use serde_json::Value;
 
 use crate::server::{Client, ImageAttachment};
 use crate::transcript::local;
 
-use super::{drop_item, replacement, requests};
+use super::{drop_item, replacement, requests, Cancel};
 
 pub enum ReplacementOutcome {
     Replaced,
@@ -43,6 +43,18 @@ pub enum QueueEvent {
         queue_item_id: String,
         accepted: Option<bool>,
     },
+    EditStarted {
+        edit_id: String,
+        accepted: bool,
+    },
+    EditCancelled {
+        edit_id: String,
+    },
+    /// `session/turn/queue/resume` answered; a refused resume leaves the queue held.
+    Resumed {
+        session_id: String,
+        error: Option<String>,
+    },
 }
 
 /// Returns the session for a deferred feedback check when a late enqueue answer
@@ -65,26 +77,30 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             }
             app.queue.items[index].prompt.images = images.clone();
             app.queue.items[index].mentions = mentions;
+            super::busy::rekey_cancel(app, &message_id, &queue_item_id);
             if app.queue.items[index].sent {
                 let text = app.queue.items[index].prompt.text.clone();
                 local::set_prompt(&mut app.view.transcript, &message_id, &text, &images);
             }
             if app.queue.take_started(&queue_item_id) {
                 consume_group(app, client, &server_message_id, &[]);
-                settle_completion(app);
+                super::busy::follow(app);
                 return Some(session_id);
             }
-            if app
-                .queue
-                .items
-                .iter()
-                .filter(|item| item.server_message_id == server_message_id)
-                .any(|item| !item.sent)
+            super::edit_hold::start_if_editing(app, client, &server_message_id);
+            if !super::edit_hold::holds_group(app, &server_message_id)
+                && app
+                    .queue
+                    .items
+                    .iter()
+                    .filter(|item| item.server_message_id == server_message_id)
+                    .any(|item| !item.sent)
             {
                 replacement::replace_group(app, client, &server_message_id);
             }
         }
         QueueEvent::Rejected { message_id, error } => {
+            super::edit_hold::clear_for_group(app, &message_id);
             let head = app
                 .queue
                 .items
@@ -102,15 +118,9 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             if let Some(error) = error {
                 local::add_command_error(&mut app.view.transcript, &message_id, &error);
             }
-            if app.session.active_turn_id.is_none() && (head || app.queue.is_empty()) {
-                // The interrupted turn will never start; later prompts were queued after it.
-                if app.queue.interrupt_on_start.take().is_some() {
-                    crate::rewind::give_up_take_back(app);
-                    crate::commands::retry::drop_pending_interrupt(app);
-                }
-            }
-            if app.queue.is_empty() && app.session.active_turn_id.is_none() {
-                app.set_status(Status::Ready);
+            // The interrupted prompt will never start.
+            if head && matches!(app.queue.cancelled, Some(Cancel::Prompt(_))) {
+                super::busy::give_up_cancel(app);
             }
         }
         QueueEvent::GroupReplaced {
@@ -177,28 +187,24 @@ pub fn apply_event(app: &mut App, client: &Arc<Client>, event: QueueEvent) -> Op
             queue_item_id,
             accepted,
         } => super::steering::settled(app, client, &queue_item_id, accepted),
+        QueueEvent::EditStarted { edit_id, accepted } => {
+            super::edit_hold::started(app, client, &edit_id, accepted);
+        }
+        QueueEvent::EditCancelled { edit_id } => {
+            super::edit_hold::cancelled(app, client, &edit_id);
+        }
+        QueueEvent::Resumed {
+            session_id,
+            error: Some(error),
+        } if app.session.session_id.as_deref() == Some(session_id.as_str()) => {
+            app.queue.paused = true;
+            let message = format!("Failed to resume the queue: {error}");
+            crate::notices::inline(app, Severity::Error, &message);
+        }
+        QueueEvent::Resumed { .. } => {}
     }
-    settle_completion(app);
+    super::busy::follow(app);
     None
-}
-
-pub(super) fn settle_completion(app: &mut App) {
-    let Some((queue_item_id, _)) = &app.session.deferred_completion else {
-        return;
-    };
-    if app.queue.promotion_pending(queue_item_id) {
-        return;
-    }
-    let (_, context) = app.session.deferred_completion.take().unwrap();
-    if !app.queue.is_empty() || !matches!(app.session.status, Status::Ready) {
-        return;
-    }
-    if app.approval.open || app.question_app.open {
-        app.terminal_notifier
-            .remember_completion(context.program_state());
-    } else {
-        app.terminal_notifier.notify(context, crate::clock::now());
-    }
 }
 
 fn show_replacement_error(app: &mut App, reason: Option<&str>) {
@@ -216,6 +222,7 @@ pub(super) fn consume_group(
     server_message_id: &str,
     delivered: &[String],
 ) {
+    super::edit_hold::clear_for_group(app, server_message_id);
     app.queue.remember_consumed(server_message_id.to_owned());
     let mut delivered = delivered.to_vec();
     for item in app
@@ -252,6 +259,7 @@ pub(super) fn consume_group(
 /// turn, so only their queued styling clears and their mentions are
 /// reported. Unsent ones are left to the replace that owns them.
 pub(super) fn retire_group(app: &mut App, server_message_id: &str) {
+    super::edit_hold::clear_for_group(app, server_message_id);
     let mut message_ids = Vec::new();
     while let Some(index) = app
         .queue

@@ -27,18 +27,20 @@ from vibe.app_server._missing_model_warnings import MissingModelWarnings
 from vibe.app_server._model_catalog_service import ModelCatalogService
 from vibe.app_server._open_sessions import OpenSessions
 from vibe.app_server._org_config_service import OrgConfigService
+from vibe.app_server._otel import ProcessOtel
 from vibe.app_server._platform_credential_lenders import PlatformCredentialLenders
 from vibe.app_server._process_services import ProcessServices, StartupTiming
 from vibe.app_server._scheduled_loop_registry import ScheduledLoopRegistry
 from vibe.app_server._session_config_cache import SessionConfigCache
 from vibe.app_server._session_lease_poll import SharedSessionLeases
 from vibe.app_server._session_states import SessionStatesWatch
+from vibe.app_server._settled_callbacks import SettledCallbacksStore
 from vibe.app_server._skill_shadows import ShadowWarnings
 from vibe.app_server._skill_store_cleanup import SkillStoreCleanup
 from vibe.app_server._skill_watch import SharedSkillWatch
 from vibe.app_server._storage_usage import StorageUsageService
 from vibe.app_server._subscription_index_rebuild import SubscriptionIndexRebuild
-from vibe.app_server._turns_in_flight import answer_for_process
+from vibe.app_server._turns_in_flight import peer_answerer
 from vibe.app_server._turns_in_flight_peers import APP_SERVERS, TurnsInFlightPeers
 from vibe.app_server._vibe_bot import (
     VIBE_BOT_CLIENT_ID_FILE,
@@ -159,6 +161,7 @@ class FakeModelCatalogServer:
 def fake_process_services(
     org_server: FakeOrgConfigServer | None = None,
     *,
+    otel: ProcessOtel | None = None,
     connector_catalog: SharedConnectorCatalog | None = None,
     experiments: ExperimentsService | None = None,
     model_catalog_server: FakeModelCatalogServer | None = None,
@@ -199,8 +202,10 @@ def fake_process_services(
     left_turns = LeftTurns(slots=slots)
     scheduled_loops = ScheduledLoopRegistry(slots=slots, left_turns=left_turns)
     session_states = SessionStatesWatch()
+    settled_callbacks = SettledCallbacksStore()
     session_hosts = vibe_bot_session_hosts(vibe_bot_sessions)
     return ProcessServices(
+        otel=otel if otel is not None else ProcessOtel(),
         org_config=OrgConfigService(fetch=server.fetch, clock=clock, **org_config),
         connector_catalog=catalog,
         oidc_tenants=OidcTenantResolver(),
@@ -231,9 +236,14 @@ def fake_process_services(
         session_configs=SessionConfigCache(),
         resume_slots=slots,
         session_states=session_states,
+        settled_callbacks=settled_callbacks,
         turns_in_flight_peers=TurnsInFlightPeers(
-            answer_for_process(
-                open_sessions, left_turns, session_hosts, session_states.tell_here
+            peer_answerer(
+                open_sessions,
+                left_turns,
+                session_hosts,
+                session_states,
+                settled_callbacks,
             ),
             VIBE_HOME.path / APP_SERVERS,
             open_sessions.answer_held,

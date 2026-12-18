@@ -19,6 +19,7 @@ from ..models.callbacks import CallbackResult, EncryptedCallbackResult, TreeCall
 from ..models.common import (
     DEFAULT_INTERRUPT_REASON,
     AbsolutePath,
+    AppToolCallId,
     EventId,
     HistoryEntryId,
     OutputType,
@@ -78,6 +79,7 @@ type Procedure = Literal[
     "app_server/session/cancel",
     "app_server/session/config/read",
     "app_server/session/config/write",
+    "app_server/session/tool/call",
     "app_server/session/plugin/info",
     "app_server/session/plugin/reload",
     "app_server/session/callback/result",
@@ -159,6 +161,7 @@ APP_SERVER_SESSION_IMPLEMENTED_PROCEDURES: tuple[Procedure, ...] = (
     "app_server/session/turn/interrupt",
     "app_server/session/config/read",
     "app_server/session/config/write",
+    "app_server/session/tool/call",
     "app_server/session/callback/result",
     "app_server/session/callbacks/tree",
     "app_server/session/events/read",
@@ -451,21 +454,38 @@ class SessionForkParams(SessionModel):
     The fork copies whole Turns of the source, through `after_turn_id`, into a new Session;
     the source does not change. A running Turn is never copied, and the source is not
     interrupted. A refusal creates nothing: `SessionForkRejectedError` when the source
-    cannot be forked there (its `code` says why), `SessionTurnActiveError` when
-    `after_turn_id` is omitted while a compaction during the running Turn has merged the
-    ended Turns with it, or while the source's conversation was saved before Turns were
-    labelled (retry once it ends), `SessionConfigRejectedError` when the fork
+    cannot be forked there (its `code` says why), `SessionTurnActiveError` when, on the
+    local host, `after_turn_id` is omitted while a compaction during the running Turn has
+    merged the ended Turns with it, or while the source's conversation was saved before Turns
+    were labelled (retry once it ends), `SessionConfigRejectedError` when the fork
     cannot take `agent_config` (`immutable_field`, `invalid_workdir`, `context_does_not_fit`
     or `invalid_config`), and `ChildSessionProcedureRefusedError` when the source is a
-    subagent's Session."""
+    subagent's Session.
+
+    On a durable host, a fork is served for Sessions whose runs get their history back when
+    they restart: those that serve subagents, and any Session of an agent whose own workers run
+    `mistralai-agents` 1.3.0rc1 or later (not the shared worker). The fork starts with a new
+    sandbox: the source's files are not copied, so the copied context can name files the fork
+    does not have. Its model context is rebuilt from the stored history, as a restarted run's is:
+    reasoning is kept as text, and injected context, notices and keyed instruction changes
+    are not carried. When the history is over a restarted run's caps, the model context
+    starts from the latest entries and a notice says how many were left out. A patched model
+    is not checked against the copied context: the fork's first Turn compacts, or fails as
+    any Session whose context outgrows its model."""
 
     idempotency_key: str | None = Field(
         default=None,
         description=(
-            "Reusing a key returns the fork the first call created, or the refusal its "
-            "creation ended with, whatever the rest of the request says; a repeat after the "
-            "first call stopped before creating the fork creates it as the repeat asks. A "
-            "refusal of the cut or of `agent_config` keeps no key. Use a new key for a new fork."
+            "Reusing a key returns the fork the first call created, whatever the rest of the "
+            "request says. On the local host, it also returns the refusal the fork's creation "
+            "ended with; a fork that was deleted answers `SESSION_NOT_FOUND`; and a repeat after "
+            "the first call stopped before creating the fork creates it as the repeat asks. On a "
+            "durable host, a fork that was deleted, which a fork that could not read its history "
+            "does to itself, is created anew; and a repeat after the first call stopped before "
+            "the fork's record was created is checked and created as its own request asks. A "
+            "refusal of the cut or of `agent_config` keeps no key. Use a new key for a new fork. "
+            "A durable host requires a key: its fork can exist before the request is answered, and "
+            "only a repeat with the same key finds it."
         ),
     )
     source_session_id: SessionId = Field(description="The Session to fork.")
@@ -480,8 +500,11 @@ class SessionForkParams(SessionModel):
             "A host refuses a field it cannot change on a running Session with "
             "`immutable_field`, a `workdir` that is not an absolute path to a directory with "
             "`invalid_workdir`, a model the copied context does not fit with "
-            "`context_does_not_fit`, and a configuration that cannot run with "
-            "`invalid_config`."
+            "`context_does_not_fit` (local host only), and a configuration that cannot run "
+            "with `invalid_config`. On a durable host, only `completion.model`, "
+            "`completion.reasoning_effort`, `completion.temperature` and "
+            "`autoCompactThreshold` can be changed, and null on one that accepts it drops the "
+            "fork's own value, so the fork runs with the value the agent sets."
         ),
     )
     after_turn_id: TurnId | None = Field(
@@ -530,10 +553,15 @@ class BranchingRewindParams(SessionModel):
     selected stays selected, usage already spent stays counted, and files are not restored.
     The removed events stay in the event log, but a rewind cannot be undone.
 
-    A Session with work in progress (a running Turn, an open callback, queued messages, a
-    running background process) refuses the rewind with `SessionBusyError` and changes nothing:
-    that error only ever means the rewind did not happen. A rewind to before the latest
-    compaction, or one whose history the model context does not line up with, is rejected with
+    A Session with work in progress (a running Turn, an open callback, queued messages, or,
+    under `running_processes="refuse"`, a running background process) refuses the rewind with
+    `SessionBusyError` and changes nothing: that error only ever means the rewind did not
+    happen. Under `running_processes="stop"`, the Session validates the rewind first and then
+    stops running background processes before cutting history; if stopping a process fails,
+    the procedure raises `SessionBackgroundProcessError` rather than `SessionBusyError`,
+    leaving history unchanged while any process already stopped remains stopped. A rewind to
+    before the latest compaction, or one whose history the model context does not line up with,
+    is rejected with
     `SessionRewindRejectedError` and changes nothing. The model context keeps what came before
     the message: messages and system messages a Session started with, and the instructions set
     before it. A rewind to a message a `pre_agent_turn` Hook skipped or rewrote works. A rewind
@@ -544,6 +572,15 @@ class BranchingRewindParams(SessionModel):
     idempotency_key: Annotated[str, Field(min_length=1)] | None = None
     session_id: SessionId
     before_message_entry_id: HistoryEntryId
+    running_processes: Literal["refuse", "stop"] = Field(
+        default="refuse",
+        json_schema_extra=EXPERIMENTAL,
+        description=(
+            "Experimental. What to do when background processes are still running: `refuse` "
+            "(the default) raises `SessionBusyError`; `stop` validates the rewind first, stops "
+            "running processes without starting a Turn, and reconciles their notices with the cut."
+        ),
+    )
 
 
 class BranchingRewindResponse(SessionModel):
@@ -663,6 +700,8 @@ class SessionReadResponse(SessionModel):
     last_event_id: EventId
 
 
+# The cursors of a history page name entry indexes, which a rewind leaves gaps between: a cursor
+# names the entries before it, or from it, and one in a gap names the next entry.
 class SessionHistoryListParams(SessionModel):
     session_id: SessionId
     turn_id: TurnId | None = None
@@ -893,6 +932,33 @@ class PluginReloadParams(SessionModel):
 class PluginReloadResponse(SessionModel):
     info: PluginInfo
     last_event_id: EventId
+
+
+class ToolCallParams(SessionModel):
+    """Call one plugin tool outside the model's turns, as an MCP App's View does on a user
+    action. Experimental: a minor release can change it."""
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    session_id: SessionId
+    # The tool's group, its plugin server's namespace, and its name, as the model calls it.
+    tool_group: Annotated[str, Field(min_length=1)]
+    tool_name: Annotated[str, Field(min_length=1)]
+    arguments: dict[str, JsonValue] = Field(default_factory=dict)
+    # Names the call in the tool's logs and its server's request.
+    call_id: AppToolCallId
+
+
+class ToolCallResponse(SessionModel):
+    """What the tool returned: its MCP content blocks and structured content, or its error.
+    Experimental."""
+
+    model_config = ConfigDict(json_schema_extra=EXPERIMENTAL)
+
+    content: list[dict[str, JsonValue]] = Field(default_factory=list)
+    structured_content: JsonValue = None
+    is_error: bool = False
+    error_message: str | None = None
 
 
 class CallbackResultParams(SessionModel):

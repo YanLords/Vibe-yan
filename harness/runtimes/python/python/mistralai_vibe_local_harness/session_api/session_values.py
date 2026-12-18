@@ -2,9 +2,10 @@
 
 import builtins
 import re
+import warnings
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Annotated, Final, Literal, Self, get_args
+from typing import Annotated, Final, Literal, Self, TypeAliasType, get_args
 
 from pydantic import (
     BaseModel,
@@ -157,6 +158,29 @@ compatibility path. The Session API schema shows the mark as ``x-experimental``,
 contract snapshot (``scripts/public_contract.py``) does not record what carries it.
 """
 
+# Plain set (no threading.Lock) so this module stays importable in Temporal workflow sandboxes.
+_experimental_warned: set[str] = set()
+
+
+def warn_experimental(keyword: str, *, stacklevel: int = 1) -> None:
+    """Warn once per process that ``keyword`` is experimental.
+
+    ``stacklevel`` counts from the caller of this function, as ``warnings.warn`` does from its own.
+    """
+    if keyword in _experimental_warned:
+        return
+    _experimental_warned.add(keyword)
+    warnings.warn(
+        f"{keyword} is experimental: a minor release may change or remove it.",
+        UserWarning,
+        stacklevel=stacklevel + 1,
+    )
+
+
+def _reset_experimental_warnings() -> None:
+    """Clear recorded experimental warning keys (for tests)."""
+    _experimental_warned.clear()
+
 
 class EncryptedValue(ForwardCompatibleModel):
     """A value encrypted with the key of an encrypted Session. This documentation calls it sealed.
@@ -263,6 +287,79 @@ class FailedTermination(SessionModel):
     error: ProtocolError
 
 
+def original_tag_keys(tag: str) -> frozenset[str]:
+    """The keys, in both spellings, under which a reader fallback keeps a wire object's ``tag``."""
+    return frozenset({f"original_{tag}", f"original{tag.capitalize()}"})
+
+
+def refuse_known_original(value: dict[str, object], known_tags: frozenset[str], tag: str) -> None:
+    """Refuse an object already in a reader fallback's shape that names one of ``known_tags``.
+
+    It would be written back as that variant without the fields the variant requires.
+    """
+    # Both spellings may be present, and either may be the one the model binds.
+    for key in original_tag_keys(tag) & value.keys():
+        original = value[key]
+        if isinstance(original, str) and original in known_tags:
+            raise ValueError(f"{original!r} is a known {tag}")
+
+
+def _known_tags(union: TypeAliasType) -> frozenset[str]:
+    """The tags of a tagged union's variants, ``unknown`` aside, so a new variant is known once it
+    joins the union. ``union`` is a ``type`` alias of ``Annotated[A | B | ..., Discriminator]``."""
+    return frozenset(
+        metadata.tag
+        for variant in get_args(get_args(union.__value__)[0])
+        for metadata in variant.__metadata__
+        if isinstance(metadata, Tag) and metadata.tag != "unknown"
+    )
+
+
+def _is_read_fallback(value: dict[str, object], key: str) -> bool:
+    """Whether ``value`` is already a reader fallback's fields, as built in Python or stored by an
+    older reader: it has an ``original_<key>``, in either spelling, and its ``key`` is ``unknown``
+    or missing."""
+    has_original = not original_tag_keys(key).isdisjoint(value)
+    return has_original and value.get(key, "unknown") == "unknown"
+
+
+def _read_raw_variant(value: object, key: str, known: frozenset[str]) -> object:
+    """The fields of a reader fallback that keeps a wire object whole, for an object whose ``key``
+    (its ``type`` or ``outcome``) this reader does not know.
+
+    The object goes to ``raw`` and its ``key`` to ``original_<key>``. An object already in that
+    shape, with an ``original_<key>`` and the ``key`` ``unknown``, is returned as it is, unless it
+    names one of ``known``. A wire object whose own ``key`` is ``unknown`` and that has no
+    ``original_<key>`` is wrapped.
+    """
+    if not isinstance(value, dict):
+        return value
+    if _is_read_fallback(value, key):
+        refuse_known_original(value, known, key)
+        return value
+    return {f"original_{key}": value.get(key), "raw": value}
+
+
+def _write_raw_variant(
+    raw: dict[str, JsonValue], key: str, original_tag: str
+) -> dict[str, JsonValue]:
+    """The wire object of a reader fallback built by ``_read_raw_variant``: the object as it came.
+
+    ``unknown`` is only this reader's name for it. A stored or relayed copy keeps the real
+    ``key``, so that a reader that knows it reads it.
+    """
+    return {key: original_tag, **{name: item for name, item in raw.items() if name != key}}
+
+
+def _variant_tag(value: object, key: str, known: frozenset[str]) -> str | None:
+    """The tag of the union variant that reads ``value``: its ``key`` if known, else ``unknown``."""
+    tag = value.get(key) if isinstance(value, dict) else getattr(value, key, None)
+    # A missing or non-string tag is malformed, not unknown: no variant accepts it.
+    if not isinstance(tag, str):
+        return None
+    return tag if tag in known else "unknown"
+
+
 class UnknownTermination(SessionModel):
     """A termination whose outcome was added after your SDK version.
 
@@ -280,33 +377,15 @@ class UnknownTermination(SessionModel):
     @model_validator(mode="before")
     @classmethod
     def wrap_wire_termination(cls, value: object) -> object:
-        """Read a termination off the wire, where it carries its own outcome and fields.
-
-        A termination that already has this model's shape, with an original outcome and the
-        outcome ``unknown``, is read as it is.
-        """
-        if not isinstance(value, dict):
-            return value
-        has_original = "original_outcome" in value or "originalOutcome" in value
-        if has_original and value.get("outcome", "unknown") == "unknown":
-            return value
-        return {"original_outcome": value.get("outcome"), "raw": value}
+        return _read_raw_variant(value, "outcome", _TERMINATION_OUTCOMES)
 
     @model_serializer
     def write_wire_termination(self) -> dict[str, JsonValue]:
-        """The termination as it came on the wire, with its real outcome."""
-        return {
-            "outcome": self.original_outcome,
-            **{key: item for key, item in self.raw.items() if key != "outcome"},
-        }
+        return _write_raw_variant(self.raw, "outcome", self.original_outcome)
 
 
 def _termination_variant(value: object) -> str | None:
-    outcome = value.get("outcome") if isinstance(value, dict) else getattr(value, "outcome", None)
-    # A missing or non-string outcome is malformed, not unknown: no variant accepts it.
-    if not isinstance(outcome, str):
-        return None
-    return outcome if outcome in _TERMINATION_OUTCOMES else "unknown"
+    return _variant_tag(value, "outcome", _TERMINATION_OUTCOMES)
 
 
 type Termination = Annotated[
@@ -317,13 +396,7 @@ type Termination = Annotated[
     Discriminator(_termination_variant),
 ]
 
-# The tags of the union's variants, so a new outcome is known once it joins the union.
-_TERMINATION_OUTCOMES: frozenset[str] = frozenset(
-    metadata.tag
-    for variant in get_args(get_args(Termination.__value__)[0])
-    for metadata in variant.__metadata__
-    if isinstance(metadata, Tag) and metadata.tag != "unknown"
-)
+_TERMINATION_OUTCOMES = _known_tags(Termination)
 
 
 # The largest Turn count a forked child may ask for, the u32 limit of Core's schema.
@@ -378,3 +451,23 @@ class OutputType(SessionModel):
 
 
 _OUTPUT_TYPE_NAME_DISALLOWED = re.compile(r"[^A-Za-z0-9_-]")
+
+
+# How the model reads a context message: inside a `<Context>` block, so it does not take it for
+# the user's words. Each Runtime builds the block for its own model adapters with these.
+# TODO: remove the Agents SDK's Channels copies of this escape (`channels/handling.py` and
+# `channels/_prompts.py`). They are redundant, since the SDK pins this Harness, and they store
+# the escaped text in history; removing them changes that history, so it is a change of its own.
+CONTEXT_BLOCK_START: Final = "<Context>\n"
+CONTEXT_BLOCK_END: Final = "\n</Context>"
+# The start of the tag that closes a `<Context>` block, in any case.
+_CONTEXT_END_TAG = re.compile(r"</(?=context)", re.IGNORECASE)
+
+
+def escape_context_end_tag(text: str) -> str:
+    r"""`text` with each `</Context`, in any case, written `<\/Context`.
+
+    Text in a `<Context>` block that wrote the end tag would close the block early, and the
+    model would read what follows as the user's words. Text escaped this way stays as it is.
+    """
+    return _CONTEXT_END_TAG.sub(r"<\/", text)

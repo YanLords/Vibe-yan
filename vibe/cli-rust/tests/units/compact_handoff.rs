@@ -2,6 +2,7 @@
 
 use serde_json::json;
 use vibe_rs::app::{App, Status};
+use vibe_rs::commands::reply::Reply;
 use vibe_rs::commands::{clear, compact};
 use vibe_rs::message_queue::QueueItem;
 use vibe_rs::server::{notification, Notification, PublicSessionState};
@@ -45,7 +46,7 @@ fn a_handoff_without_state_falls_back_to_the_session_id_field() {
 fn the_notification_adopts_the_replacement_session() {
     let mut app = with_status(Status::Ready);
     app.session.session_id = Some("old-session".into());
-    app.compacting = true;
+    crate::support::compacting(&mut app);
 
     assert!(event_handler::apply_notification(
         &mut app,
@@ -54,14 +55,17 @@ fn the_notification_adopts_the_replacement_session() {
     ));
 
     assert_eq!(app.session.session_id.as_deref(), Some("new-session"));
-    assert!(!app.compacting);
+    assert!(
+        vibe_rs::operation::compacting(&app),
+        "only the compaction's reply ends it"
+    );
 }
 
 #[test]
-fn a_notification_without_a_handoff_settles_but_keeps_the_session() {
+fn a_notification_without_a_handoff_keeps_the_session_and_the_compaction() {
     let mut app = with_status(Status::Ready);
     app.session.session_id = Some("old-session".into());
-    app.compacting = true;
+    crate::support::compacting(&mut app);
     let orphan = Notification {
         method: notification::SESSION_COMPACTED.to_owned(),
         params: json!({}),
@@ -74,14 +78,14 @@ fn a_notification_without_a_handoff_settles_but_keeps_the_session() {
     ));
 
     assert_eq!(app.session.session_id.as_deref(), Some("old-session"));
-    assert!(!app.compacting);
+    assert!(vibe_rs::operation::compacting(&app));
 }
 
 #[test]
 fn the_manual_response_adopts_the_replacement_session_and_drops_the_queue() {
     let mut app = App::default();
     app.session.session_id = Some("old-session".into());
-    app.compacting = true;
+    let operation = crate::support::compacting(&mut app);
     app.session.tokens = (7, 10);
     app.queue.items.push(QueueItem {
         queue_item_id: Some("q1".into()),
@@ -98,10 +102,14 @@ fn the_manual_response_adopts_the_replacement_session_and_drops_the_queue() {
     }))
     .unwrap();
 
-    compact::apply_manual_compacted(&mut app, state, "status");
+    let reply = Reply::Compacted {
+        state: Box::new(state),
+        status_id: "status".into(),
+    };
+    vibe_rs::commands::reply::apply(&mut app, &stub(), operation, reply);
 
     assert_eq!(app.session.session_id.as_deref(), Some("new-session"));
-    assert!(!app.compacting);
+    assert!(!vibe_rs::operation::compacting(&app));
     assert_eq!(app.session.tokens, (0, 10));
     assert!(app.queue.items.is_empty());
     assert!(!app.view.transcript.contains("queued-row"));
@@ -156,10 +164,10 @@ fn every_session_handoff_adopts_the_new_sessions_background_work() {
             handoff_notification(app, notification::SESSION_CONTEXT_CLEARED)
         }),
         ("manual compact", |app| {
-            compact::apply_manual_compacted(app, handoff_state(), "status")
+            compact::apply_manual_compacted(app, &stub(), "old-session", handoff_state(), "status")
         }),
         ("clear", |app| {
-            clear::apply_cleared(app, &handoff_state());
+            clear::apply_cleared(app, &stub(), &handoff_state());
         }),
         ("rewind", |app| {
             let done = rewind::Event::Done {
@@ -170,7 +178,7 @@ fn every_session_handoff_adopts_the_new_sessions_background_work() {
                 inplace: true,
                 state: Box::new(handoff_state()),
             };
-            rewind::apply_event(app, done);
+            rewind::apply_event(app, &stub(), done);
         }),
         ("resume", |app| {
             // The Sessions page opened a saved session: `session/resume` answered.
@@ -196,4 +204,53 @@ fn every_session_handoff_adopts_the_new_sessions_background_work() {
         }
     }
     assert!(dropped.is_empty(), "{dropped:#?}");
+}
+
+fn stats(session_id: &str, context_tokens: u64) -> Notification {
+    Notification {
+        method: notification::SESSION_STATS_UPDATED.to_owned(),
+        params: json!({
+            "sessionId": session_id,
+            "stats": {"contextTokens": context_tokens},
+            "contextWindow": 600_000,
+        }),
+    }
+}
+
+#[test]
+fn only_a_drop_within_the_same_session_reads_unmeasured() {
+    let mut app = with_status(Status::Ready);
+    app.session.session_id = Some("old-session".into());
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("old-session", 23_000)
+    ));
+
+    // A resumed session's first reading of zero is a measurement, not a reset.
+    app.sessions_page.busy = Some("new-session".into());
+    let ticket = app.sessions_page.ticket;
+    let opened = actions::Event::Opened(ticket, Ok(Box::new(handoff_state())));
+    actions::apply_event(&mut app, &stub(), opened);
+    // The switch alone paints no `0/…` before the new session reports.
+    assert_ne!(app.session.tokens.0, 0);
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("new-session", 0)
+    ));
+    assert!(!app.session.context_unmeasured);
+
+    // Within one session, a reading that drops to zero was reset by a compaction.
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("new-session", 9_000)
+    ));
+    assert!(event_handler::apply_notification(
+        &mut app,
+        &stub(),
+        &stats("new-session", 0)
+    ));
+    assert!(app.session.context_unmeasured);
 }

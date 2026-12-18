@@ -33,7 +33,7 @@ fn queued_turn() -> serde_json::Value {
 fn restores_images_from_a_server_queue_snapshot() {
     let mut app = App::default();
 
-    message_queue::sync(&mut app, &queued_turn());
+    message_queue::sync(&mut app, &stub(), &queued_turn());
 
     assert_eq!(app.queue.items.len(), 1);
     assert_eq!(app.queue.items[0].prompt.images.len(), 1);
@@ -55,7 +55,7 @@ fn snapshot_adopts_the_matching_in_flight_prompt_without_duplication() {
 
     let mut snapshot = queued_turn();
     snapshot["items"][0]["entries"][0]["content"][0]["text"] = serde_json::json!("prepared");
-    message_queue::sync(&mut app, &snapshot);
+    message_queue::sync(&mut app, &stub(), &snapshot);
 
     assert_eq!(app.queue.items.len(), 1);
     assert_eq!(app.queue.items[0].queue_item_id.as_deref(), Some("queue-1"));
@@ -66,7 +66,7 @@ fn snapshot_adopts_the_matching_in_flight_prompt_without_duplication() {
 #[test]
 fn accepted_replacement_commits_the_new_text_and_images() {
     let mut app = App::default();
-    message_queue::sync(&mut app, &queued_turn());
+    message_queue::sync(&mut app, &stub(), &queued_turn());
     let images = app.queue.items[0].prompt.images.clone();
     app.queue.items[0].prompt.text = "inspect closely".to_owned();
     app.queue.items[0].sent = false;
@@ -156,11 +156,11 @@ fn merged_replacement_restores_images_to_their_visible_prompts() {
 #[test]
 fn a_prompt_cannot_be_edited_while_its_replacement_is_pending() {
     let mut app = App::default();
-    message_queue::sync(&mut app, &queued_turn());
+    message_queue::sync(&mut app, &stub(), &queued_turn());
     app.queue.selected = Some("message-1".to_owned());
     app.queue.items[0].replacing = true;
 
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert!(!app.queue.editing);
     assert!(app.chat_input.input.is_empty());
@@ -169,7 +169,7 @@ fn a_prompt_cannot_be_edited_while_its_replacement_is_pending() {
 #[test]
 fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
     let mut app = App::default();
-    message_queue::sync(&mut app, &queued_turn());
+    message_queue::sync(&mut app, &stub(), &queued_turn());
     app.queue.selected = Some("message-1".to_owned());
     app.queue.items[0].replacing = true;
 
@@ -184,7 +184,7 @@ fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
             outcome: ReplacementOutcome::Failed(None),
         },
     );
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert!(app.queue.editing);
     assert_eq!(app.chat_input.input, "@/tmp/diagram.png inspect");
@@ -193,11 +193,11 @@ fn a_failed_replacement_allows_the_prompt_to_be_edited_again() {
 #[test]
 fn editing_does_not_duplicate_an_existing_image_mention() {
     let mut app = App::default();
-    message_queue::sync(&mut app, &queued_turn());
+    message_queue::sync(&mut app, &stub(), &queued_turn());
     app.queue.items[0].prompt.text = "@diagram.png inspect".to_owned();
     app.queue.selected = Some("message-1".to_owned());
 
-    message_queue::edit_selected(&mut app);
+    message_queue::edit_selected(&mut app, &stub());
 
     assert_eq!(app.chat_input.input, "@diagram.png inspect");
 }

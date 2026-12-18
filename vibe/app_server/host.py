@@ -24,9 +24,12 @@ from vibe.app_server.protocol import (
     ConfigReadResponse,
     ConfigSchemaReadParams,
     ConfigSchemaReadResponse,
+    ConnectionEnvironment,
     EmptyResponse,
     PageRequest,
     SessionDeleteParams,
+    SessionForkParams,
+    SessionForkResponse,
     SessionHistoryListParams,
     SessionHistoryListResponse,
     SessionKind,
@@ -84,10 +87,11 @@ class AppServerHost:
         continue_session: bool = False,
         client_tool_handler: ClientToolHandler | None = None,
         client_factory: Callable[[], AppServerClient] | None = None,
+        environment: ConnectionEnvironment | None = None,
     ) -> AppServerHost:
         try:
             await client.start()
-            await client.initialize(client_info, capabilities)
+            await client.initialize(client_info, capabilities, environment=environment)
             await client.notify("initialized")
         except BaseException:
             await client.close()
@@ -227,6 +231,20 @@ class AppServerHost:
             ),
         )
 
+    async def fork_session(
+        self, source_session_id: str, *, entry_id: str | None = None
+    ) -> SessionForkResponse:
+        self._require_host()
+        return validate_wire(
+            SessionForkResponse,
+            await self._client.request(
+                "session/fork",
+                SessionForkParams(
+                    source_session_id=source_session_id, entry_id=entry_id, attach=False
+                ),
+            ),
+        )
+
     async def read_config_schema(self) -> ConfigSchemaReadResponse:
         self._require_host()
         return validate_wire(
@@ -265,12 +283,14 @@ class AppServerHost:
         )
 
     async def oidc_start(
-        self, *, flow: OidcFlowPreference | None = None
+        self, *, flow: OidcFlowPreference | None = None, delegated: bool = False
     ) -> OidcStartResponse:
         self._require_host()
         return validate_wire(
             OidcStartResponse,
-            await self._client.request("setup/oidc-start", OidcStartParams(flow=flow)),
+            await self._client.request(
+                "setup/oidc-start", OidcStartParams(flow=flow, delegated=delegated)
+            ),
         )
 
     async def oidc_poll(self, attempt_id: str) -> OidcPollResponse:

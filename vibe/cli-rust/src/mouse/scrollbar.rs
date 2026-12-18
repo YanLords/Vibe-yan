@@ -166,13 +166,19 @@ fn live_track(app: &App) -> Option<Track> {
     Some(track)
 }
 
-fn page(app: &mut App, track: &mut Track) {
-    let covered = match track.target {
+/// Rows the prompt pinned over `target`'s top covers, which a page leaves out.
+pub fn covered_rows(app: &App, target: MouseTarget) -> usize {
+    match target {
         MouseTarget::Transcript => app.view.sticky_prompt.map_or(0, |(_, rows)| rows.into()),
         _ => 0,
-    };
+    }
+}
+
+fn page(app: &mut App, track: &mut Track) {
     let (Some(position), Some(max)) = (
-        track.state.page(track.side, covered),
+        track
+            .state
+            .page(track.side, covered_rows(app, track.target)),
         track.state.max_scroll_large(),
     ) else {
         return;
@@ -253,6 +259,13 @@ fn apply_position(app: &mut App, target: MouseTarget, position: usize, max: usiz
             details.scroll = position.min(details.lines.saturating_sub(details.visible));
         }
         MouseTarget::Trust => app.trust.scroll = position,
+        MouseTarget::ConfigDetails => {
+            let details = &mut app.config_screen.details;
+            details.scroll = position.min(details.lines.saturating_sub(details.visible));
+        }
+        MouseTarget::ConfigEditor | MouseTarget::ConfigInput => {
+            crate::config_edit::scroll_to(app, position)
+        }
         MouseTarget::RailWindow => crate::rail::scroll_to(app, position),
         MouseTarget::ReleaseNotes => app.release_notes.scroll = position,
         MouseTarget::CodePreview => crate::code_preview::scroll_to(app, position),

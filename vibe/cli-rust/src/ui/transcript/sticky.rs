@@ -76,6 +76,8 @@ pub(super) struct Geometry<'a> {
     pub top: u16,
     pub height: u16,
     pub width: u16,
+    /// The viewport top at the bottom of the document, where no prompt pins.
+    pub max_scroll: u16,
     /// The `enable_sticky_prompt` config value.
     pub enabled: bool,
 }
@@ -91,9 +93,10 @@ pub(super) fn measure(geometry: &Geometry<'_>, position: u16) -> Option<Measured
         top,
         height,
         width,
+        max_scroll,
         enabled,
     } = *geometry;
-    if !enabled || height < MIN_HEIGHT || width == 0 {
+    if !enabled || height < MIN_HEIGHT || width == 0 || position >= max_scroll {
         return None;
     }
     let pin = pin(layout, transcript, top, position, height)?;
@@ -130,6 +133,11 @@ pub(super) fn scroll_to_row(geometry: &Geometry<'_>, row: u16, total: u16) -> u1
 /// Viewport rows the pinned prompt covers at document row `position`.
 pub(super) fn inset(geometry: &Geometry<'_>, position: u16) -> u16 {
     measure(geometry, position).map_or(0, |(_, _, shown)| shown)
+}
+
+/// Whether `at` is on the separator, the last row of the pinned prompt's `area`, which takes no click.
+pub fn on_separator(area: Rect, at: (u16, u16)) -> bool {
+    at.1 + 1 == area.bottom()
 }
 
 /// Paint the `measured` pinned prompt over the top of `area`.

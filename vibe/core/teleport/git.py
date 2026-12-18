@@ -23,6 +23,7 @@ from vibe.core.teleport.errors import (
 )
 from vibe.core.utils import AsyncExecutor
 from vibe.utils.platform import configure_git_python_executable
+from vibe.utils.session_environment import fallback_cwd
 
 _GIT_EXECUTABLE = configure_git_python_executable()
 if _GIT_EXECUTABLE is None:
@@ -63,7 +64,7 @@ class GitRepoInfo:
 
 class GitRepository:
     def __init__(self, workdir: Path | None = None) -> None:
-        self._workdir = workdir or Path.cwd()
+        self._workdir = workdir or fallback_cwd()
         self._repo: Repo | None = None
         # For network I/O (fetch, push) and potentially slow git commands (diff, rev-list)
         self._executor = AsyncExecutor(max_workers=2, timeout=60.0, name="git")
@@ -301,7 +302,7 @@ def _current_branch(repo: Repo) -> str | None:
 def _remote_ref_branch_name(ref: str | None, remote: str) -> str | None:
     if ref is None:
         return None
-    prefix = f"{remote}/"
+    prefix = f"refs/remotes/{remote}/"
     if ref.startswith(prefix):
         return ref.removeprefix(prefix)
     return ref

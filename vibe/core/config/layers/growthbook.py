@@ -15,7 +15,7 @@ if TYPE_CHECKING:
     from vibe.core.config.orchestrator import ConfigOrchestrator
     from vibe.core.config.vibe_schema import VibeConfigSchema
 
-type GrowthbookConfigMapper = Callable[[object], str | bool | None]
+type GrowthbookConfigMapper = Callable[[object], str | bool | dict[str, str] | None]
 
 
 _ON_TOKENS = frozenset({"on", "true"})  # accept boolean and string authoring
@@ -73,12 +73,30 @@ def _as_json_value(value: object) -> object:
     return value
 
 
+def _map_model_system_prompts(value: object) -> dict[str, str] | None:
+    parsed = _as_json_value(value)
+    if not isinstance(parsed, Mapping):
+        return None
+    mapped: dict[str, str] = {}
+    for raw_key, raw_prompt in parsed.items():
+        if not isinstance(raw_key, str) or not isinstance(raw_prompt, str):
+            continue
+        key = raw_key.strip()
+        prompt = raw_prompt.strip()
+        if key and prompt:
+            mapped[key] = prompt
+    return mapped or None
+
+
 GROWTHBOOK_CONFIG_MAPPINGS: Final[
     dict[ExperimentName, tuple[tuple[str, GrowthbookConfigMapper], ...]]
 ] = {
     ExperimentName.SYSTEM_PROMPT: (("system_prompt_id", _map_system_prompt_variant),),
     ExperimentName.SYSTEM_PROMPT_BEHAVIOR: (
         ("system_prompt_behavior", _map_system_prompt_behavior),
+    ),
+    ExperimentName.MODEL_SYSTEM_PROMPTS: (
+        ("model_system_prompts", _map_model_system_prompts),
     ),
     ExperimentName.MANAGED_SHELL_TOOLS: (
         (
@@ -104,11 +122,15 @@ GROWTHBOOK_CONFIG_MAPPINGS: Final[
         ("experimental_enable_mistral_mcp_connector", _map_on),
     ),
     ExperimentName.STORAGE_USAGE: (("experimental_enable_storage_usage", _map_on),),
-    ExperimentName.BASH_DESCRIPTIONS: (
-        ("experimental_enable_bash_descriptions", _map_on),
-    ),
     ExperimentName.PR_AUTO_FIX: (("experimental_enable_pr_auto_fix", _map_on),),
+    ExperimentName.PR_AUTO_FIX_NEW_PRS: (("pr_auto_fix_new_prs", _map_on),),
     ExperimentName.TARGET_RUNTIME: (("experimental_target_runtime", _map_on),),
+    ExperimentName.FINAL_MESSAGE_GUIDANCE: (
+        ("experimental_enable_final_message_guidance", _map_on),
+    ),
+    ExperimentName.WAKE_ON_PROCESS_END: (("wake_on_process_end", _map_on),),
+    ExperimentName.SHARED_APP_SERVER: (("experimental_shared_app_server", _map_on),),
+    ExperimentName.SANDBOX: (("experimental_enable_sandbox", _map_on),),
 }
 
 
@@ -118,11 +140,15 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
     def __init__(self, *, name: str = NAME) -> None:
         super().__init__(name=name)
         self._variants: dict[str, object] = {}
+        self._from_cache: bool = False
         self._catalog_filter: dict[str, Any] | None = None
 
-    def set_variants(self, variants: Mapping[str, object]) -> None:
+    def set_variants(
+        self, variants: Mapping[str, object], *, from_cache: bool = False
+    ) -> None:
         """Receive config-scoped variants, not telemetry assignments."""
         self._variants = dict(variants)
+        self._from_cache = from_cache
         # Parsed once per variants, not on every config rebuild, so a dropped
         # part is logged once.
         catalog_filter = self._variants.get(ExperimentName.MODEL_CATALOG_FILTER.value)
@@ -132,9 +158,18 @@ class GrowthbookLayer(ConfigLayer[RawConfig]):
             else parse_catalog_filter(_as_json_value(catalog_filter))
         )
 
+    def mark_live(self) -> None:
+        """Mark the currently held variants as confirmed by a live eval."""
+        self._from_cache = False
+
     @property
     def variants(self) -> Mapping[str, object]:
         return self._variants
+
+    @property
+    def from_cache(self) -> bool:
+        """Whether the held variants came from the on-disk eval cache rather than a live fetch."""
+        return self._from_cache
 
     async def _check_trust(self) -> bool:
         return True
@@ -171,17 +206,20 @@ async def set_variants_and_reload(
     orchestrator: ConfigOrchestrator[VibeConfigSchema],
     layer: GrowthbookLayer,
     variants: Mapping[str, object],
+    *,
+    from_cache: bool = False,
 ) -> None:
     """Rebuild the config on *variants*, re-reading this layer alone. A failed
     rebuild restores the previous variants, so the layer never holds ones the
     config could not be built from.
     """
     previous = dict(layer.variants)
-    layer.set_variants(variants)
+    previous_from_cache = layer.from_cache
+    layer.set_variants(variants, from_cache=from_cache)
     try:
         await orchestrator.reload_layer(layer.name)
     except BaseException:
-        layer.set_variants(previous)
+        layer.set_variants(previous, from_cache=previous_from_cache)
         # The reload may have cached the rejected variants before failing; a
         # later non-forcing rebuild would bring them back.
         await layer.invalidate_cache()

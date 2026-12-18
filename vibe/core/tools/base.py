@@ -14,6 +14,7 @@ from vibe.core.config.harness_files import (
     HarnessFilesManager,
     get_harness_files_manager,
 )
+from vibe.core.git.worktree import own_worktrees_root
 from vibe.core.tools.models import (
     PermissionScope,
     ToolPermission,
@@ -22,6 +23,7 @@ from vibe.core.tools.models import (
 from vibe.core.workspace import Workspace
 from vibe.permissions import OutsideWorkdirPolicy
 from vibe.utils.io import read_safe
+from vibe.utils.session_environment import fallback_cwd
 
 if TYPE_CHECKING:
     from vibe.core.config import VibeConfigSchema
@@ -108,10 +110,11 @@ class BaseTool[
         cwd: Path | None = None,
         harness_files: HarnessFilesManager | None = None,
         scratchpad_dir: Path | None = None,
+        saved_outputs_dir: Path | None = None,
     ) -> None:
         self._config_getter = config_getter
         self.state = state
-        self.cwd = (cwd or Path.cwd()).resolve()
+        self.cwd = (cwd or fallback_cwd()).resolve()
         if harness_files is None:
             try:
                 harness_files = get_harness_files_manager()
@@ -121,15 +124,20 @@ class BaseTool[
         # project_roots omits an untrusted cwd, since config is only discovered
         # under trusted roots. for_session adds it back, so such a directory
         # stays writable without becoming a place config is read from.
+        # Plus the Vibe worktrees of the cwd's repository.
+        worktrees = own_worktrees_root(self.cwd)
         self.workspace = Workspace.for_session(
             self.cwd,
             [
                 *self.harness_files.project_roots,
                 *self.harness_files.writable_roots,
                 *self.harness_files.access_roots,
+                *([worktrees] if worktrees is not None else []),
             ],
         )
         self.scratchpad_dir = scratchpad_dir
+        # This session's saved tool outputs, which reads may reach unasked.
+        self.saved_outputs_dir = saved_outputs_dir
 
     @property
     def config(self) -> ToolConfig:
@@ -179,6 +187,7 @@ class BaseTool[
         cwd: Path | None = None,
         harness_files: HarnessFilesManager | None = None,
         scratchpad_dir: Path | None = None,
+        saved_outputs_dir: Path | None = None,
     ) -> BaseTool[ToolArgs, ToolResult, ToolConfig, ToolState]:
         state_class = cls._get_tool_state_class()
         initial_state = state_class()
@@ -188,6 +197,7 @@ class BaseTool[
             cwd=cwd,
             harness_files=harness_files,
             scratchpad_dir=scratchpad_dir,
+            saved_outputs_dir=saved_outputs_dir,
         )
 
     @classmethod

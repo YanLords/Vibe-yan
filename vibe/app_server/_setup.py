@@ -8,17 +8,31 @@ semantics stay identical to the in-process wizard.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+import os
+from typing import TYPE_CHECKING, Any, Literal, cast
+
+from keyring.errors import KeyringError
 
 from vibe import __version__
-from vibe.app_server._dispatch import RequestFailure, method_not_found
-from vibe.app_server._model import ProtocolModel, validate_wire
-from vibe.app_server._provider_auth import active_credential_source
+from vibe.app_server._credential_selection import (
+    MISTRAL_API_KEY_ENV,
+    _uses_extension_oidc,
+    is_cli_connection,
+)
+from vibe.app_server._dispatch import RequestFailure, method_not_found, validate_params
+from vibe.app_server._model import ProtocolModel
+from vibe.app_server._provider_auth import active_credential_source, exports_same_key
 from vibe.app_server.protocol import (
     ProtocolErrorCode,
+    SetupAuthStatusParams,
+    SetupAuthStatusResponse,
     SetupLoadCredentialParams,
+    SetupLogoutParams,
+    SetupLogoutResponse,
     SetupProviderView,
+    SetupSignOutParams,
     SetupStatusParams,
     SetupStatusResponse,
     SetupStoreCredentialParams,
@@ -28,26 +42,36 @@ from vibe.app_server.protocol import (
 )
 from vibe.core.config import (
     DEFAULT_ACTIVE_MODEL_CONFIG,
+    DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL,
     DEFAULT_PROVIDERS,
     ProviderConfig,
     VibeConfigSchema,
     build_default_orchestrator,
+    load_dotenv_values,
 )
 from vibe.core.config.harness_files import HarnessFilesManager
 from vibe.core.config.orchestrator import ConfigOrchestrator
+from vibe.core.paths import GLOBAL_ENV_FILE
 from vibe.core.telemetry.types import LaunchContext
 from vibe.core.types import Backend
 from vibe.observability.logging import logger
 from vibe.setup.auth._auth_mechanism import AuthMechanism, has_configured_cli_oidc
-from vibe.setup.auth._oidc_config import oidc_enabled
+from vibe.setup.auth._oidc_config import (
+    OidcError,
+    OidcFlow,
+    oidc_enabled,
+    resolve_oidc_flow,
+)
 from vibe.setup.auth.api_key_persistence import (
     ProviderCredentialsPersistRequest,
     ProviderCredentialsPersistResult,
     load_api_key,
     persist_api_key,
     persist_provider_credentials,
+    remove_api_key,
     resolve_api_key_provider,
 )
+from vibe.setup.auth.auth_state import AuthState, assess_auth_state
 from vibe.setup.auth.onboarding_context import (
     configured_active_provider_or_reason,
     pinned_console_api_base,
@@ -55,7 +79,7 @@ from vibe.setup.auth.onboarding_context import (
     resolve_active_provider,
     with_console_sign_in_urls,
 )
-from vibe.utils.api_keys import has_resolved_credential
+from vibe.utils.api_keys import has_provider_credential
 
 if TYPE_CHECKING:
     from vibe.app_server._connection_protocol import ClientInfo
@@ -75,6 +99,11 @@ class SetupRequestHandler:
         ],
     ) -> None:
         self._harness_files = harness_files
+        # What the process environment held before any dotenv load decides
+        # whether a present key is the process's own (sign-out hides it) or
+        # one Vibe stored (sign-out removes it). Captured once, like the CLI
+        # controller captures it at construction.
+        self._initial_environment = dict(os.environ)
         # The config a session in a given directory (None: the host's) sees,
         # cached layers included.
         self._session_orchestrator = session_orchestrator
@@ -87,34 +116,92 @@ class SetupRequestHandler:
         client_info: ClientInfo,
         on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
         | None = None,
+        clear_oidc: Callable[[], Awaitable[bool]] | None = None,
+        desktop_credentials: bool = False,
     ) -> ProtocolModel:
         match method:
+            case "setup/auth-status":
+                validate_params(SetupAuthStatusParams, raw_params)
+                response = await self._auth_status()
+            case "setup/sign-out":
+                validate_params(SetupSignOutParams, raw_params)
+                response = await self._sign_out()
+            case "setup/logout":
+                validate_params(SetupLogoutParams, raw_params)
+                response = await self._logout(
+                    client_info,
+                    desktop_credentials=desktop_credentials,
+                    clear_oidc=clear_oidc,
+                )
             case "setup/status":
-                params = validate_wire(SetupStatusParams, raw_params)
-                response = await self._status(params)
+                params = validate_params(SetupStatusParams, raw_params)
+                response = await self._status(
+                    params, client_info, desktop_credentials=desktop_credentials
+                )
             case "setup/store-credential":
-                params = validate_wire(SetupStoreCredentialParams, raw_params)
+                params = validate_params(SetupStoreCredentialParams, raw_params)
                 response = await self._store_credential(
                     params,
                     client_info,
                     on_auth_mechanism_selected=on_auth_mechanism_selected,
+                    desktop_credentials=desktop_credentials,
                 )
             case "setup/load-credential":
-                params = validate_wire(SetupLoadCredentialParams, raw_params)
+                params = validate_params(SetupLoadCredentialParams, raw_params)
                 response = await self._load_credential(params)
             case "setup/submit-choices":
-                params = validate_wire(SetupSubmitChoicesParams, raw_params)
+                params = validate_params(SetupSubmitChoicesParams, raw_params)
                 response = await self._submit_choices(params)
             case _:
                 raise method_not_found(method)
         return response
+
+    async def _logout(
+        self,
+        client_info: ClientInfo,
+        *,
+        desktop_credentials: bool = False,
+        clear_oidc: Callable[[], Awaitable[bool]] | None = None,
+    ) -> SetupLogoutResponse:
+        if client_info.entrypoint == "desktop" or desktop_credentials:
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_REQUEST,
+                "CLI sign-out is not available for Desktop connections",
+            )
+        from vibe.setup.auth.sign_out import CliSignOutError, sign_out_cli
+
+        active_provider: ProviderConfig | None = None
+        try:
+            config = (await self._orchestrator()).config
+            active_provider = configured_active_provider_or_reason(config)[0]
+        except Exception:
+            # A broken config must not prevent the user from clearing credentials.
+            active_provider = None
+        try:
+            result = await sign_out_cli(
+                active_provider=active_provider, clear_oidc=clear_oidc
+            )
+        except CliSignOutError as exc:
+            raise RequestFailure(ProtocolErrorCode.INTERNAL_ERROR, str(exc)) from None
+        return SetupLogoutResponse(
+            signed_out=result.signed_out,
+            cleared_oidc=result.cleared_oidc,
+            cleared_api_key=result.cleared_api_key,
+            env_var_still_set=result.env_var_still_set,
+        )
 
     async def _orchestrator(self) -> ConfigOrchestrator[VibeConfigSchema]:
         # The same source Python's run_cli seeds the wizard from: the fully
         # resolved schema of the default orchestrator, never raw TOML.
         return await build_default_orchestrator(harness_files=self._harness_files)
 
-    async def _status(self, params: SetupStatusParams) -> SetupStatusResponse:
+    async def _status(
+        self,
+        params: SetupStatusParams,
+        client_info: ClientInfo,
+        *,
+        desktop_credentials: bool = False,
+    ) -> SetupStatusResponse:
         config = (await self._orchestrator()).config
         # The failed session's handshake names the provider (the runtime's
         # own resolution path), so the wizard seeds for the provider that
@@ -125,12 +212,39 @@ class SetupRequestHandler:
             else _named_provider(config, params.provider)
         )
         provider = with_console_sign_in_urls(configured, config.console_base_url)
-        env_var = provider.api_key_env_var
         offered, offered_urls_derived = _offered_mistral_provider(config, provider)
-        flag_enabled = oidc_enabled()
-        allow_api_key_setup = _allow_mistral_api_key_setup(flag_enabled=flag_enabled)
+        pinned_console_url = _pinned_console_url()
+        is_desktop = client_info.entrypoint == "desktop" or desktop_credentials
+        is_cli = is_cli_connection(
+            client_info, has_connection_credentials=desktop_credentials
+        )
+        oidc_flag = oidc_enabled()
+        (
+            allow_provider_api_key,
+            allow_offered_api_key,
+            has_api_key,
+            oidc_target_allowed,
+        ) = await asyncio.to_thread(
+            _resolve_setup_status_credentials,
+            is_cli=is_cli,
+            flag_enabled=oidc_flag,
+            provider=provider,
+            offered=offered,
+            pinned_console_url=pinned_console_url,
+        )
+        oidc_active = not is_desktop and oidc_flag and oidc_target_allowed
+        allow_api_key_setup = (
+            allow_offered_api_key
+            if allow_offered_api_key is not None
+            else allow_provider_api_key
+        )
         return SetupStatusResponse(
-            provider=_provider_view(provider),
+            provider=_provider_view(
+                provider,
+                allow_mistral_api_key_setup=(
+                    allow_provider_api_key if oidc_flag else None
+                ),
+            ),
             console_base_url=config.console_base_url,
             vibe_base_url=config.vibe_base_url,
             active_model=_active_model(config),
@@ -138,19 +252,59 @@ class SetupRequestHandler:
             supports_browser_sign_in=provider.supports_browser_sign_in,
             # An empty env var names no secret to resolve, exactly as
             # require_active_provider_api_key skips such providers.
-            has_api_key=not env_var or has_resolved_credential(env_var),
+            has_api_key=has_api_key,
             enable_system_trust_store=config.enable_system_trust_store,
-            pinned_console_url=_pinned_console_url(),
+            pinned_console_url=pinned_console_url,
             sign_in_urls_derived=provider != configured,
-            mistral_provider=_provider_view(offered) if offered is not None else None,
+            mistral_provider=(
+                _provider_view(
+                    offered,
+                    allow_mistral_api_key_setup=(
+                        allow_offered_api_key if oidc_flag else None
+                    ),
+                )
+                if offered is not None
+                else None
+            ),
             mistral_sign_in_urls_derived=offered_urls_derived,
-            oidc_enabled=flag_enabled,
-            allow_mistral_api_key_setup=(allow_api_key_setup if flag_enabled else None),
+            # The extension's sign-in surface rides the CLI OIDC flow, so
+            # the env pair bypasses both the desktop and target gates.
+            oidc_enabled=oidc_active
+            or (_uses_extension_oidc(MISTRAL_API_KEY_ENV) and oidc_flag),
+            oidc_flow=_resolved_oidc_flow(
+                flag_enabled=oidc_active
+                or (_uses_extension_oidc(MISTRAL_API_KEY_ENV) and oidc_flag)
+            ),
+            allow_mistral_api_key_setup=(allow_api_key_setup if oidc_flag else None),
             active_credential_source=await active_credential_source(provider),
             mistral_active_credential_source=(
                 await active_credential_source(offered) if offered is not None else None
             ),
         )
+
+    async def _auth_status(self) -> SetupAuthStatusResponse:
+        provider = _seed_provider((await self._orchestrator()).config)
+        return _auth_status_response(
+            provider,
+            initial_environment=self._initial_environment,
+            pinned_console_url=_pinned_console_url(),
+        )
+
+    async def _sign_out(self) -> ProtocolModel:
+        provider = _seed_provider((await self._orchestrator()).config)
+        state = _assess_provider(provider, self._initial_environment)
+        if not state.sign_out_available:
+            raise RequestFailure(
+                ProtocolErrorCode.INVALID_PARAMS,
+                f"Sign out is not available for auth state: {state.kind.value}",
+            )
+        try:
+            await asyncio.to_thread(remove_api_key, provider)
+        except (OSError, ValueError, KeyringError) as exc:
+            raise RequestFailure(
+                ProtocolErrorCode.INTERNAL_ERROR, f"Failed to sign out: {exc}"
+            ) from exc
+        return ProtocolModel()
 
     async def _store_credential(
         self,
@@ -159,15 +313,35 @@ class SetupRequestHandler:
         *,
         on_auth_mechanism_selected: Callable[[AuthMechanism], AuthMechanism | None]
         | None = None,
+        desktop_credentials: bool = False,
     ) -> SetupStoreCredentialResponse:
         orchestrator = await self._credential_orchestrator(params)
         provider = _named_provider(orchestrator.config, params.provider)
         target_provider = resolve_api_key_provider(provider)
-        # While the experimental OIDC flag is on without a persisted API-key
-        # setup, keep rejecting Mistral API-key writes when OIDC is active.
+        is_cli = is_cli_connection(
+            client_info, has_connection_credentials=desktop_credentials
+        )
+        # CLI / ACP connections always allow storing an explicit Mistral API
+        # key as a fallback even while CLI OIDC is active (persisting
+        # ``auth_mechanism.json = "api_key"`` and rebinding the connection).
+        # Non-CLI connections (including Desktop / host-authenticated ones,
+        # which cannot read the shared CLI keyring slot back or update CLI
+        # ``auth_mechanism.json``) remain gated for default Mistral SaaS while
+        # CLI OIDC is active. Custom/on-prem consoles and third-party
+        # providers remain unaffected.
         if (
-            target_provider.api_key_env_var == "MISTRAL_API_KEY"
-            and not _allow_mistral_api_key_setup()
+            not is_cli
+            and target_provider.api_key_env_var == "MISTRAL_API_KEY"
+            and not await asyncio.to_thread(
+                _allow_mistral_api_key_store,
+                is_cli=is_cli,
+                custom_domain=params.custom_domain,
+                provider=with_console_sign_in_urls(
+                    target_provider, orchestrator.config.console_base_url
+                ),
+                pinned_console_url=_pinned_console_url(),
+                desktop=client_info.entrypoint == "desktop" or desktop_credentials,
+            )
         ):
             raise RequestFailure(
                 ProtocolErrorCode.INVALID_PARAMS,
@@ -182,15 +356,21 @@ class SetupRequestHandler:
             orchestrator=orchestrator,
             launch_context=_launch_context(client_info),
             custom_domain=params.custom_domain,
+            persist_cli_auth_mechanism=is_cli,
         )
         response = _store_response(outcome)
+        if response.outcome == "completed" and exports_same_key(
+            target_provider.api_key_env_var, params.api_key
+        ):
+            response = response.model_copy(update={"same_as_process_env": True})
+        is_first_party_mistral_key = target_provider.backend == Backend.MISTRAL and (
+            not target_provider.api_key_env_var
+            or target_provider.api_key_env_var == "MISTRAL_API_KEY"
+        )
         if (
-            response.outcome == "completed"
-            and target_provider.backend == Backend.MISTRAL
-            and (
-                not target_provider.api_key_env_var
-                or target_provider.api_key_env_var == "MISTRAL_API_KEY"
-            )
+            is_cli
+            and response.outcome == "completed"
+            and is_first_party_mistral_key
             and on_auth_mechanism_selected is not None
         ):
             bound = on_auth_mechanism_selected(AuthMechanism.API_KEY)
@@ -276,15 +456,124 @@ class SetupRequestHandler:
         return ["theme"]
 
 
-def _allow_mistral_api_key_setup(*, flag_enabled: bool | None = None) -> bool:
-    """Whether ``setup/store-credential`` accepts a Mistral API key.
+def _resolve_setup_status_credentials(
+    *,
+    is_cli: bool,
+    flag_enabled: bool,
+    provider: ProviderConfig,
+    offered: ProviderConfig | None,
+    pinned_console_url: str | None,
+) -> tuple[bool, bool | None, bool, bool]:
+    allow_provider = _allow_mistral_api_key_setup(
+        is_cli=is_cli,
+        flag_enabled=flag_enabled,
+        provider=provider,
+        pinned_console_url=pinned_console_url,
+    )
+    allow_offered = (
+        _allow_mistral_api_key_setup(
+            is_cli=is_cli,
+            flag_enabled=flag_enabled,
+            provider=offered,
+            pinned_console_url=pinned_console_url,
+        )
+        if offered is not None
+        else None
+    )
+    has_api_key = has_provider_credential(provider)
+    oidc_target = offered if offered is not None else provider
+    from vibe.setup.auth.auth_state import supports_cli_oidc_provider
 
-    Checks the configured CLI mechanism rather than the ephemeral shell-key
-    override so an exported ``MISTRAL_API_KEY`` cannot unlock API-key setup or
-    overwrite persisted ``oidc`` while ``VIBE_CLI_OIDC_ENABLED`` is on.
+    oidc_target_allowed = supports_cli_oidc_provider(oidc_target)
+    return allow_provider, allow_offered, has_api_key, oidc_target_allowed
+
+
+def _allow_mistral_api_key_setup(
+    *,
+    is_cli: bool = False,
+    flag_enabled: bool | None = None,
+    custom_domain: bool = False,
+    provider: ProviderConfig | None = None,
+    pinned_console_url: str | None = None,
+) -> bool:
+    """Whether ``setup/status`` offers Mistral API-key setup.
+
+    CLI connections (``cli``, ``programmatic``, ``acp`` without host-provided
+    connection credentials) always allow explicit API-key setup as a fallback
+    even while ``VIBE_CLI_OIDC_ENABLED`` is on; storing a key persists
+    ``auth_mechanism.json = "api_key"`` and rebinds the connection.
+
+    Non-CLI connections (Desktop / host-authenticated clients, which cannot
+    read the shared CLI keyring slot back) check the configured CLI mechanism
+    rather than an ephemeral shell-key override so an exported
+    ``MISTRAL_API_KEY`` cannot unlock writes into the CLI slot while
+    ``VIBE_CLI_OIDC_ENABLED`` is on. Custom/on-prem consoles (explicit
+    custom-domain sign-in, admin-pinned console URL, or a provider not
+    targeting the default Mistral platform) keep API-key setup available.
     """
+    if is_cli or custom_domain or pinned_console_url is not None:
+        return True
+    if provider is not None:
+        from vibe.setup.auth.auth_state import supports_cli_oidc_provider
+
+        if not supports_cli_oidc_provider(provider):
+            return True
+    # The VS Code extension's app-server spawns with the env pair
+    # (``VIBE_CLI_OIDC_ENABLED`` + ``VIBE_EXTENSION_KEY_FALLBACK``) and offers
+    # its own sign-in surfaces, so status keeps offering API-key setup there.
+    if _uses_extension_oidc(MISTRAL_API_KEY_ENV):
+        return True
     enabled = oidc_enabled() if flag_enabled is None else flag_enabled
     return not (enabled and has_configured_cli_oidc())
+
+
+def _allow_mistral_api_key_store(
+    *,
+    is_cli: bool = False,
+    flag_enabled: bool | None = None,
+    custom_domain: bool = False,
+    provider: ProviderConfig | None = None,
+    pinned_console_url: str | None = None,
+    desktop: bool = False,
+) -> bool:
+    """Whether ``setup/store-credential`` accepts a Mistral API key.
+
+    Same gate as ``setup/status``, except a plain (non-desktop,
+    non-host-authenticated) connection without an exported shell
+    ``MISTRAL_API_KEY`` may still store its own persisted key while the CLI
+    is configured for OIDC — the extension stores its key through this path,
+    and a successful write cancels any in-flight OIDC sign-in. An exported
+    shell key must not unlock the write, and desktop/host-authenticated
+    connections are rejected because they cannot read the shared CLI keyring
+    slot back. CLI connections always allow the write as a fallback, like
+    ``setup/status`` does.
+    """
+    if is_cli or custom_domain or pinned_console_url is not None:
+        return True
+    if provider is not None:
+        from vibe.setup.auth.auth_state import supports_cli_oidc_provider
+
+        if not supports_cli_oidc_provider(provider):
+            return True
+    enabled = oidc_enabled() if flag_enabled is None else flag_enabled
+    if not enabled or not has_configured_cli_oidc():
+        return True
+    if os.environ.get("MISTRAL_API_KEY") or desktop:
+        return False
+    return True
+
+
+def _resolved_oidc_flow(*, flag_enabled: bool) -> OidcFlow | None:
+    """Server-resolved OIDC flow for onboarding copy; ``None`` when OIDC is
+    disabled or ``VIBE_CLI_OIDC_FLOW`` is invalid (so ``setup/status`` never
+    fails on a bad env override before sign-in starts).
+    """
+    if not flag_enabled:
+        return None
+    try:
+        return resolve_oidc_flow()
+    except OidcError:
+        return None
 
 
 def _seed_provider(config: VibeConfigSchema) -> ProviderConfig:
@@ -292,7 +581,9 @@ def _seed_provider(config: VibeConfigSchema) -> ProviderConfig:
     return resolve_active_provider(config)
 
 
-def _provider_view(provider: ProviderConfig) -> SetupProviderView:
+def _provider_view(
+    provider: ProviderConfig, *, allow_mistral_api_key_setup: bool | None = None
+) -> SetupProviderView:
     return SetupProviderView(
         name=provider.name,
         api_base=provider.api_base,
@@ -300,6 +591,7 @@ def _provider_view(provider: ProviderConfig) -> SetupProviderView:
         browser_auth_base_url=provider.browser_auth_base_url,
         browser_auth_api_base_url=provider.browser_auth_api_base_url,
         browser_auth_allow_origin_rewrite=provider.browser_auth_allow_origin_rewrite,
+        allow_mistral_api_key_setup=allow_mistral_api_key_setup,
     )
 
 
@@ -344,6 +636,88 @@ def _pinned_console_url() -> str | None:
     from vibe.setup.auth.onboarding_context import pinned_console_url_from_env
 
     return pinned_console_url_from_env()
+
+
+def _assess_provider(
+    provider: ProviderConfig, initial_environment: dict[str, str]
+) -> AuthState:
+    """Assess the provider's auth state the way the CLI controller does.
+
+    The dotenv load mirrors the controller's: it injects the env file's values
+    into the process environment, and the pre-load capture decides whether a
+    present key is the process's own.
+    """
+    load_dotenv_values(env_path=GLOBAL_ENV_FILE.path)
+    return assess_auth_state(
+        provider,
+        process_env_had_value_before_dotenv_load=bool(
+            provider.api_key_env_var
+            and initial_environment.get(provider.api_key_env_var)
+        ),
+    )
+
+
+def _auth_status_response(
+    provider: ProviderConfig,
+    *,
+    initial_environment: dict[str, str],
+    pinned_console_url: str | None,
+) -> SetupAuthStatusResponse:
+    state = _assess_provider(provider, initial_environment)
+    base_url = provider.browser_auth_base_url
+    custom = (
+        base_url
+        if base_url and base_url != DEFAULT_MISTRAL_BROWSER_AUTH_BASE_URL
+        else None
+    )
+    if pinned_console_url is not None:
+        custom, locked = pinned_console_url, True
+    else:
+        locked = False
+    return SetupAuthStatusResponse(
+        authenticated=state.can_use_active_provider,
+        auth_state=cast(
+            Literal[
+                "signed_out",
+                "auth_not_required",
+                "os_keyring",
+                "vibe_home_env_file",
+                "process_env",
+                "unsupported_provider",
+            ],
+            state.kind.value,
+        ),
+        sign_out_available=state.sign_out_available,
+        custom_domain=custom,
+        custom_domain_locked=locked,
+    )
+
+
+def _pin_provider_to_console_url(provider: ProviderConfig, pin: str) -> ProviderConfig:
+    """The provider's browser-auth URLs pinned to the admin console URL.
+
+    A split-horizon API base configured for the pinned console is preserved;
+    otherwise the API base is the pin's own `/api` (single host, no origin
+    rewrite).
+    """
+    from vibe.setup.auth.onboarding_context import (
+        browser_auth_requires_origin_rewrite,
+        pinned_console_api_base,
+        resolve_browser_auth_urls,
+    )
+
+    browser_base, browser_api_base = resolve_browser_auth_urls(
+        pin, pinned_console_api_base(provider, pin)
+    )
+    return provider.model_copy(
+        update={
+            "browser_auth_base_url": browser_base,
+            "browser_auth_api_base_url": browser_api_base,
+            "browser_auth_allow_origin_rewrite": browser_auth_requires_origin_rewrite(
+                browser_base, browser_api_base
+            ),
+        }
+    )
 
 
 def _pinned_console_account_base(provider: ProviderConfig, pin: str) -> str:

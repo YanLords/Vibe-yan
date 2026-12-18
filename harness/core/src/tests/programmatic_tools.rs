@@ -227,6 +227,7 @@ fn programmatic_pre_tool_skip_commits_the_normalized_result() {
     assert_eq!(observations[0]["type"], "tool_result_committed");
     assert_eq!(observations[0]["action_id"], tool_action_id);
     assert_eq!(observations[0]["call_id"], tool_call_id);
+    assert!(observations[0].get("duration_ms").is_none());
     assert_eq!(
         observations[0]["call"],
         hook_action["input"]["tool_call"]["call"]
@@ -329,6 +330,7 @@ fn programmatic_pre_tool_skip_without_visible_reason_keeps_the_generic_message()
         .as_array()
         .expect("observations are an array");
     assert_eq!(observations[0]["type"], "tool_result_committed");
+    assert!(observations[0].get("duration_ms").is_none());
     assert_eq!(observations[0]["result"]["error"]["code"], "tool_skipped");
     assert_eq!(observations[0]["result"]["content"], reason);
     assert_eq!(
@@ -510,6 +512,7 @@ fn programmatic_post_tool_failure_commits_only_the_hook_failure() {
     assert_eq!(observations[0]["type"], "tool_result_committed");
     assert_eq!(observations[0]["action_id"], tool_action["action_id"]);
     assert_eq!(observations[0]["call_id"], tool_action["call_id"]);
+    assert_eq!(observations[0]["duration_ms"], 1);
     assert_eq!(observations[0]["result"]["type"], "failure");
     assert_eq!(observations[0]["result"]["error"]["code"], "hook_timeout");
     assert_eq!(
@@ -588,12 +591,12 @@ fn parallel_programmatic_tools_survive_checkpoint_restore() {
 
     // Do
     let uninterrupted_second = accepted_value(uninterrupted.apply(input(3, second_result.clone())));
-    let restored_second = accepted_value(restored.apply(input(1, second_result)));
+    let restored_second = accepted_value(restored.apply(input_at(1, 3, second_result)));
     let uninterrupted_checkpoint_after_second = checkpoint_value(&uninterrupted);
     let restored_checkpoint_after_second = checkpoint_value(&restored);
     let uninterrupted_completed =
         accepted_value(uninterrupted.apply(input(4, first_result.clone())));
-    let restored_completed = accepted_value(restored.apply(input(2, first_result)));
+    let restored_completed = accepted_value(restored.apply(input_at(2, 4, first_result)));
 
     // Assert
     assert_eq!(
@@ -1150,4 +1153,102 @@ fn program_result_projection_is_safe_and_restore_stable() {
     assert!(!serialized.contains("client-visible-only"));
     assert!(!serialized.contains("client-secret"));
     assert_eq!(checkpoint_value(&live), checkpoint_value(&restored));
+}
+
+/// The `programmatic_read` action that reads `path`, in an accepted result.
+fn read_action<'a>(result: &'a Value, path: &str) -> Option<&'a Value> {
+    result["transition"]["next"]["directives"]
+        .as_array()
+        .expect("next directives are an array")
+        .iter()
+        .map(|directive| &directive["action"])
+        .find(|action| action["call"]["arguments"]["path"] == path)
+}
+
+///
+/// *Prepare*: A session under the 1 s round limit a Workflows host sets, with two programs of one
+/// completion waiting for file reads; the second reads another file once its read returns.
+/// *Do*: Apply the first read result, wait past the limit, then apply the second one either with
+/// the same determinism time (the same Host step) or with a later one.
+/// *Assert*: In the same step, the second program finds the step's deadline passed: it ends at
+/// once with the message that it had no time left, without the next read. In a later step it gets
+/// a deadline of its own and asks for the next read.
+///
+#[rstest::rstest]
+#[case::same_step(3, false)]
+#[case::new_step(4, true)]
+fn inputs_with_one_determinism_time_share_one_round_deadline(
+    #[case] second_time_offset_ms: u64,
+    #[case] second_reads_on: bool,
+) {
+    // Prepare
+    let mut config = config();
+    config.settings.tools.programmatic.max_round_ms = Some(1_000);
+    let mut session = HarnessSession::create(config).expect("session creates");
+    let started = accepted_value(session.apply(input(
+        1,
+        user_message("turn-host-step", "read the files", "queue"),
+    )));
+    let pending = accepted_value(session.apply(input(
+        2,
+        run_typescript_completion(
+            dispatched_action_id(&started),
+            &[
+                (
+                    "program-first",
+                    "async function main() { return tools.file_system.read_file({ path: 'first.txt' }); }",
+                ),
+                (
+                    "program-second",
+                    "async function main() { await tools.file_system.read_file({ path: 'second.txt' }); return tools.file_system.read_file({ path: 'third.txt' }); }",
+                ),
+            ],
+        ),
+    )));
+    let first_read = read_action(&pending, "first.txt").expect("first program reads");
+    let second_read = read_action(&pending, "second.txt").expect("second program reads");
+
+    // Do
+    accepted_value(session.apply(input_at(
+        3,
+        3,
+        programmatic_read_result(first_read, "first"),
+    )));
+    // Longer than the limit, as when the first input's programs computed that long. Sleeping
+    // keeps the process's one isolate free for the other tests.
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    let second = accepted_value(session.apply(input_at(
+        4,
+        second_time_offset_ms,
+        programmatic_read_result(second_read, "second"),
+    )));
+
+    // Assert
+    assert_eq!(
+        read_action(&second, "third.txt").is_some(),
+        second_reads_on,
+        "{second}"
+    );
+    if !second_reads_on {
+        let text = parent_tool_message(&second, "program-second").to_string();
+        assert!(text.contains("had no time left to run"), "{text}");
+        assert!(text.contains("its 1 s execution limit"), "{text}");
+        assert_eq!(
+            finished_tool_error_code(&second, "program-second"),
+            Some("program_round_no_time_left"),
+            "{second}"
+        );
+    }
+}
+
+/// The error code of the `tool_execution_finished` observation for `call_id`, if it failed.
+fn finished_tool_error_code<'a>(result: &'a Value, call_id: &str) -> Option<&'a str> {
+    result["transition"]["observations"]
+        .as_array()
+        .expect("observations are an array")
+        .iter()
+        .find(|observation| {
+            observation["type"] == "tool_execution_finished" && observation["call_id"] == call_id
+        })?["result"]["error"]["code"]
+        .as_str()
 }

@@ -20,6 +20,7 @@ from vibe.core.git.repo import (
     RepoPaths,
     _git_python,
     _repository_filter_overrides,
+    commit_is_stored,
     has_indexed_submodules,
     repository_is_trusted,
     sanitized_git,
@@ -52,6 +53,7 @@ from vibe.core.git.worktree.record import (
     WorktreeRecord,
     WorktreeRecordError,
     WorktreeRecoveryRecord,
+    WorktreeRemovalRunningError,
     managed_bucket_name,
     unattached_and_young,
     worktree_prune_lock,
@@ -89,6 +91,10 @@ def snapshot_ref(name: str, commit: str) -> str:
 
 
 class WorktreeError(GitError): ...
+
+
+class WorktreeBeingRemovedError(WorktreeError):
+    """A removal of the worktree is running, so nothing can take hold of it."""
 
 
 class BrokenCheckoutError(WorktreeError): ...
@@ -144,29 +150,53 @@ class PreparedWorktree:
     # None when copy-on-write creation was not asked for, or nothing was created.
     copy_on_write: CopyOnWriteOutcome | None = None
     checkout_ms: int | None = None
+    # The named branch existed before, locally or on the remote, rather than
+    # starting fresh from the base.
+    continues_branch: bool = False
 
     def inspect_for_cleanup(self) -> WorktreeCleanupState:
         """Inspect worktree state relative to the session-start HEAD.
 
         Commit counts intentionally use the worktree's current HEAD instead of
-        the named branch so detached-HEAD commits still block cleanup.
+        the named branch so detached-HEAD commits still block cleanup. The
+        walk stops at a parent that is not stored locally and does not count
+        it. A count of zero still means HEAD is reachable from the
+        session-start commit. When the session-start commit itself is not
+        stored, or when Git cannot walk past a commit that is not stored,
+        the commits are not counted, the checkout counts as not clean, and
+        its whole contents are saved before any removal. With the start
+        commit missing, an untrusted repository's snapshot refuses, since a
+        removed submodule can no longer be told apart.
         """
-        git = _git_python()
+        git = _git_python(self.root)
         try:
             repo = git.repo(self.root)
             options = untrusted_status_options(
                 repo, self.trust_store, trust_root=self.repo_root
-            )
-            has_ignored_submodules = bool(
-                options and has_indexed_submodules(repo, base_commit=self.base_commit)
             )
             status_lines = (
                 _unhooked(repo, trust_store=self.trust_store, trust_root=self.repo_root)
                 .status("--porcelain", "--untracked-files=all", *options)
                 .splitlines()
             )
-            new_commit_count = int(
-                repo.git.rev_list("--count", f"{self.base_commit}..HEAD").strip()
+            start_commit_missing = not commit_is_stored(repo, self.base_commit)
+            new_commit_count: int | None = None
+            if not start_commit_missing:
+                for walk in (("--missing=allow-any", "--count"), ("--count",)):
+                    try:
+                        new_commit_count = int(
+                            repo.git.rev_list(
+                                *walk, f"{self.base_commit}..HEAD"
+                            ).strip()
+                        )
+                    except git.git_command_error:
+                        continue
+                    break
+            has_ignored_submodules = bool(
+                options
+                and has_indexed_submodules(
+                    repo, base_commit=None if start_commit_missing else self.base_commit
+                )
             )
         except (git.invalid_git_repository_error, git.no_such_path_error) as e:
             raise BrokenCheckoutError(
@@ -180,6 +210,7 @@ class PreparedWorktree:
             or any(not line.startswith("??") for line in status_lines),
             has_untracked_files=any(line.startswith("??") for line in status_lines),
             new_commit_count=new_commit_count,
+            start_commit_missing=start_commit_missing,
         )
 
     def snapshot(self, *, admin_dir: Path | None = None) -> str:
@@ -208,7 +239,7 @@ class PreparedWorktree:
         ``GIT_WORK_TREE`` pinned so a live ``.git`` file or ``commondir`` is
         never re-read.
         """
-        git = _git_python()
+        git = _git_python(self.root)
         try:
             with git.repo(self.root if admin_dir is None else admin_dir) as repo:
                 env: dict[str, str] = {}
@@ -222,9 +253,19 @@ class PreparedWorktree:
                     if not repository_is_trusted(
                         repo, self.trust_store, trust_root=self.repo_root
                     ):
-                        if has_indexed_submodules(repo, base_commit=self.base_commit):
+                        start_commit = (
+                            self.base_commit
+                            if commit_is_stored(repo, self.base_commit)
+                            else None
+                        )
+                        if has_indexed_submodules(repo, base_commit=start_commit):
                             raise UntrustedSnapshotError(
                                 "Cannot safely snapshot untrusted submodule contents; keep the worktree."
+                            )
+                        if start_commit is None:
+                            raise UntrustedSnapshotError(
+                                "Cannot safely snapshot without the commit the worktree "
+                                "started from; keep the worktree."
                             )
                         if _repository_filter_overrides(
                             repo, cwd=self.root if admin_dir is not None else None
@@ -276,7 +317,7 @@ class PreparedWorktree:
         return ref
 
     def remove(self, *, delete_branch: bool = True) -> None:
-        git = _git_python()
+        git = _git_python(self.repo_root)
         try:
             repo = git.repo(self.repo_root)
             repo.git.worktree("remove", "--force", str(self.root))
@@ -344,7 +385,8 @@ class WorktreeRelease:
 class WorktreeCleanupState:
     has_uncommitted_changes: bool
     has_untracked_files: bool
-    new_commit_count: int
+    new_commit_count: int | None
+    start_commit_missing: bool
 
     @property
     def is_clean(self) -> bool:
@@ -361,7 +403,14 @@ class WorktreeCleanupState:
             reasons.append("uncommitted changes")
         if self.has_untracked_files:
             reasons.append("untracked files")
-        if self.new_commit_count:
+        if self.new_commit_count is None:
+            why = (
+                "the commit it started from is missing locally"
+                if self.start_commit_missing
+                else "its commits could not be counted"
+            )
+            reasons.append(f"its whole checkout ({why})")
+        elif self.new_commit_count:
             noun = "commit" if self.new_commit_count == 1 else "commits"
             reasons.append(f"{self.new_commit_count} {noun} added during this session")
         return tuple(reasons)
@@ -484,7 +533,8 @@ class WorktreeRepository:
             and not (self.worktree_root / name).exists()
             and self._checked_out(branch)
         ):
-            start_point, branch = branch, self._unused_branch(name)
+            # Qualified: a tag of the same name makes the short one ambiguous.
+            start_point, branch = f"refs/heads/{branch}", self._unused_branch(name)
         branch = name if branch is None else branch
         self._git.validate_branch(branch)
 
@@ -511,13 +561,16 @@ class WorktreeRepository:
             pending_hold = managed.hold_for_attachment()
             try:
                 _validate_existing_worktree(target, branch, paths.common_git_dir)
-                return self._build_prepared(
-                    name,
-                    branch,
-                    target,
-                    created=False,
-                    branch_created=False,
-                    pending_hold=pending_hold,
+                return replace(
+                    self._build_prepared(
+                        name,
+                        branch,
+                        target,
+                        created=False,
+                        branch_created=False,
+                        pending_hold=pending_hold,
+                    ),
+                    continues_branch=True,
                 )
             except BaseException:
                 if pending_hold is not None:
@@ -529,10 +582,12 @@ class WorktreeRepository:
             ) from e
 
         branch_created = not self._git.branch_exists(branch)
+        continues_branch = not branch_created
         # A branch only the remote has (a PR's) is continued, not restarted
         # from the default branch under the same name.
         if branch_created and start_point is None:
             start_point = self._git.remote_branch_ref(branch)
+            continues_branch = start_point is not None
         record = WorktreeRecord.new(
             name=name,
             branch=branch,
@@ -543,7 +598,7 @@ class WorktreeRepository:
         # would let a crash leave a worktree with no ownership record, which all
         # automatic cleanup must treat as unmanaged.
         self._record_starting_claim(claim, record, target)
-        return self._create(
+        prepared = self._create(
             claim,
             record,
             target,
@@ -552,6 +607,7 @@ class WorktreeRepository:
             on_progress=on_progress,
             base=base,
         )
+        return replace(prepared, continues_branch=continues_branch)
 
     def prepare_auto(
         self,
@@ -711,7 +767,7 @@ class WorktreeRepository:
         ref = self._git.remote_default_branch_ref()
         if ref is None:
             return None
-        remote, _, branch = ref.partition("/")
+        remote, _, branch = ref.removeprefix("refs/remotes/").partition("/")
         if on_progress is not None:
             on_progress(WorktreeCreationProgress(WorktreeCreationPhase.FETCHING))
         try:
@@ -839,10 +895,73 @@ class WorktreeRepository:
                 branch_created=True,
                 start_point=recovery.snapshot_ref,
             )
+            return self._uncommit_snapshot(
+                claim, record, restored, recovery.snapshot_ref
+            )
         except BaseException:
             claim.finish_starting()
             raise
-        return restored
+
+    def _uncommit_snapshot(
+        self,
+        claim: WorktreeClaim,
+        record: WorktreeRecord,
+        restored: PreparedWorktree,
+        snapshot_ref: str,
+    ) -> PreparedWorktree:
+        """Put the restored branch back on the snapshot's parent, the commit the
+        worktree had checked out, and keep the snapshot's files as uncommitted
+        changes.
+
+        The snapshot commit is Vibe's, unsigned, and never meant to be pushed:
+        left as the branch tip it blocks pushes to repositories that require
+        signed commits. A mixed reset moves only the branch and the index; the
+        files stay as the snapshot wrote them, so changes that were staged come
+        back unstaged. If HEAD is not the snapshot, the snapshot changes a
+        submodule (the reset would drop the gitlink from the index) or the
+        reset fails, the worktree is still restored, on the snapshot commit as
+        before.
+        """
+        git = _git_python()
+        try:
+            with git.repo(restored.root) as repo:
+                unhooked = partial(
+                    _unhooked,
+                    repo,
+                    trust_store=self._git.trust_store,
+                    trust_root=self._paths.repo_root,
+                )
+                # Through git, not GitPython's commit objects, which cannot read
+                # reftable refs or SHA-256 ids.
+                head, *parents = (
+                    unhooked().rev_list("--parents", "-n", "1", "HEAD").split()
+                )
+                snapshot = unhooked().rev_parse(
+                    "--verify", f"{snapshot_ref}^{{commit}}"
+                )
+                if head != snapshot.strip() or len(parents) != 1:
+                    raise GitError("HEAD is not the snapshot commit")
+                base_commit = parents[0]
+                changes = unhooked().diff_tree("-r", "--raw", base_commit, head)
+                # Raw lines start ":<old mode> <new mode> ...".
+                if any(
+                    "160000" in line.lstrip(":").split()[:2]
+                    for line in changes.splitlines()
+                ):
+                    raise GitError("snapshot changes a submodule")
+                unhooked().reset("--quiet", "--mixed", base_commit)
+        except (
+            git.invalid_git_repository_error,
+            git.git_command_error,
+            GitError,
+            ValueError,
+        ) as e:
+            logger.warning(
+                "Restored worktree %s keeps its snapshot commit: %s", restored.root, e
+            )
+            return restored
+        claim.write(record.model_copy(update={"base_commit": base_commit}))
+        return replace(restored, base_commit=base_commit)
 
     def _unused_branch(self, preferred: str) -> str:
         for suffix in range(1, _MAX_AUTO_WORKTREE_ATTEMPTS + 1):
@@ -1010,8 +1129,12 @@ class ManagedWorktree:
                 return None
             try:
                 self.claim.add_holder(holder_id)
+            except WorktreeRemovalRunningError as exc:
+                raise WorktreeBeingRemovedError(
+                    f"Worktree {self.root} is being removed."
+                ) from exc
             except WorktreeRecordError as exc:
-                raise WorktreeError(f"Worktree {self.root} is being removed.") from exc
+                raise WorktreeError(f"Worktree {self.root}: {exc}") from exc
         return PendingSessionHold(claim=self.claim, holder_id=holder_id)
 
     def hold(
@@ -1032,8 +1155,12 @@ class ManagedWorktree:
         try:
             try:
                 self.claim.add_holder(session_id)
+            except WorktreeRemovalRunningError as exc:
+                raise WorktreeBeingRemovedError(
+                    f"Worktree {self.root} is being removed."
+                ) from exc
             except WorktreeRecordError as exc:
-                raise WorktreeError(f"Worktree {self.root} is being removed.") from exc
+                raise WorktreeError(f"Worktree {self.root}: {exc}") from exc
         finally:
             if pending_hold is not None:
                 pending_hold.release()
@@ -1553,7 +1680,7 @@ class ManagedWorktree:
         trust_store: TrustedFoldersManager | None = None,
     ) -> None:
         self.claim.delete_recovery()
-        git = _git_python()
+        git = _git_python(recovery.repo_root)
         try:
             with git.repo(recovery.repo_root) as repository:
                 _unhooked(
@@ -1873,11 +2000,18 @@ class ManagedWorktree:
             # the ref is what keeps them reachable.
             logger.info(
                 "Removed worktree %s after saving %s. Recover it with: "
-                "git -C %s switch -c %s %s",
+                "git -C %s switch -c %s %s; then, to uncommit the snapshot: "
+                # Unlike `reset HEAD~1`, moves only that branch, and only if it
+                # is still at the snapshot, so it is safe after a failed switch.
+                "git -C %s update-ref refs/heads/%s %s~1 %s",
                 root,
                 ", ".join(state.reasons) or "its current state",
                 record.repo_root,
                 self.claim.name,
+                snapshot,
+                record.repo_root,
+                self.claim.name,
+                snapshot,
                 snapshot,
             )
         return WorktreeRelease(
@@ -2133,21 +2267,28 @@ def _checkout_signature(
     )
 
 
-_MAX_GITDIR_POINTER_BYTES = 4096
+_MAX_GIT_METADATA_BYTES = 4096
+
+
+def _read_git_metadata(path: Path) -> bytes | None:
+    """A small regular file at ``path``, its parent already resolved, or None."""
+    if _is_link_entry(path):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags | getattr(os, "O_BINARY", 0))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_GIT_METADATA_BYTES:
+            return None
+        raw_bytes = os.read(fd, _MAX_GIT_METADATA_BYTES + 1)
+    finally:
+        os.close(fd)
+    return None if len(raw_bytes) > _MAX_GIT_METADATA_BYTES else raw_bytes
 
 
 def parse_gitdir_pointer(dot_git: Path) -> Path | None:
     try:
-        info = os.lstat(dot_git)
-        if (
-            _is_link_entry(dot_git)
-            or not stat.S_ISREG(info.st_mode)
-            or info.st_size > _MAX_GITDIR_POINTER_BYTES
-        ):
-            return None
-        with dot_git.open("rb") as handle:
-            raw_bytes = handle.read(_MAX_GITDIR_POINTER_BYTES + 1)
-        if len(raw_bytes) > _MAX_GITDIR_POINTER_BYTES:
+        if (raw_bytes := _read_git_metadata(dot_git)) is None:
             return None
         first_line = raw_bytes.decode("utf-8", errors="replace").splitlines()[0]
         raw = (
@@ -2222,7 +2363,7 @@ def _all_finished(
 
 
 def _checkout_admin_dir(root: Path) -> Path:
-    git = _git_python()
+    git = _git_python(root)
     try:
         with git.repo(root) as repo:
             admin = Path(repo.git.rev_parse("--absolute-git-dir").strip())
@@ -2293,17 +2434,18 @@ def _is_empty_or_git_file_only(root: Path) -> bool:
 
 
 def _resolve_commondir(git_dir: Path) -> Path:
-    commondir = git_dir / "commondir"
     try:
-        if _is_link_entry(commondir) or not stat.S_ISREG(os.lstat(commondir).st_mode):
+        if (raw_bytes := _read_git_metadata(git_dir / "commondir")) is None:
             return git_dir
-        lines = commondir.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return git_dir
-    rel = lines[0].strip() if lines else ""
-    if rel and "\x00" not in rel:
-        rel_path = Path(rel)
-        return (rel_path if rel_path.is_absolute() else git_dir / rel_path).resolve()
+        lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+        rel = lines[0].strip() if lines else ""
+        if rel and "\x00" not in rel:
+            rel_path = Path(rel)
+            return (
+                rel_path if rel_path.is_absolute() else git_dir / rel_path
+            ).resolve()
+    except (OSError, RuntimeError, ValueError):
+        pass
     return git_dir
 
 
@@ -2441,7 +2583,7 @@ def _forget_checkout(
     shutil.rmtree(admin, onexc=_ignore_vanished)
     if branch is None:
         return
-    git = _git_python()
+    git = _git_python(repo_root)
     try:
         with git.repo(repo_root) as repo:
             if GitRepo(repo).branch_exists(branch):
@@ -2571,6 +2713,47 @@ def _delete_record_for(target: Path) -> None:
         claim.delete()
 
 
+def own_worktrees_root(cwd: Path) -> Path | None:
+    """Vibe's worktree folder for the repository holding ``cwd``, read without git."""
+    try:
+        return _own_worktrees_root(cwd)
+    except (WorktreeError, OSError, RuntimeError, ValueError):
+        return None
+
+
+def _own_worktrees_root(cwd: Path) -> Path | None:
+    for folder in (cwd, *cwd.parents):
+        dot_git = folder / ".git"
+        if not (dot_git.exists() or _is_link_entry(dot_git)):
+            continue
+        if dot_git.is_dir() and not _is_link_entry(dot_git):
+            repo_root, common_git_dir = folder, dot_git.resolve()
+        elif (common_git_dir := _linked_common_git_dir(dot_git)) is not None:
+            repo_root = common_git_dir.parent
+        else:
+            return None
+        return _worktree_root(repo_root, common_git_dir)
+    return None
+
+
+def _linked_common_git_dir(dot_git: Path) -> Path | None:
+    # Git links back only to its own worktrees: a copied ``.git`` file has no link.
+    if (git_dir := parse_gitdir_pointer(dot_git)) is None:
+        return None
+    try:
+        if (raw_bytes := _read_git_metadata(git_dir / "gitdir")) is None:
+            return None
+        backlink = Path(raw_bytes.decode("utf-8").strip())
+        if (git_dir / backlink).resolve() != dot_git.resolve():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    common_git_dir = _resolve_commondir(git_dir)
+    if common_git_dir.name != ".git" or git_dir.parent != common_git_dir / "worktrees":
+        return None
+    return common_git_dir
+
+
 def _worktree_root(repo_root: Path, common_git_dir: Path) -> Path:
     repo_dir = managed_bucket_name(repo_root, common_git_dir)
     managed_root = WORKTREES_DIR.path.resolve()
@@ -2598,7 +2781,7 @@ def _ensure_saved_directory(requested: Path) -> None:
 def _validate_existing_worktree(
     target: Path, expected_branch: str, expected_common_git_dir: Path
 ) -> None:
-    git = _git_python()
+    git = _git_python(target)
     if _has_linked_path_component(target):
         raise WorktreeError(
             f"Path {target} contains a symbolic link or junction, "

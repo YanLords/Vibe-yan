@@ -80,7 +80,9 @@ class AcpCommandController:
         commands.sort(key=lambda command: command.name)
         await self._client().session_update(
             session_id=session.id,
-            update=AvailableCommandsUpdate(available_commands=commands),
+            update=AvailableCommandsUpdate(
+                session_update="available_commands_update", available_commands=commands
+            ),
         )
 
     def dollar_skill_to_slash(
@@ -132,6 +134,11 @@ class AcpCommandController:
         session.app_server.resources.telemetry.record(
             "vibe.slash_command_used", {"command": name, "command_type": "builtin"}
         )
+        # A builtin kind without its own dispatcher here (teleport) still
+        # answers explicitly: the command stays discoverable through
+        # commands/list, and the caller never gets a recorded-but-handled
+        # builtin back as a plain turn.
+        response: PromptResponse | RetryTurn | None = None
         match command.kind:
             case AcpCommandKind.HELP:
                 response = await self._help(session)
@@ -149,6 +156,12 @@ class AcpCommandController:
                 response = await self._retry(session, arguments)
             case AcpCommandKind.DATA_RETENTION:
                 response = await self._reply(session, DATA_RETENTION_MESSAGE)
+            case AcpCommandKind.TELEPORT:
+                # The dispatcher for teleporting to Vibe Code Web is still
+                # in flight; the command answers as unavailable until then.
+                response = await self._reply(
+                    session, "Teleport is not available in this build yet."
+                )
             case AcpCommandKind.USAGE:
                 response = await self._usage(session)
         return response
@@ -211,7 +224,7 @@ class AcpCommandController:
             session_id=session.id, update=compact_start_update(call_id)
         )
         try:
-            await session.app_server.compact(instructions)
+            summary = await session.app_server.compact(instructions)
         except AppServerResponseError as exc:
             error = from_app_server_error(exc.error)
             await self._client().session_update(
@@ -220,8 +233,7 @@ class AcpCommandController:
             )
             raise error from exc
         await self._client().session_update(
-            session_id=session.id,
-            update=compact_end_update(call_id, "Conversation context compacted"),
+            session_id=session.id, update=compact_end_update(call_id, summary)
         )
         return PromptResponse(stop_reason="end_turn")
 

@@ -20,6 +20,7 @@ from vibe.app_server.protocol import (
     SERVER_METHODS,
     AppServerResponseError,
     ProtocolErrorCode,
+    SetupAuthStatusResponse,
     SetupProviderView,
     SetupStatusParams,
     SetupStatusResponse,
@@ -79,6 +80,7 @@ async def test_setup_status_seeds_the_wizard_from_the_resolved_config(
 async def test_setup_status_has_api_key_true_from_process_env(
     monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
 ) -> None:
+    monkeypatch.setenv("VIBE_CLI_OIDC_ENABLED", "0")
     monkeypatch.setenv("MISTRAL_API_KEY", "env-key")
 
     def _fail(service: str, username: str) -> str | None:
@@ -819,16 +821,16 @@ async def test_setup_status_offers_mistral_next_to_a_non_mistral_active_provider
 ) -> None:
     config = get_base_config()
     config["providers"].append({
-        "name": "litellm",
+        "name": "custom-provider",
         "api_base": "http://localhost:4000/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "api_key_env_var": "CUSTOM_API_KEY",
     })
     config["models"].append({
-        "name": "gpt-5",
-        "provider": "litellm",
-        "alias": "litellm-gpt",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "custom-model",
     })
-    config["active_model"] = "litellm-gpt"
+    config["active_model"] = "custom-model"
     (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
@@ -839,7 +841,7 @@ async def test_setup_status_offers_mistral_next_to_a_non_mistral_active_provider
         await client_transport.close()
         await server_transport.close()
 
-    assert response.provider.name == "litellm"
+    assert response.provider.name == "custom-provider"
     assert response.supports_browser_sign_in is False
     assert response.mistral_provider is not None
     assert response.mistral_provider.name == "mistral"
@@ -855,16 +857,16 @@ async def test_setup_status_offers_mistral_on_the_configured_console(
     config = get_base_config()
     config["console_base_url"] = "https://console.acme.internal"
     config["providers"].append({
-        "name": "litellm",
+        "name": "custom-provider",
         "api_base": "http://localhost:4000/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "api_key_env_var": "CUSTOM_API_KEY",
     })
     config["models"].append({
-        "name": "gpt-5",
-        "provider": "litellm",
-        "alias": "litellm-gpt",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "custom-model",
     })
-    config["active_model"] = "litellm-gpt"
+    config["active_model"] = "custom-model"
     (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
@@ -891,18 +893,18 @@ async def test_setup_status_reports_the_offered_mistral_provider_shell_key(
     """The offered Mistral provider's own shell key, not the seeded one's."""
     config = get_base_config()
     config["providers"].append({
-        "name": "litellm",
+        "name": "custom-provider",
         "api_base": "http://localhost:4000/v1",
-        "api_key_env_var": "LITELLM_API_KEY",
+        "api_key_env_var": "CUSTOM_API_KEY",
     })
     config["models"].append({
-        "name": "gpt-5",
-        "provider": "litellm",
-        "alias": "litellm-gpt",
+        "name": "glm-5.3",
+        "provider": "custom-provider",
+        "alias": "custom-model",
     })
-    config["active_model"] = "litellm-gpt"
+    config["active_model"] = "custom-model"
     (config_dir / "config.toml").write_text(tomli_w.dumps(config), encoding="utf-8")
-    monkeypatch.delenv("LITELLM_API_KEY", raising=False)
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
     monkeypatch.setenv("MISTRAL_API_KEY", "shell-key")
     client, client_transport, server_transport = await setup_client(
         process_services=process_services
@@ -982,3 +984,125 @@ async def test_server_without_setup_methods_answers_method_not_found(
 
     assert exc_info.value.error.code is ProtocolErrorCode.METHOD_NOT_FOUND
     assert tomllib.loads((config_dir / "config.toml").read_text()) == get_base_config()
+
+
+@pytest.mark.asyncio
+async def test_auth_status_reports_signed_out_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a world with no stored key.
+
+    Do read the auth status.
+
+    Assert the state is signed out and sign-out is not offered.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = validate_wire(
+            SetupAuthStatusResponse, await client.request("setup/auth-status", {})
+        )
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.authenticated is False
+    assert response.auth_state == "signed_out"
+    assert response.sign_out_available is False
+    assert response.custom_domain is None
+
+
+@pytest.mark.asyncio
+async def test_auth_status_reports_keyring_state_with_sign_out_available(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a keyring-only credential.
+
+    Do read the auth status.
+
+    Assert the state is the keyring and sign-out is offered.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(
+        keyring, "get_password", lambda service, username: "keyring-key"
+    )
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        response = validate_wire(
+            SetupAuthStatusResponse, await client.request("setup/auth-status", {})
+        )
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert response.authenticated is True
+    assert response.auth_state == "os_keyring"
+    assert response.sign_out_available is True
+    assert response.custom_domain is None
+
+
+@pytest.mark.asyncio
+async def test_sign_out_removes_the_stored_key(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a keyring-only credential and a removal recorder.
+
+    Do sign out.
+
+    Assert the removal ran for the active provider.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    removed: list[str] = []
+
+    def _record_removal(provider: object) -> None:
+        removed.append(getattr(provider, "name", "unknown"))
+
+    monkeypatch.setattr("vibe.app_server._setup.remove_api_key", _record_removal)
+    monkeypatch.setattr(
+        keyring, "get_password", lambda service, username: "keyring-key"
+    )
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        await client.request("setup/sign-out", {})
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert removed == ["mistral"]
+
+
+@pytest.mark.asyncio
+async def test_sign_out_is_rejected_when_the_state_does_not_allow_it(
+    monkeypatch: pytest.MonkeyPatch, process_services: ProcessServices
+) -> None:
+    """Prepare a world with no stored key.
+
+    Do sign out.
+
+    Assert the refusal is a typed invalid-params error, not a silent no-op.
+    """
+    monkeypatch.delenv("MISTRAL_API_KEY", raising=False)
+    monkeypatch.setattr(keyring, "get_password", lambda service, username: None)
+    clear_api_key_keyring_cache()
+    client, client_transport, server_transport = await setup_client(
+        process_services=process_services
+    )
+    try:
+        with pytest.raises(AppServerResponseError) as exc_info:
+            await client.request("setup/sign-out", {})
+    finally:
+        await client_transport.close()
+        await server_transport.close()
+
+    assert exc_info.value.error.code is ProtocolErrorCode.INVALID_PARAMS
+    assert "Sign out is not available" in exc_info.value.error.message

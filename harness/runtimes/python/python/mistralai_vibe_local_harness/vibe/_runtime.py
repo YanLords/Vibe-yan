@@ -45,6 +45,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustDeterminismContext,
     RustDispatchActionDirective,
     RustEmbeddedResourceContentBlock,
+    RustEnabledModelWait,
     RustEvent,
     RustFailTurnEvent,
     RustFilesystemAction,
@@ -52,6 +53,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustHarnessCapabilitySet,
     RustHarnessConfig,
     RustHarnessHookBinding,
+    RustHarnessHookToolKey,
     RustHarnessInput,
     RustHarnessNotification,
     RustHarnessSettings,
@@ -76,6 +78,7 @@ from mistralai_vibe_local_harness.protocol import (
     RustPluginsChange,
     RustProtocolError,
     RustProvidedToolCallAction,
+    RustQueueFullRejection,
     RustReconfigureEvent,
     RustRefreshActionDirective,
     RustRejectedApplyResult,
@@ -127,6 +130,7 @@ from mistralai_vibe_local_harness.vibe._errors import (
     HarnessStaleTurnError,
 )
 from mistralai_vibe_local_harness.vibe._fact_recorder import FactRecorder, fact_recorder
+from mistralai_vibe_local_harness.vibe._file_images import is_image_media_type
 from mistralai_vibe_local_harness.vibe._fork import (
     SessionForkSnapshot,
     active_turn_start,
@@ -186,8 +190,11 @@ from mistralai_vibe_local_harness.vibe._recovery_attempts import (
 from mistralai_vibe_local_harness.vibe._runtime_config import (
     CompletionDelta,
     LocalRuntimeAdapterConfig,
+    ToolOutputDelta,
+    keeping_creation_agent_tools,
 )
 from mistralai_vibe_local_harness.vibe._self_tools import (
+    NOTHING_TO_WAIT_ON_CODE,
     execute_model_wait,
     execute_self_tool,
 )
@@ -228,6 +235,10 @@ from mistralai_vibe_local_harness.vibe._storage import (
     stored_reply,
 )
 from mistralai_vibe_local_harness.vibe._subagents._models import running_child_turn_ids
+from mistralai_vibe_local_harness.vibe._subagents._notifications import (
+    ParentInputFullError,
+)
+from mistralai_vibe_local_harness.vibe._subagents._operations import has_unsettled_child
 
 if TYPE_CHECKING:
     from mistralai_vibe_local_harness.vibe._subagents._configuration import (
@@ -305,12 +316,19 @@ class _CoreRejectedInputError(RuntimeError):
 
     def __init__(self, result: RustRejectedApplyResult) -> None:
         rejection = result.rejection
+        self.rejection = rejection
         # Core's own words when it gave any: the repr is for the logs.
-        self.reason = (
-            rejection.error.message
-            if isinstance(rejection, RustInvalidCommandRejection)
-            else repr(rejection)
-        )
+        self.reason = repr(rejection)
+        # The setting Core refused, when it refused a configuration: the same
+        # attribute as the binding's InvalidConfigurationError.field, so a host
+        # reads either one on the cause chain.
+        self.field: str | None = None
+        if isinstance(rejection, RustInvalidCommandRejection):
+            self.reason = rejection.error.message
+            details = rejection.error.details
+            field = details.get("field") if isinstance(details, dict) else None
+            if isinstance(field, str):
+                self.field = field
         super().__init__(f"Core rejected durable input: {result!r}")
 
 
@@ -567,6 +585,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         self._llm_call_observer: Callable[[RustLLMCallAction], None] | None = None
         self._subagent_controller: SubagentController | None = None
         self._model_wait_action_ids: set[str] = set()
+        self._model_wait_wake_source: Callable[[], bool] | None = None
+        # The Turn whose model already waited once with nothing to wait on.
+        self._nothing_to_wait_on_turn_id: str | None = None
         # A restored pending transition may come either from replaying Core inputs or
         # directly from a stored generation. Both paths lost the Runtime's disposable
         # model-input cache and must refresh it before the next provider call.
@@ -674,8 +695,11 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
         if replayed_config.capabilities != config.capabilities:
             runtime._post_recovery_capabilities = config.capabilities
-        if replayed_config.settings != config.settings:
-            runtime._post_recovery_settings = config.settings
+        settings = keeping_creation_agent_tools(
+            replayed_config.settings, config.settings
+        )
+        if replayed_config.settings != settings:
+            runtime._post_recovery_settings = settings
         if replayed_config.plugins != config.plugins:
             runtime._post_recovery_plugins = list(config.plugins)
         if replayed_config.system_instructions != config.system_instructions:
@@ -1064,6 +1088,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     def configure_action_applied_sink(self, sink: ActionAppliedSink) -> None:
         self._action_applied_sink = sink
 
+    def configure_model_wait_wake_source(self, source: Callable[[], bool]) -> None:
+        """Register a source of input the Runtime cannot see, such as another
+        Session that owes this one a reply: while it is live, a wait does not fail.
+        """
+        self._model_wait_wake_source = source
+
     def configure_llm_call_observer(
         self, observer: Callable[[RustLLMCallAction], None]
     ) -> None:
@@ -1104,13 +1134,17 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     async def committed_history(self) -> list[InteropHistoryMessageV1]:
         """The conversation as the Core holds it: what the model was given."""
+        return history_from_checkpoint(await self.committed_checkpoint())
+
+    async def committed_checkpoint(self) -> dict[str, JsonValue]:
+        """The Core's checkpoint as it stands, whether the store folded it yet."""
         async with self._lock:
             self._guard_open()
             checkpoint, _core_last_input_id = await finish_despite_cancellation(
                 asyncio.to_thread(self._capture_core_generation),
                 name=f"history-capture-{self._store.session_id}",
             )
-            return history_from_checkpoint(checkpoint)
+            return checkpoint
 
     async def snapshot_for_fork(
         self, entry_id: str | None, *, include_entry: bool
@@ -1147,6 +1181,7 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                         entry_id,
                         include_entry=include_entry,
                         public_entries=self.projection.history.entries,
+                        checkpoint=checkpoint,
                     )
                 except HarnessForkEntryNotFoundError as exc:
                     if entry_id is not None and self._is_active_turn_entry(
@@ -1328,9 +1363,19 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock_after_settling_stranded_turn():
             self._guard_open()
             await self._catch_up_projection()
-            transition = await self._apply(
-                RustNotificationEvent(notification=notification)
-            )
+            try:
+                transition = await self._apply(
+                    RustNotificationEvent(notification=notification)
+                )
+            except _CoreRejectedInputError as rejected:
+                if (
+                    isinstance(rejected.rejection, RustQueueFullRejection)
+                    and self.inspection.has_pending_model_input
+                ):
+                    # Core takes it once the Turn commits what it holds. With
+                    # nothing pending, no commit would make room: that is final.
+                    raise ParentInputFullError(self._core_input_committed) from rejected
+                raise
             if not caused_by_own_stop:
                 await self._request_idle_turn_locked(notification)
         return await self._drive(transition, recovering=False)
@@ -1594,14 +1639,10 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         async with self._lock_after_settling_stranded_turn(client_command_id):
             self._guard_open()
             await self._catch_up_projection()
-            if extends_turn and self.inspection.active_turn_id != turn_id:
-                stored = await asyncio.to_thread(self._store.load)
-                known = any(
-                    receipt.client_command_id == client_command_id
-                    for receipt in stored.runtime_state.command_receipts
-                )
-                if not known:
-                    return False
+            if extends_turn and await self._is_new_steer_of_ended_turn(
+                client_command_id, turn_id
+            ):
+                return False
             await self._receipted_command_locked(
                 client_command_id=client_command_id,
                 method="turn/steer",
@@ -2167,8 +2208,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
 
     async def _mark_resumed_turn(self, turn_id: str) -> None:
         """Show where a restart cut the turn, and tell the model on its next
-        request, not the resent one: that call goes out as it was cut. The
-        checkpoint shows once per turn; the note goes out on every carry-on.
+        request, not the resent one: that call goes out as it was cut. When
+        the restart cut an agent model call that is sent again, the note
+        follows that call's answer and the tools it ran, so it says those came
+        after the restart. The checkpoint shows once per turn; the note goes
+        out on every carry-on. Choosing the note reads the journalled actions,
+        one store load per resume.
 
         Not when the turn's only pending action is a model wait (Core runs a
         wait alone) and a subagent the restart carries on is still running,
@@ -2185,18 +2230,16 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             if update is not None:
                 await self._record_projection_update(update)
             pending = self.inspection.pending_actions
+            stored = await asyncio.to_thread(self._store.load)
             if (
                 pending
                 and all(_is_pending_model_wait(action) for action in pending)
-                and running_child_turn_ids(
-                    (await asyncio.to_thread(self._store.load)).runtime_state.subagents
-                )
+                and running_child_turn_ids(stored.runtime_state.subagents)
             ):
                 return
+            note = _resumed_turn_note(pending, stored.runtime_state.actions)
             await self._apply(
-                RustContextMessageEvent(
-                    content=[RustTextContentBlock(text=_RESUMED_TURN_NOTE)]
-                )
+                RustContextMessageEvent(content=[RustTextContentBlock(text=note)])
             )
 
     async def end_left_turn(
@@ -2679,9 +2722,22 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         response_factory: ResponseFactory,
         abandon_on_restart: bool = False,
     ) -> DurableCommandResult:
+        """Apply ``command`` once under ``client_command_id``; drive none of its actions.
+
+        A new steer whose Turn no longer runs raises ``HarnessStaleTurnError``
+        and leaves its ID unreserved, so the caller can send the message as a
+        new Turn under the same ID.
+        """
         async with self._lock_after_settling_stranded_turn(client_command_id):
             self._guard_open()
             await self._catch_up_projection()
+            # Checked here because only this lock keeps the Turn from ending before
+            # Core takes the steer; releasing a refused reservation instead would
+            # need a new journal record.
+            if isinstance(command, RustUserMessageEvent) and command.mode == "steer":
+                await self._refuse_new_steer_of_ended_turn(
+                    client_command_id, command.turn_id
+                )
             return await self._receipted_command_locked(
                 client_command_id=client_command_id,
                 method=method,
@@ -2723,6 +2779,41 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             self._store.succeed_command, client_command_id, response
         )
         return DurableCommandResult(response=response, transition=transition)
+
+    async def _refuse_new_steer_of_ended_turn(
+        self, client_command_id: str, turn_id: str
+    ) -> None:
+        """Raise when a steer seen for the first time names a Turn Core no longer runs.
+
+        The caller holds ``self._lock``, so the Turn cannot end before Core
+        takes the steer. Core would refuse it too, but only after its ID was
+        reserved for a steer. A steer already reserved goes on to its receipt.
+        """
+        if await self._is_new_steer_of_ended_turn(client_command_id, turn_id):
+            raise HarnessStaleTurnError(self.inspection.active_turn_id)
+
+    async def _is_new_steer_of_ended_turn(
+        self, client_command_id: str, turn_id: str
+    ) -> bool:
+        """Whether a steer seen for the first time names a Turn Core no longer runs.
+
+        The caller holds ``self._lock``. A steer whose ID is already reserved is
+        a retry: it goes on to its receipt even when its Turn has ended.
+        """
+        active_turn_id = self.inspection.active_turn_id
+        if active_turn_id == turn_id:
+            return False
+        if await asyncio.to_thread(self._store.holds_command, client_command_id):
+            return False
+        logger.debug(
+            "A new steer names a Turn that no longer runs",
+            extra={
+                "session_id": self._store.session_id,
+                "turn_id": turn_id,
+                "active_turn_id": active_turn_id,
+            },
+        )
+        return True
 
     async def save_session_api_facts(self) -> None:
         """Journal Session API facts that no projection advance carries.
@@ -2847,6 +2938,19 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                     delta, observed_at=now
                 )
             )
+
+    async def append_provisional_tool_output(self, delta: ToolOutputDelta) -> None:
+        """Show output a running tool Action printed, until its result replaces it.
+
+        Best effort, as ``append_provisional_completion_content``: a failure
+        surfaces to the caller, which must not fail the tool call over it.
+        """
+        async with self._lock:
+            self._guard_open()
+            await self._catch_up_projection()
+            update = self._projector.append_provisional_tool_output(delta)
+            if update is not None:
+                await self._record_projection_update(update)
 
     async def rename_session(
         self,
@@ -2979,8 +3083,16 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def _reconfigure_configuration_locked(
         self, config: RustHarnessConfig, *, compact: bool = True
     ) -> None:
-        params = _configuration_reconfigure_params(config)
         pending = await self._flush_pending_configuration_command(compact=compact)
+        params = _configuration_reconfigure_params(
+            config.model_copy(
+                update={
+                    "settings": keeping_creation_agent_tools(
+                        self._config.settings, config.settings
+                    )
+                }
+            )
+        )
         self._post_recovery_capabilities = None
         self._deferred_capability_updates = []
         self._post_recovery_plugins = None
@@ -3039,7 +3151,6 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             )
 
     async def reconfigure_settings(self, settings: RustHarnessSettings) -> None:
-        params = _settings_reconfigure_params(settings)
         async with self._lock_after_settling_stranded_turn():
             self._guard_open()
             pending = await self._flush_pending_settings_command()
@@ -3047,6 +3158,8 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             # without this, a resume that stays mid-turn would reinstate the
             # restore-time settings over this one the next time Core goes idle.
             self._post_recovery_settings = None
+            settings = keeping_creation_agent_tools(self._config.settings, settings)
+            params = _settings_reconfigure_params(settings)
             if pending is not None and pending.params == params:
                 return
             if settings == self._config.settings:
@@ -3648,7 +3761,20 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
             if self._closed:
                 return
             await self._fail_unadmitted_commands_locked()
-            await self._answer_abandoned_commands_locked()
+            try:
+                await self._answer_abandoned_commands_locked()
+            except (FileNotFoundError, HarnessInvalidSessionStoreError) as exc:
+                # Something outside the Runtime damaged the store: do not write back.
+                logger.warning(
+                    "Unified session closed without settling its journal: store damaged",
+                    exc_info=True,
+                    extra={
+                        "harness_backend": "unified",
+                        "session_id": self._store.session_id,
+                        "store_format": "mistral.vibe.unified-session-store/v1",
+                        "error_type": type(exc).__name__,
+                    },
+                )
             self._completion_models.clear()
             self._pending_tool_models.clear()
             self._active_tool_models.clear()
@@ -4815,8 +4941,12 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
                 ),
                 created_at=created_at,
             )
-        start_request = resolve_process_start(
+        # Off the event loop: base_env may read $VIBE_HOME/.env, and a hung
+        # mount there must stall only this start, not every connection.
+        start_request = await asyncio.to_thread(
+            resolve_process_start,
             request,
+            config=config,
             backend=manager.backend,
             configured_shell=config.shell,
             created_at=prepared.created_at,
@@ -6030,19 +6160,40 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def _execute_model_wait(
         self, action: RustRuntimeBuiltinToolCallAction
     ) -> RustEvent:
+        # A failed wait returns at once, so a model that ignores the error would
+        # call the model again and again. Once a wait in this Turn has failed so,
+        # a later wait with still nothing to wait on does not fail: it waits for
+        # its timeout or new input, and the Turn goes on. New input does not
+        # reset this, since it gives the model nothing to wait on and the model
+        # has read the error once; only a wait that had a wake source does.
+        repeated = (
+            self._nothing_to_wait_on_turn_id == action.turn_id
+            and not await self._model_wait_has_wake_source()
+        )
         # The Session steers queued user input into a Turn that only waits, so
         # it learns when such a wait begins and ends.
         self._model_wait_action_ids.add(action.action_id)
         self._notify_work_state_changed()
         try:
-            return await execute_model_wait(
+            event = await execute_model_wait(
                 action,
                 self._model_input_signal,
                 max_wait_ms=self._config.settings.tools.max_wait_ms,
+                has_wake_source=(
+                    _always_wakeable if repeated else self._model_wait_has_wake_source
+                ),
             )
         finally:
             self._model_wait_action_ids.discard(action.action_id)
             self._notify_work_state_changed()
+        if (
+            isinstance(event, RustToolFailedEvent)
+            and event.result.error.code == NOTHING_TO_WAIT_ON_CODE
+        ):
+            self._nothing_to_wait_on_turn_id = action.turn_id
+        elif not repeated:
+            self._nothing_to_wait_on_turn_id = None
+        return event
 
     async def _pre_agent_hook_signal(self, turn_id: str) -> asyncio.Event | None:
         # Under the lock, Core state matches the journal: `_apply` commits there.
@@ -6072,6 +6223,30 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     async def runs_pre_agent_hooks(self, turn_id: str) -> bool:
         """Whether ``turn_id`` is active and still runs its pre_agent hooks."""
         return await self._pre_agent_hook_signal(turn_id) is not None
+
+    async def _model_wait_has_wake_source(self) -> bool:
+        # Under the lock, so input committed by a source that just ended counts.
+        # A subagent's result stays queued until the parent commits it as input.
+        # A user message the Session could steer in does not count: the user can
+        # just as well send it once the Turn ends.
+        async with self._lock:
+            self._guard_open()
+            if self.inspection.has_pending_model_input:
+                return True
+            model_wait = self._config.settings.tools.model_wait
+            if (
+                isinstance(model_wait, RustEnabledModelWait)
+                and model_wait.external_input
+            ):
+                return True
+            if self.has_active_process_work:
+                return True
+            if (source := self._model_wait_wake_source) is not None and source():
+                return True
+            subagents = (await self._loaded_store()).runtime_state.subagents
+            return subagents is not None and (
+                has_unsettled_child(subagents) or bool(subagents.notifications.pending)
+            )
 
     async def _model_input_signal(self) -> asyncio.Event | None:
         # Under the lock, Core state matches the journal: `_apply` commits there.
@@ -6149,7 +6324,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         except Exception:
             logger.debug("Model execution capture failed", exc_info=True)
         update = self._projector.apply(
-            transition, observed_at=payload.determinism.time_unix_ms
+            transition,
+            observed_at=payload.determinism.time_unix_ms,
+            routed_tool_name=self._routed_tool_name,
         )
         try:
             self._capture_tool_metadata(update)
@@ -6681,6 +6858,13 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         )
         return True
 
+    def _routed_tool_name(self, model_name: str) -> str:
+        """The name history gives the tool Core routes ``model_name`` to, else the name."""
+        [key] = self._core.direct_tool_keys([model_name])
+        if key is None:
+            return model_name
+        return RustHarnessHookToolKey.model_validate_json(key).qualified_name
+
     async def _catch_up_projection(self) -> None:
         projected_sequence = self._projector.projection.snapshot_sequence
         pending = tuple(
@@ -6691,7 +6875,9 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
         for replayed in pending:
             before = self._projector.projection
             update = self._projector.apply(
-                replayed.transition, observed_at=replayed.observed_at
+                replayed.transition,
+                observed_at=replayed.observed_at,
+                routed_tool_name=self._routed_tool_name,
             )
             if update.delta is not None:
                 await finish_despite_cancellation(
@@ -6821,7 +7007,14 @@ class DurableSessionRuntime:  # noqa: PLR0904 - implements the Runtime port surf
     def _rewrite_plugins_sync(
         self, plugin_lock: PluginLockV1, config: RustHarnessConfig
     ) -> None:
-        config = config.model_copy(update={"task_id": self._config.task_id})
+        config = config.model_copy(
+            update={
+                "task_id": self._config.task_id,
+                "settings": keeping_creation_agent_tools(
+                    self._config.settings, config.settings
+                ),
+            }
+        )
         stored = self._load_quiescent()
         sequence = stored.runtime_state.snapshot_sequence
         checkpoint, core_last_input_id = self._capture_core_generation()
@@ -7067,6 +7260,10 @@ def build_terminal_notification(
         level=cast(Literal["info", "warning", "error"], level),
         message=message,
     )
+
+
+async def _always_wakeable() -> bool:
+    return True
 
 
 async def read_finished_process_output(
@@ -7320,11 +7517,17 @@ def _context_measurement_changed(
     )
 
 
-def _image_delivery(context: RustContextSettings) -> tuple[bool, bool]:
-    """Whether the agent model and the compaction model each read images."""
+def _image_delivery(context: RustContextSettings) -> tuple[bool, bool, int | None]:
+    """Whether the agent model and the compaction model each read images, and the
+    compaction model's image limit (the agent's is in the model facts).
+    """
     compaction = context.compaction_model_input_modalities
     agent_images = "image" in context.model_facts.input_modalities
-    return (agent_images, agent_images if compaction is None else "image" in compaction)
+    return (
+        agent_images,
+        agent_images if compaction is None else "image" in compaction,
+        context.compaction_model_max_images or context.model_facts.max_images,
+    )
 
 
 def _settings_reconfigure_params(settings: RustHarnessSettings) -> dict[str, JsonValue]:
@@ -7570,6 +7773,42 @@ _RESUMED_TURN_NOTE = (
     " request or tool cut by the restart may have been sent or run again, or"
     " left incomplete. Check the current state before repeating actions."
 )
+_RESUMED_MODEL_CALL_NOTE = (
+    "The app restarted while a model request was in flight; this turn was"
+    " resumed and that request sent again. Any response to it, and any tools"
+    " that response called, came after this restart."
+    " Check the current state before repeating actions."
+)
+
+
+def _resumed_turn_note(
+    pending: Sequence[RustPendingAction], actions: Sequence[RuntimeActionV1]
+) -> str:
+    """The note for a resumed turn: the model-call one when the restart cut an
+    agent model call that goes out again, the general one otherwise. A call
+    whose answer was stored before the restart is redelivered, not sent again,
+    and a compaction call answers with a summary, not a response.
+
+    The choice is made before recovery drives the call, so it is a forecast:
+    a budget stop, a non-retryable provider error or a user interrupt can end
+    the resend with no response, hence "any response" in the note. Each
+    restart adds its own note, so "this restart" is the one that note follows.
+
+    A pending agent model call is always alone: Core's awaiting-completion
+    phase holds just that call (``pending_actions`` in Core's ``state.rs``),
+    so no cut tool shares the turn with it.
+    """
+    durable = {action.action_id: action for action in actions}
+    for action in pending:
+        if (
+            not isinstance(action, RustPendingCompletionAction)
+            or action.purpose != "agent"
+        ):
+            continue
+        stored = durable.get(action.action_id)
+        if stored is None or _sent_again_on_recovery(stored):
+            return _RESUMED_MODEL_CALL_NOTE
+    return _RESUMED_TURN_NOTE
 
 
 def _recovery_mode(action: RustAction) -> RecoveryMode:
@@ -7883,10 +8122,14 @@ __all__ = [
 
 
 def is_image_block(block: object) -> bool:
+    """Whether `block` is an image block, or an embedded resource that holds an image.
+
+    The media type is read by `is_image_media_type`: Core's `embedded_image` rule.
+    """
     if isinstance(block, RustImageContentBlock):
         return True
     return (
         isinstance(block, RustEmbeddedResourceContentBlock)
         and isinstance(block.resource, RustBlobResourceContents)
-        and (block.resource.mime_type or "").startswith("image/")
+        and is_image_media_type(block.resource.mime_type)
     )

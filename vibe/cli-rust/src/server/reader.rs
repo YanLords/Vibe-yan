@@ -14,7 +14,7 @@ use super::{notification, Incoming, Notification};
 
 /// Parked-notification byte cap: past it the event loop is wedged, and the
 /// transport fails decisively instead of growing without bound.
-const BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const BACKLOG_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Notification sink for the reader: a full channel parks frames in a
 /// bounded backlog instead of blocking, so responses keep routing.
@@ -224,13 +224,11 @@ async fn route_line(
     match (incoming.id, incoming.method) {
         // Response to one of our requests.
         (Some(id), None) => {
-            if let Some(tx) = pending.take(id) {
-                let result = match incoming.error {
-                    Some(error) => Err(RequestFailure::Rpc(error)),
-                    None => Ok(incoming.result.unwrap_or(Value::Null)),
-                };
-                let _ = tx.send(result);
-            }
+            let result = match incoming.error {
+                Some(error) => Err(RequestFailure::Rpc(error)),
+                None => Ok(incoming.result.unwrap_or(Value::Null)),
+            };
+            pending.deliver(id, result);
         }
         // Server-initiated request (see `callback` for the kinds we answer).
         (Some(id), Some(method)) => {

@@ -6,8 +6,10 @@ pub(crate) mod grouping;
 mod hook_anchor;
 pub(crate) mod local;
 mod older;
+mod paste_folds;
 pub(crate) mod patch;
 mod prompt_hooks;
+pub(crate) mod rewind_targets;
 mod scheduled_loop;
 mod settle;
 mod shown;
@@ -23,7 +25,7 @@ use serde_json::Value;
 use grouping::is_hidden_hook_notice;
 pub use grouping::{effect_kind, groups_with_tools, Group};
 pub use older::HistoryCursor;
-use patch::appended_text;
+pub use paste_folds::{is_paste_key, paste_key};
 pub use patch::apply_json_patch;
 pub use scheduled_loop::{split_prompt as split_loop_prompt, FiredLoop};
 pub use turn_details::{TurnDetails, KEY_PREFIX as TURN_DETAILS_PREFIX};
@@ -76,9 +78,6 @@ struct StoredEntry {
     /// Client-pinned to the document bottom (the what's-new message mounts
     /// after the messages area, so later entries slot in above it).
     pinned_bottom: bool,
-    /// The latest `/state/outputText` append this entry received (the stream
-    /// line shows the last patch's delta, not the merged text).
-    stream_delta: Option<String>,
     /// Completed subagent response carried by the following harness notification.
     attached_output: Option<String>,
     /// The scheduled loop whose firing sent this user prompt.
@@ -103,8 +102,6 @@ pub struct TranscriptEntry<'a> {
     pub steer: bool,
     /// Opens the queued run, so it paints the `» Queued` header above itself.
     pub queue_header: bool,
-    /// The latest text appended to a running effect's `state.outputText`.
-    pub stream_delta: Option<&'a str>,
     /// Completed subagent response carried by the following harness notification.
     pub attached_output: Option<&'a str>,
     /// The scheduled loop whose firing sent this user prompt.
@@ -115,9 +112,9 @@ pub struct TranscriptEntry<'a> {
 }
 
 impl TranscriptEntry<'_> {
-    /// Whether the body shows: `expanded` flips the default, and questions default open.
+    /// Whether the body shows: `expanded` flips the default, and questions and `!` commands default open.
     pub fn is_open(&self, expanded: &HashSet<String>) -> bool {
-        expanded.contains(self.id) != grouping::is_question(self.entry)
+        expanded.contains(self.id) != grouping::opens_unfolded(self.entry)
     }
 }
 
@@ -158,6 +155,33 @@ impl Transcript {
         for entry in snapshot.entries {
             self.insert(entry, true);
         }
+    }
+
+    /// Add a client row beside the conversation, leaving a live tool group at the tail open.
+    pub fn add_aside(&mut self, params: &Value) {
+        self.aside(|transcript| transcript.add(params));
+    }
+
+    /// Edit client rows beside the conversation, leaving a live tool group at the tail open.
+    pub fn aside<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
+        let open = self.live_tail_open;
+        let result = edit(self);
+        self.live_tail_open = open;
+        result
+    }
+
+    /// Move entry `id` right below entry `after`.
+    pub fn place_after(&mut self, id: &str, after: &str) {
+        let (Some(&from), Some(&anchor)) = (self.indices.get(id), self.indices.get(after)) else {
+            return;
+        };
+        let to = if from > anchor { anchor + 1 } else { anchor };
+        if from == to {
+            return;
+        }
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
+        self.reindex(from.min(to));
     }
 
     /// Discard all visible entries for an optimistic `/clear`.
@@ -228,6 +252,7 @@ impl Transcript {
                     let text = crate::display_content::render(
                         &message.text("\n"),
                         message.user_display_content.as_ref(),
+                        0,
                     );
                     (index, stored.id.clone(), text)
                 })
@@ -289,7 +314,7 @@ impl Transcript {
             self.insert(entry, true);
         }
         self.settle_rebuilt_compactions(state);
-        local::restore_positions(self, local_entries);
+        local::restore(self, local_entries);
     }
 
     /// `history/entryAdded`: finalize the open group when the entry cannot
@@ -312,12 +337,6 @@ impl Transcript {
         let stored = &mut self.entries[index];
         if let Some(ops) = params.get("patch").and_then(Value::as_array) {
             apply_json_patch(&mut stored.raw, ops);
-            // The stream line shows the patch's own append, and a patch without one
-            // leaves the previous delta in place.
-            let delta = appended_text(ops, "/state/outputText");
-            if !delta.is_empty() {
-                stored.stream_delta = Some(delta);
-            }
         }
         stored.typed = HistoryEntry::from_value(&stored.raw);
         self.next_rev += 1;
@@ -365,7 +384,7 @@ impl Transcript {
             })
             .unwrap_or_default();
         let fired_loop = scheduled_loop::from_display(&raw).or(fired_loop);
-        let stored = StoredEntry {
+        let mut stored = StoredEntry {
             id: id.clone(),
             typed,
             local: raw["local"] == true,
@@ -374,13 +393,13 @@ impl Transcript {
             followed_by_user,
             historical: historical || raw["historical"] == true,
             pinned_bottom: raw["pinnedBottom"] == true,
-            stream_delta: None,
             attached_output,
             fired_loop,
             raw,
             rev: self.next_rev,
         };
         if let Some(&index) = self.indices.get(&id) {
+            local::anchor(&self.entries, &mut stored, index);
             self.entries[index] = stored;
             return groups;
         }
@@ -431,9 +450,11 @@ impl Transcript {
                 self.entries[user].fired_loop = Some(fired);
             }
         }
+        local::anchor(&self.entries, &mut stored, at);
         self.entries.insert(at, stored);
         self.indices.insert(id, at);
         self.reindex(at + 1);
+        local::reanchor(&mut self.entries, at);
         groups
     }
 
@@ -500,6 +521,13 @@ impl Transcript {
         }
         self.dismissed.insert(id.to_owned());
         self.next_rev += 1;
+    }
+
+    /// Whether any row belongs to `turn_id`.
+    pub fn has_turn(&self, turn_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|stored| stored.raw["turnId"].as_str() == Some(turn_id))
     }
 
     /// The `turn_id` rows the server settled as output the model never kept.
@@ -585,7 +613,6 @@ impl Transcript {
             followed_by_user: stored.followed_by_user,
             steer: crate::server::is_steer(&stored.raw),
             queue_header: stored.pending && !self.previous_is_pending(index),
-            stream_delta: stored.stream_delta.as_deref(),
             attached_output: stored.attached_output.as_deref(),
             fired_loop: stored.fired_loop.as_ref(),
             hook_lines: self.prompt_hook_lines(index),
@@ -830,6 +857,7 @@ impl Transcript {
                             .is_some_and(|output| !output.is_empty())
                 }
                 HistoryEntry::Reasoning(_) => true,
+                HistoryEntry::Checkpoint(checkpoint) => checkpoint.kind == grouping::SUMMARY,
                 HistoryEntry::Message(_) => stored.fired_loop.is_some(),
                 _ => false,
             },
@@ -846,23 +874,23 @@ impl Transcript {
             .is_some_and(|stored| matches!(stored.typed, HistoryEntry::Reasoning(_)))
     }
 
-    /// Whether the entry `id` defaults open: a question, see [`TranscriptEntry::is_open`].
+    /// Whether the entry `id` defaults open: a question or a `!` command, see [`TranscriptEntry::is_open`].
     pub fn opens_unfolded(&self, id: &str) -> bool {
         self.indices
             .get(id)
             .and_then(|&index| self.entries.get(index))
-            .is_some_and(|stored| grouping::is_question(&stored.typed))
+            .is_some_and(|stored| grouping::opens_unfolded(&stored.typed))
     }
 
-    /// Every toggle key Ctrl+O unfolds: each folded group plus each entry a
-    /// click can fold, except questions. The id set does not depend on the group's running state.
+    /// Every toggle key Ctrl+O unfolds: each folded group plus each entry a click can
+    /// fold, except questions and `!` commands. The id set does not depend on the group's running state.
     pub fn expandable_ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         for value in self.lines() {
             if let Some(group) = value.group.as_ref().filter(|group| group.first) {
                 ids.push(group.key.clone());
             }
-            if self.is_expandable(value.id) && !grouping::is_question(value.entry) {
+            if self.is_expandable(value.id) && !grouping::opens_unfolded(value.entry) {
                 ids.push(value.id.to_owned());
             }
         }
@@ -905,14 +933,15 @@ impl Transcript {
             })
     }
 
-    /// Whether `turn_id` produced a non-empty assistant reply.
-    pub fn turn_has_answer(&self, turn_id: &str) -> bool {
+    /// Whether the agent did anything in `turn_id`. Messages count only from
+    /// the assistant and notices never do; any other entry, an unknown kind
+    /// included, counts as the agent's.
+    pub fn turn_has_agent_activity(&self, turn_id: &str) -> bool {
         self.turn_entries(turn_id)
             .any(|stored| match &stored.typed {
-                HistoryEntry::Message(msg) => {
-                    msg.role == "assistant" && !msg.text("").trim().is_empty()
-                }
-                _ => false,
+                HistoryEntry::Message(msg) => msg.role == "assistant",
+                HistoryEntry::Notice(_) => false,
+                _ => true,
             })
     }
 

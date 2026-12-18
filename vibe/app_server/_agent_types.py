@@ -5,10 +5,11 @@ Host is told how to spawn it. A name advertised without a binding is a name the
 model can call and the Runtime cannot answer, so both halves are derived here,
 from the same source, under the same filter.
 
-Two sources reach this module: the agents a plugin ships, and the agents a user
-or a project wrote under an agents directory. They differ only in who owns them,
-which the authority digest records so a child admitted under one owner's
-definition is not mistaken for a child admitted under another's.
+Three sources reach this module: the agents a plugin ships, the agents a user
+or a project wrote under an agents directory, and the subagents Vibe itself
+ships, which have no file. They differ only in who owns them, which the
+authority digest records so a child admitted under one owner's definition is not
+mistaken for a child admitted under another's.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import ValidationError
 
@@ -26,7 +27,7 @@ from vibe.core.prompts import MissingPromptFileError, load_system_prompt
 from vibe.core.tools.models import ToolPermission
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping
+    from collections.abc import Callable, Collection, Iterable, Mapping
     from pathlib import Path
 
     from mistralai_vibe_local_harness.protocol import (
@@ -49,6 +50,12 @@ def _session_route(_overrides: Mapping[str, Any]) -> DeclaredCompletionRoute | N
     return None
 
 
+def _no_inherited_instructions(
+    _overrides: Mapping[str, Any], _loadable_skills: Collection[str] = ()
+) -> str | None:
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class AgentToolCatalogue:
     """The tools a profile is measured against, how its calls are decided, and
@@ -66,6 +73,10 @@ class AgentToolCatalogue:
     ``completion_route`` turns a profile's overrides into the model its children
     run on, ``None`` for the session's, and raises ``ValueError`` when the
     profile selects a model the session cannot run.
+
+    ``inherited_instructions`` returns the instructions a declared subagent
+    without its own ``instructions`` or ``system_prompt_id`` runs instead of the
+    parent's, or ``None`` to inherit the parent's instructions as-is.
     """
 
     available: frozenset[str]
@@ -74,21 +85,45 @@ class AgentToolCatalogue:
     completion_route: Callable[[Mapping[str, Any]], DeclaredCompletionRoute | None] = (
         _session_route
     )
+    inherited_instructions: Callable[
+        [Mapping[str, Any], Collection[str]], str | None
+    ] = _no_inherited_instructions
+    loadable_skills: frozenset[str] = frozenset()
+
+
+class AgentToolsFactory(Protocol):
+    def __call__(self, session_id: str | None = None) -> AgentToolCatalogue: ...
 
 
 WORKSPACE_OWNER = "workspace"
 """Owner label for the agents a user or a project wrote, as opposed to a plugin."""
 
+BUILTIN_OWNER = "builtin"
+"""Owner label for the subagents Vibe ships."""
+
 
 @dataclass(frozen=True, slots=True)
 class AgentTypeSource:
-    """One agent file, and who it came from."""
+    """One agent, and who it came from.
+
+    ``path`` is the file the agent was written in, and ``None`` for a subagent
+    Vibe ships, as on its profile.
+    """
 
     name: str
     profile: AgentProfile
-    path: Path
+    path: Path | None
     owner: str
     source_name: str
+
+    @property
+    def location(self) -> str:
+        """The agent's file, or a stable name for a built-in one.
+
+        The Host records it as the identity of the profile a child runs on and
+        never opens it, so a built-in subagent needs no file to be bound.
+        """
+        return f"builtin:{self.name}" if self.path is None else str(self.path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,25 +170,36 @@ class _Report:
 
 
 def workspace_agent_types(agents: AgentManager) -> tuple[AgentTypeSource, ...]:
-    """The subagents a user or a project wrote, in discovery order.
+    """The subagents a user or a project wrote, in discovery order, then the
+    ones Vibe ships.
 
-    Built-in subagents are left out. ``get_subagents`` reports ``explore``
-    alongside the workspace's own, and the harness already spawns a generic
-    child with the parent's tools and the instructions its spawn gives, so
-    advertising it again would put a second name on behaviour a bare spawn
-    already has. The test is on the profile rather than on its name, because a
-    file named ``explore.toml`` replaces the built-in entry and a user who
-    writes that file is asking for their version.
+    A built-in subagent such as ``explore`` is advertised even though the
+    harness also spawns a generic child: that child gets the parent's tools,
+    write and shell included, and the model cannot take them away, so only the
+    built-in profile gives a child its narrower tools. The test is on the
+    profile rather than on its name, because a file named ``explore.toml``
+    replaces the built-in entry and a user who writes that file is asking for
+    their version.
     """
     sources: list[AgentTypeSource] = []
+    builtins: list[AgentTypeSource] = []
     for profile in agents.get_subagents():
         if BUILTIN_AGENTS.get(profile.name) is profile:
+            builtins.append(
+                AgentTypeSource(
+                    name=profile.name,
+                    profile=profile,
+                    path=None,
+                    owner=BUILTIN_OWNER,
+                    source_name=profile.name,
+                )
+            )
             continue
         path = profile.source_path
         if path is None:
             # Every discovered profile records the file it was parsed from. One
-            # that does not was built in memory, and both halves need a path:
-            # the Core shows it to the model, the Host spawns against it.
+            # that does not, and is not one Vibe ships, was built in memory: it
+            # has no file to name as the authority its child is admitted under.
             logger.warning(
                 "Not advertising agent type %r: it has no source file", profile.name
             )
@@ -167,7 +213,7 @@ def workspace_agent_types(agents: AgentManager) -> tuple[AgentTypeSource, ...]:
                 source_name=path.name,
             )
         )
-    return tuple(sources)
+    return (*sources, *builtins)
 
 
 def workspace_agent_rejections(agents: AgentManager) -> tuple[AgentTypeRejection, ...]:
@@ -285,12 +331,12 @@ def _accepted_instructions(
     """
     from mistralai_vibe_local_harness.vibe.plugins import MAX_DECLARED_INSTRUCTION_CHARS
 
-    if not source.name.strip() or not source.profile.description.strip():
-        report.reject(source, "a name and a description are required")
-        return False, None
     if source.profile.config_error is not None:
         # Discovery already reports it, with the file, among the agent files
         # that do not load; a second report here would show it twice.
+        return False, None
+    if not source.name.strip() or not source.profile.description.strip():
+        report.reject(source, "a name and a description are required")
         return False, None
     if "model" in source.profile.overrides:
         logger.warning(
@@ -325,7 +371,9 @@ def _definition(
         return RustAgentTypeDefinition(
             name=source.name,
             description=source.profile.description,
-            path=str(source.path),
+            # Core's path is the file that defines the agent, empty for none: a
+            # built-in one has no file.
+            path="" if source.path is None else str(source.path),
         )
     except ValidationError as error:
         report.reject(source, _validation_reason(error))
@@ -341,7 +389,10 @@ def _profile(
     # Everything the Runtime needs to spawn a child and nothing it would have to be
     # Vibe to read. ``active_model`` travels as the route it resolves to, so the
     # child runs on it; ``safety`` is not carried, since it gates nothing today.
-    from mistralai_vibe_local_harness.vibe.plugins import DeclaredAgentTypeProfile
+    from mistralai_vibe_local_harness.vibe.plugins import (
+        MAX_DECLARED_INSTRUCTION_CHARS,
+        DeclaredAgentTypeProfile,
+    )
     from vibe.app_server._runtime import rust_agent_tool_ceiling
 
     overrides = source.profile.overrides
@@ -355,20 +406,33 @@ def _profile(
         # made, so a model it cannot have takes the agent out instead.
         report.reject(source, str(error))
         return None
-    path = str(source.path)
+    resolved_instructions = instructions
+    if resolved_instructions is None:
+        inherited = tools.inherited_instructions(overrides, tools.loadable_skills)
+        if inherited is not None:
+            if len(inherited) <= MAX_DECLARED_INSTRUCTION_CHARS:
+                resolved_instructions = inherited
+            else:
+                logger.debug(
+                    "Agent type %r inherited instructions exceed %d "
+                    "characters; falling back to parent instructions",
+                    source.name,
+                    MAX_DECLARED_INSTRUCTION_CHARS,
+                )
+    path = source.location
     try:
         return DeclaredAgentTypeProfile(
             agent_type=source.name,
             description=source.profile.description,
             profile_path=path,
-            instructions=instructions,
+            instructions=resolved_instructions,
             tool_ceiling=ceiling,
             # Discovery already validated these against the config schema.
             enabled_skills=overrides.get("enabled_skills", []),
             disabled_skills=overrides.get("disabled_skills", []),
             completion=completion,
             authority_digest=_authority_digest(
-                source, path, ceiling, instructions, completion
+                source, path, ceiling, resolved_instructions, completion
             ),
         )
     except ValidationError as error:
@@ -424,7 +488,7 @@ def _route_authority(completion: DeclaredCompletionRoute) -> object:
 
 
 def _rejection(source: AgentTypeSource, message: str) -> AgentTypeRejection:
-    return AgentTypeRejection(name=source.name, file=str(source.path), reason=message)
+    return AgentTypeRejection(name=source.name, file=source.location, reason=message)
 
 
 def _validation_reason(error: ValidationError) -> str:
@@ -437,6 +501,7 @@ def _validation_reason(error: ValidationError) -> str:
 
 
 __all__ = [
+    "BUILTIN_OWNER",
     "WORKSPACE_OWNER",
     "AgentToolCatalogue",
     "AgentTypeRejection",

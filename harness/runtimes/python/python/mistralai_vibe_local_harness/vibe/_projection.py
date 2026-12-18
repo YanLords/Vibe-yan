@@ -18,12 +18,14 @@ from mistralai_vibe_local_harness.protocol import (
     RustAssistantMessageCommittedObservation,
     RustCompletedTurn,
     RustCompletionDiscardCause,
+    RustContentBlock,
     RustContextCompactedObservation,
     RustContextCompactionFailedObservation,
     RustDispatchActionDirective,
     RustFailedTurn,
     RustImageContentBlock,
     RustInterruptedTurn,
+    RustJsonToolArguments,
     RustLLMCallAction,
     RustModelToolCallPart,
     RustNotificationReceivedObservation,
@@ -40,6 +42,8 @@ from mistralai_vibe_local_harness.protocol import (
     RustTextContentBlock,
     RustToolCallAction,
     RustToolDiscoveryFinishedObservation,
+    RustToolExecutionFinishedObservation,
+    RustToolExecutionStartedObservation,
     RustToolFailureResult,
     RustToolResultCommittedObservation,
     RustToolSuccessResult,
@@ -89,7 +93,10 @@ from mistralai_vibe_local_harness.vibe._observability import (
     add_uncorrelated_tool_result,
 )
 from mistralai_vibe_local_harness.vibe._public_content import public_content_block
-from mistralai_vibe_local_harness.vibe._runtime_config import CompletionDelta
+from mistralai_vibe_local_harness.vibe._runtime_config import (
+    CompletionDelta,
+    ToolOutputDelta,
+)
 from mistralai_vibe_local_harness.vibe._storage import (
     ProjectionDelta,
     ProjectionStateV1,
@@ -125,6 +132,13 @@ SMART_APPROVE_META_KEY = "smart_approve"
 HOOK_ORIGINAL_TEXT_META_KEY = "vibe.hookOriginalText"
 HOOK_CONTEXT_META_KEY = "vibe.hookContext"
 OMIT_FROM_CUT_META_KEY = "core.omitFromCut"
+# _meta key on the skip reason of a pre_agent hook that hid the message it blocked,
+# set to that hook's name: public history drops the message, and the pre_agent
+# hooks' lines of its Turn, instead of keeping the message as skipped.
+HOOK_HIDE_MESSAGE_META_KEY = "vibe.hookHideMessage"
+# Marks what Vibe injects for the model alone, such as a goal note or a goal
+# continuation's message: it is neither shown nor taken as the user's request.
+INJECTED_META_KEY = "vibe.injected"
 # Vibe's `/loop` instructions, which the app server appends to the user's `/loop`
 # message as a text block of their own: the Session marks that block as it hands
 # the message to Core, so the user's words show without it. Clients carry no
@@ -214,10 +228,10 @@ class SessionProjector:
         # ``_durable`` stays the store's snapshot; only the live view gains the
         # entries back.
         stored = rebased._projection.snapshot
-        entries = _restore_live_completion_entries(
-            stored.history.entries, self._projection.snapshot.history.entries
-        )
-        if len(entries) == len(stored.history.entries):
+        live = self._projection.snapshot.history.entries
+        entries = _restore_live_completion_entries(stored.history.entries, live)
+        restored_output = _restore_live_tool_output(entries, live)
+        if not restored_output and len(entries) == len(stored.history.entries):
             return rebased
         rebased._projection = rebased._projection.model_copy(
             update={
@@ -373,8 +387,13 @@ class SessionProjector:
         ))
 
     def apply(  # noqa: PLR0912, PLR0914, PLR0915 - one branch per observation
-        self, transition: RustSessionTransition, *, observed_at: int
+        self,
+        transition: RustSessionTransition,
+        *,
+        observed_at: int,
+        routed_tool_name: Callable[[str], str] | None = None,
     ) -> ProjectionUpdate:
+        """``routed_tool_name`` names a model tool call by the tool Core routes it to."""
         state = self._projection.snapshot
         entries = history_copy(state.history.entries)
         latest_turn = state.latest_turn
@@ -385,6 +404,10 @@ class SessionProjector:
         # Turns whose model call a pre_llm_call hook skipped: the Core discards
         # that call in the transition that completes the Turn.
         model_call_skipped: set[str] = set()
+        reply_calls: dict[str, RustModelToolCallPart] = {}
+        # Calls Core started for the Runtime in this transition and that no
+        # committed result has settled yet.
+        unsettled_calls: set[str] = set()
         for observation in transition.observations:
             if isinstance(observation, RustTurnStartedObservation):
                 latest_turn = InProgressPublicTurn(
@@ -462,6 +485,11 @@ class SessionProjector:
                     update={"input_entry_id": input_entry_id}
                 )
             elif isinstance(observation, RustAssistantMessageCommittedObservation):
+                reply_calls.update(
+                    (part.id, part)
+                    for part in observation.candidate.message.content
+                    if isinstance(part, RustModelToolCallPart)
+                )
                 input_entry_id = _active_input_entry_id(
                     latest_turn, observation.turn_id
                 )
@@ -552,7 +580,36 @@ class SessionProjector:
                         total_tokens=usage.total_tokens,
                         cached_input_tokens=usage.cached_input_tokens,
                     )
+            elif isinstance(observation, RustToolExecutionStartedObservation):
+                if not observation.executed_by_core:
+                    unsettled_calls.add(observation.call_id)
+            elif isinstance(observation, RustToolExecutionFinishedObservation):
+                call = reply_calls.get(observation.call_id)
+                # A call Core started and finished in one transition with no
+                # committed result never ran, so no other entry shows it.
+                if (
+                    call is not None
+                    and observation.call_id in unsettled_calls
+                    and isinstance(observation.result, RustToolFailureResult)
+                ):
+                    entry = _rejected_call_effect_entry(
+                        state.session.id,
+                        entries,
+                        observation.turn_id,
+                        call,
+                        routed_tool_name(call.name)
+                        if routed_tool_name is not None
+                        else call.name,
+                        observation.result,
+                        observed_at,
+                        input_entry_id=_active_input_entry_id(
+                            latest_turn, observation.turn_id
+                        ),
+                    )
+                    entries.append(entry)
+                    self._record_tool_call(entry, call.id, _call_input(call))
             elif isinstance(observation, RustToolResultCommittedObservation):
+                unsettled_calls.discard(observation.call_id)
                 entry = _completed_effect_entry(
                     state.session.id,
                     entries,
@@ -677,20 +734,27 @@ class SessionProjector:
                 )
                 # Only a pre_agent_turn skip drops the user message: a skipped
                 # model call (pre_llm_call) ends a Turn the Core keeps.
+                hiding_hook: str | None = None
                 if (
                     observation.stop_reason == "skipped"
                     and observation.turn_id not in model_call_skipped
                 ):
-                    entries = _with_skipped_user_message(
-                        entries, observation.turn_id, observed_at
-                    )
+                    hiding_hook = message_hiding_hook(observation.output)
+                    if hiding_hook is not None:
+                        entries, preview = _without_hidden_message(
+                            entries, observation.turn_id, preview
+                        )
+                    else:
+                        entries = _with_skipped_user_message(
+                            entries, observation.turn_id, observed_at
+                        )
                 latest_turn = CompletedPublicTurn(
                     id=observation.turn_id,
                     session_id=state.session.id,
                     queue_item_id=_turn_queue_item_id(latest_turn, observation.turn_id),
-                    input_entry_id=_active_input_entry_id(
-                        latest_turn, observation.turn_id
-                    ),
+                    input_entry_id=None
+                    if hiding_hook is not None
+                    else _active_input_entry_id(latest_turn, observation.turn_id),
                     started_at=started_at,
                     completed_at=observed_at,
                     stop_reason=_completed_stop_reason(observation),
@@ -837,6 +901,40 @@ class SessionProjector:
             }
         )
         return self._advance_provisional(public)
+
+    def append_provisional_tool_output(
+        self, delta: ToolOutputDelta
+    ) -> ProjectionUpdate | None:
+        """Show more of what a running tool Action printed.
+
+        The text joins the ``state.outputText`` of the Action's running entry,
+        which only the live view holds (see ``_streamed_output``): the result
+        replaces it, and a Turn that ends first drops it. None once the entry
+        is no longer running, so output that arrives after the result cannot
+        reopen or change it.
+
+        The result is not journaled: see ``ProjectionUpdate.delta``.
+        """
+        state = self._projection.snapshot
+        entries = history_copy(state.history.entries)
+        index = _entry_index(
+            entries, effect_entry_id(entries, delta.action_id, delta.turn_id)
+        )
+        if index is None or not _is_running_effect(entries[index]):
+            return None
+        entry = entries[index]
+        # ``updatedAt`` stays: the journal holds the entry as it started, and
+        # the journalable view must be that entry again once the text is gone.
+        entries[index] = _with_streamed_output(
+            entry, _streamed_output(entry) + delta.text
+        )
+        return self._advance_provisional(
+            state.model_copy(
+                update={
+                    "history": state.history.model_copy(update={"entries": entries})
+                }
+            )
+        )
 
     def apply_model_change(self, model: str, *, observed_at: int) -> ProjectionUpdate:
         """Record that the session moved to a different model."""
@@ -1100,7 +1198,7 @@ def displayed_user_content(content: Sequence[Any]) -> list[Any]:
 def content_is_injected(content: Sequence[Any]) -> bool:
     for part in content:
         meta = getattr(part, "meta", None)
-        if isinstance(meta, dict) and meta.get("vibe.injected") is True:
+        if isinstance(meta, dict) and meta.get(INJECTED_META_KEY) is True:
             return True
     return False
 
@@ -1325,10 +1423,11 @@ def _from_turn(entries: Sequence[JsonObject], turn_id: str) -> Iterable[JsonObje
 
 
 def _may_hold_streamed_entry(entries: Sequence[JsonObject]) -> bool:
-    """Whether any entry may be streamed content (``_is_provisional``), read in C.
+    """Whether any entry may be streamed content (``_is_provisional``) or hold
+    streamed tool output (``_streamed_output``), read in C.
 
-    Only an in-progress entry can be provisional, so most calls on a long
-    history end here. A stored prefix answers from its skeletons.
+    Only an in-progress entry can be either, so most calls on a long history
+    end here. A stored prefix answers from its skeletons.
     """
     if isinstance(entries, HistoryEntries) and entries.prefix:
         if prefix_facts(entries).streamed:
@@ -1601,14 +1700,82 @@ def _without_provisional(state: PublicSessionState) -> PublicSessionState:
     entries = state.history.entries
     if not _may_hold_streamed_entry(entries):
         return state
-    durable = filter_entries(
-        entries, lambda entry: not _is_provisional(entry), Scope(streamed=True)
+    # Streamed tool output is only ever set on an entry in memory, as changing
+    # one moves it out of a stored prefix, so the scope of streamed completion
+    # content reaches it too.
+    durable = map_entries(
+        filter_entries(
+            entries, lambda entry: not _is_provisional(entry), Scope(streamed=True)
+        ),
+        _without_streamed_output,
+        Scope(streamed=True),
     )
-    if len(durable) == len(entries):
+    if same_history(durable, entries):
         return state
     return state.model_copy(
         update={"history": state.history.model_copy(update={"entries": durable})}
     )
+
+
+def _is_running_effect(entry: JsonObject) -> bool:
+    state = entry.get("state")
+    return (
+        entry.get("type") == "effect"
+        and entry.get("generationStatus") == "in_progress"
+        and isinstance(state, dict)
+        and state.get("status") == "running"
+    )
+
+
+def _streamed_output(entry: JsonObject) -> str:
+    """What a running tool Action printed so far, as the live view shows it.
+
+    A running effect's ``state.outputText`` holds nothing else: its builder
+    (``_running_effect_entry``) leaves it empty, and only
+    ``append_provisional_tool_output`` fills it. The journal never holds it
+    (``_without_provisional``), and the Action's result, or the end of its
+    Turn, replaces it.
+    """
+    if not _is_running_effect(entry):
+        return ""
+    output = cast(JsonObject, entry["state"]).get("outputText")
+    return output if isinstance(output, str) else ""
+
+
+def _with_streamed_output(entry: JsonObject, output: str) -> JsonObject:
+    state = cast(JsonObject, entry["state"])
+    return cast(JsonObject, {**entry, "state": {**state, "outputText": output}})
+
+
+def _without_streamed_output(entry: JsonObject) -> JsonObject:
+    return _with_streamed_output(entry, "") if _streamed_output(entry) else entry
+
+
+def _restore_live_tool_output(
+    entries: EditableHistory, live: Sequence[JsonObject]
+) -> bool:
+    """Put back the output ``live`` shows for calls ``entries`` shows running,
+    and return whether there was any.
+
+    ``entries`` comes from the store, which never holds that output: without
+    this, a resync would blank a running command's output on screen until it
+    printed again.
+    """
+    # Only an entry in memory can hold streamed output; see _without_provisional.
+    in_memory = live.tail if isinstance(live, HistoryEntries) else live
+    if "in_progress" not in map(dict.get, in_memory, repeat("generationStatus")):
+        return False
+    restored = False
+    for entry in in_memory:
+        output = _streamed_output(entry)
+        if not output:
+            continue
+        index = _entry_index(entries, cast(str, entry["id"]))
+        if index is None or not _is_running_effect(entries[index]):
+            continue
+        entries[index] = _with_streamed_output(entries[index], output)
+        restored = True
+    return restored
 
 
 def public_notice_entry(  # noqa: PLR0913 - explicit notice fields
@@ -2023,7 +2190,7 @@ def _add_token_usage(current: TokenUsage | None, added: Any) -> TokenUsage:
     )
 
 
-def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
+def _completed_effect_entry(
     session_id: str,
     entries: Sequence[JsonObject],
     observation: RustToolResultCommittedObservation,
@@ -2034,34 +2201,10 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
     entry_id = effect_entry_id(entries, observation.action_id, observation.turn_id)
     existing = _find_entry(entries, entry_id)
     result = observation.result
-    output_text = "\n".join(
-        part.text for part in result.content if isinstance(part, RustTextContentBlock)
-    )
     serialized = _effect_output(result)
     approval = _approval_meta(result)
-    if (
-        isinstance(result, RustToolFailureResult)
-        and result.error.code == "tool_skipped"
-    ):
-        reason = output_text or result.error.message
-        effect_state: JsonObject = {
-            "status": "skipped",
-            "reason": reason,
-            "display": {"success": False, "message": reason},
-        }
-    elif isinstance(result, RustToolFailureResult):
-        message = result.error.message
-        effect_state = {
-            "status": "failed",
-            "error": {
-                "code": result.error.code,
-                "message": message,
-                "details": result.error.details,
-            },
-            "output": serialized,
-            "outputText": output_text,
-            "display": {"success": False, "message": message},
-        }
+    if isinstance(result, RustToolFailureResult):
+        effect_state = _failure_effect_state(result, serialized)
     else:
         title = _entry_title(existing) or _tool_effect_detail(observation.call)[0]
         message = _settled_message(existing) or f"{title} completed"
@@ -2070,12 +2213,7 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
         note = _approval_note(result)
         if note is not None:
             display["approvalNote"] = note
-        effect_state = {
-            "status": "completed",
-            "output": output,
-            "outputText": output_text,
-            "display": display,
-        }
+        effect_state = {"status": "completed", "output": output, "display": display}
     if approval is not None:
         effect_state["decision"] = approval["decision"]
         effect_state["approvalType"] = approval["approvalType"]
@@ -2125,6 +2263,78 @@ def _completed_effect_entry(  # noqa: PLR0914 - one cohesive effect entry
             "toolCallId": observation.call_id,
         },
     )
+
+
+def _failure_effect_state(
+    result: RustToolFailureResult, serialized: JsonValue
+) -> JsonObject:
+    if result.error.code == "tool_skipped":
+        reason = effect_output_text({"output": serialized}) or result.error.message
+        return {
+            "status": "skipped",
+            "reason": reason,
+            "display": {"success": False, "message": reason},
+        }
+    message = result.error.message
+    return {
+        "status": "failed",
+        "error": {
+            "code": result.error.code,
+            "message": message,
+            "details": result.error.details,
+        },
+        "output": serialized,
+        "display": {"success": False, "message": message},
+    }
+
+
+def _rejected_call_effect_entry(
+    session_id: str,
+    entries: Sequence[JsonObject],
+    turn_id: str,
+    call: RustModelToolCallPart,
+    tool_name: str,
+    result: RustToolFailureResult,
+    observed_at: int,
+    *,
+    input_entry_id: str | None,
+) -> JsonObject:
+    """The failed entry of a model call Core rejected unrun, such as an unknown tool."""
+    display = _generic_display(tool_name, tool_name)
+    display["settledVerb"] = ""
+    return cast(
+        JsonObject,
+        {
+            "type": "effect",
+            "id": effect_entry_id(entries, f"rejected-{call.id}", turn_id),
+            "sessionId": session_id,
+            "turnId": turn_id,
+            "createdAt": observed_at,
+            "updatedAt": observed_at,
+            "generationStatus": "completed",
+            "relatedEntryId": None,
+            "inputEntryId": input_entry_id,
+            "title": tool_name,
+            "detail": {
+                "kind": "tool",
+                "toolName": tool_name,
+                "input": _call_input(call),
+                "display": display,
+            },
+            "state": _failure_effect_state(result, _effect_output(result)),
+            "toolCallId": call.id,
+        },
+    )
+
+
+def _call_input(call: RustModelToolCallPart) -> JsonObject:
+    """The call's arguments, wrapped when they are not a JSON object."""
+    arguments = call.arguments
+    if not isinstance(arguments, RustJsonToolArguments):
+        return {"arguments": arguments.raw}
+    if isinstance(arguments.value, dict):
+        return arguments.value
+    return {"arguments": arguments.value}
 
 
 def _effect_output(result: RustToolSuccessResult | RustToolFailureResult) -> JsonValue:
@@ -2243,8 +2453,13 @@ def _settle_open_effects(
 ) -> list[JsonObject] | HistoryEntries:
     def settled(entry: JsonObject) -> JsonObject:
         if _is_open_effect(entry, turn_id):
+            # What a call streamed is no result of it, and the journal never
+            # held it: the settled entry keeps none of it.
             return _settled_open_effect_entry(
-                entry, observed_at, cancelled=cancelled, reason=reason
+                _without_streamed_output(entry),
+                observed_at,
+                cancelled=cancelled,
+                reason=reason,
             )
         if _is_provisional(entry) and entry.get("turnId") == turn_id:
             # Partial assistant text or reasoning from an abandoned or failed
@@ -2276,16 +2491,70 @@ type PublicDiscardCause = Literal["failure", "steer", "interrupt", "retry"]
 SKIPPED_USER_MESSAGE_OUTCOME: JsonObject = {"type": "discarded", "cause": "skipped"}
 
 
+def _is_turn_start_user_message(entry: JsonObject, turn_id: str) -> bool:
+    return (
+        entry.get("type") == "message"
+        and entry.get("role") == "user"
+        and entry.get("turnId") == turn_id
+        and entry.get("source") == "turn_start"
+    )
+
+
+def message_hiding_hook(output: Sequence[RustContentBlock]) -> str | None:
+    """The pre_agent hook that skipped the Turn and hid the message it blocked."""
+    for part in output:
+        if isinstance(part, RustTextContentBlock):
+            name = (part.meta or {}).get(HOOK_HIDE_MESSAGE_META_KEY)
+            if isinstance(name, str):
+                return name
+    return None
+
+
+def _is_pre_agent_hook_line(entry: JsonObject, turn_id: str) -> bool:
+    # The CLI drops the same lines live (``drop_unconfirmed_prompts`` in
+    # cli-rust ``transcript/local.rs``): no notification removes an entry.
+    detail = entry.get("detail")
+    return (
+        entry.get("type") == "notice"
+        and entry.get("turnId") == turn_id
+        and isinstance(detail, dict)
+        and detail.get("kind") == "hook_completed"
+        and detail.get("scope") == "pre_agent"
+    )
+
+
+def _without_hidden_message(
+    entries: EditableHistory, turn_id: str, preview: str
+) -> tuple[EditableHistory, str]:
+    """``entries`` without the user message a hook hid, nor the lines earlier
+    pre_agent hooks left on it, and the session preview, taken from the next user
+    message when the hidden one gave it.
+    """
+    hidden = [
+        entry
+        for entry in _from_turn(entries, turn_id)
+        if _is_turn_start_user_message(entry, turn_id)
+    ]
+    kept = filter_entries(
+        entries,
+        lambda entry: (
+            not (
+                _is_turn_start_user_message(entry, turn_id)
+                or _is_pre_agent_hook_line(entry, turn_id)
+            )
+        ),
+        Scope(turn_id=turn_id),
+    )
+    if hidden and preview == first_user_message_preview(hidden):
+        preview = first_user_message_preview(kept)
+    return kept, preview
+
+
 def _with_skipped_user_message(
     entries: Sequence[JsonObject], turn_id: str, observed_at: int
 ) -> list[JsonObject] | HistoryEntries:
     def skipped(entry: JsonObject) -> JsonObject:
-        if (
-            entry.get("type") == "message"
-            and entry.get("role") == "user"
-            and entry.get("turnId") == turn_id
-            and entry.get("source") == "turn_start"
-        ):
+        if _is_turn_start_user_message(entry, turn_id):
             return cast(
                 JsonObject,
                 {

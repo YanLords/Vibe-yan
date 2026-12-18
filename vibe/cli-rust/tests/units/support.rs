@@ -99,12 +99,14 @@ pub fn choice(label: &str) -> QuestionChoice {
     QuestionChoice {
         label: label.into(),
         description: String::new(),
+        recommended: false,
     }
 }
 
 pub fn question(text: &str, labels: &[&str], multi_select: bool) -> UserQuestion {
     UserQuestion {
         question: text.into(),
+        context: String::new(),
         header: String::new(),
         options: labels.iter().map(|label| choice(label)).collect(),
         multi_select,
@@ -202,7 +204,7 @@ pub fn rail(app: &mut App, width: u16) -> Buffer {
     })
 }
 
-/// The cell where `text` starts in a row of one-cell glyphs, some multi-byte (`⧉`, `·`).
+/// The cell where `text` starts in a row of one-cell glyphs, some multi-byte (`·`, `…`).
 pub fn column(row: &str, text: &str) -> u16 {
     let byte = row.find(text).expect("text");
     row[..byte].chars().count() as u16
@@ -309,4 +311,19 @@ pub fn with_picker() -> App {
     let mut app = App::default();
     vibe_rs::theme_picker::open(&mut app);
     app
+}
+
+/// A manual compaction in flight, as a direct `/compact` leaves it.
+pub fn compacting(app: &mut App) -> vibe_rs::operation::Operation {
+    let operation = vibe_rs::operation::Operation {
+        kind: vibe_rs::operation::Kind::Compact {
+            holds_prompts: false,
+        },
+        session_id: app.session.session_id.clone().unwrap_or_default(),
+        ticket: 0,
+        turn_id: None,
+        overdue: false,
+    };
+    app.operation = Some(operation.clone());
+    operation
 }

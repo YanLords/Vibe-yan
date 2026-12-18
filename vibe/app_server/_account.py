@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from vibe.app_server._billing import (
     BillingGateway,
@@ -19,7 +20,9 @@ from vibe.app_server.models import (
     AccountPlanView,
     AccountStatus,
     AccountView,
+    OidcRecoveryKind,
 )
+from vibe.app_server.provider_auth import ProviderCredentialSourceKind
 from vibe.core.config import DEFAULT_VIBE_BASE_URL, VibeConfigSchema
 from vibe.core.config._vibe_base_url import resolve_vibe_base_url
 from vibe.core.config.orchestrator import ConfigOrchestrator
@@ -41,18 +44,34 @@ from vibe.setup.auth.api_key_persistence import (
 )
 from vibe.setup.auth.whoami import (
     NO_PLAN_DATA,
+    UNKNOWN_API_KEY_SCOPE,
     AccountGateway,
     AccountGatewayForbidden,
     AccountGatewayUnauthorized,
     AccountGatewayUnavailable,
+    ApiKeyScopeClassification,
     HttpAccountGateway,
     WhoAmIResult,
     _sanitize_tenant_url,
     credential_principal,
     derive_user_plan,
     fetch_whoami,
+    load_api_key_scope,
+    load_cached_whoami,
+    load_stale_whoami_api_key_scope,
+    store_api_key_scope,
     store_cached_whoami,
 )
+from vibe.utils.session_environment import current_session_environment
+
+if TYPE_CHECKING:
+    from vibe.core.config import ProviderConfig
+    from vibe.core.identity import IdentityGateway
+    from vibe.core.identity_cache import IdentityCache
+    from vibe.setup.auth._oidc_migration import (
+        OidcMigrationEligibility,
+        OidcMigrationMode,
+    )
 
 # Re-exports for existing callers (server.py, _resources.py, tests) that used to
 # import these names from ``vibe.app_server._account``. Keeping the alias avoids
@@ -70,17 +89,28 @@ __all__ = [
     "reconcile_tenant_domains",
 ]
 
+
+def _client_environ() -> Mapping[str, str] | None:
+    """Where the OIDC migration reads its override and CI variables: the
+    calling client's environment on a shared server, else the process's
+    (``None``).
+    """
+    environment = current_session_environment()
+    return None if environment is None else environment.vars
+
+
 # How long an account read waits for billing once /whoami has answered.
 _BILLING_GRACE_SECONDS = 2.0
 # Vibe keys read the chat plan; billing names the same plans.
 _CHAT_PLAN_TITLES = {
     "FREE": "Free",
     "INDIVIDUAL": "Pro",
+    "MAX": "Max",
     "EDU": "Student",
     "TEAM": "Team",
 }
 _RECONCILE_REASON = "tenant-domain-reconcile"
-# /whoami answers the plan type from the key scope, so the mapping is one-to-one.
+# Fallback when an older backend omits api_key_scope on /api/vibe/whoami.
 _KEY_SCOPES = {
     AccountPlanKind.API: "workspace",
     AccountPlanKind.CHAT: "vibe",
@@ -187,7 +217,7 @@ class _Plan:
             case AccountPlanKind.CHAT:
                 return _chat_title(name, subscription)
             case AccountPlanKind.API:
-                return "Free" if "FREE" in name else "[API] Scale plan"
+                return ("Free" if "FREE" in name else "Pay-as-you-go") if name else None
             case AccountPlanKind.MISTRAL_CODE:
                 return {"F": "Mistral Code Free", "E": "Mistral Code Enterprise"}.get(
                     name
@@ -236,6 +266,18 @@ class AccountHost(Protocol):
 
     def set_user_plan(self, user_plan: str | None) -> None: ...
 
+    def peek_account_whoami(
+        self, *, console_base_url: str, principal: str
+    ) -> WhoAmIResult | None: ...
+
+    def peek_oidc_recovery_eligibility(
+        self, *, principal: str
+    ) -> OidcRecoveryKind | None: ...
+
+    def record_oidc_recovery_eligibility(
+        self, *, principal: str | None, recovery: OidcRecoveryKind | None
+    ) -> None: ...
+
     async def apply_account_whoami(
         self, *, console_base_url: str, principal: str | None, whoami: WhoAmIResult
     ) -> None: ...
@@ -251,12 +293,19 @@ class AccountController:
         *,
         billing_gateway: BillingGateway | None = None,
         credentials: PlatformCredentialFactory | None = None,
+        client_entrypoint: Callable[[], str | None] | None = None,
+        identity_cache: IdentityCache | None = None,
+        identity_gateway: IdentityGateway | None = None,
     ) -> None:
         self._agent_loop = agent_loop
         self._gateway = gateway or HttpAccountGateway()
         self._billing_gateway = billing_gateway or default_billing_gateway()
         self._credentials = credentials
+        self._client_entrypoint = client_entrypoint
+        self._identity_cache = identity_cache
+        self._identity_gateway = identity_gateway
         self._lock = asyncio.Lock()
+        self._initial_forced_read_done = False
 
     async def read(self) -> AccountView:
         async with self._lock:
@@ -281,6 +330,9 @@ class AccountController:
             mistral_credentials, runtime_config, self._credentials
         )
         if mistral is None:
+            self._agent_loop.record_oidc_recovery_eligibility(
+                principal=None, recovery=None
+            )
             if runtime_config.get_mistral_provider() is None:
                 # No Mistral provider at all — not our user. Expected absence:
                 # stamp NO_PLAN_DATA (distinct from the null "tried but failed"
@@ -344,19 +396,40 @@ class AccountController:
             logger.warning("Account lookup refused with HTTP 403")
             return None, AccountView(status=AccountStatus.UNAVAILABLE)
         except AccountGatewayUnauthorized:
-            # The credential was rejected: drop any cached plan so telemetry
-            # reports null ("lookup failed"), not a stale cached plan for the TTL.
+            # Read any cached whoami (or persisted key-scope classification, which
+            # outlives the 6h whoami TTL and survives prior 401 clears) before
+            # clearing whoami on 401 so recovery can verify legacy Vibe API-key
+            # scope without retaining a stale plan.
+            (
+                metadata,
+                recorded_recovery,
+            ) = await self._prepare_unauthorized_recovery_evidence(
+                console_base_url=console_base_url, principal=principal
+            )
+            # Clear stale cached whoami/plan now (which also awaits any in-flight
+            # experiments init so GrowthBook rollout flags settle, matching the
+            # 200 path before _is_oidc_migration_eligible), then evaluate and
+            # record principal-keyed recovery eligibility for subsequent turn 401s.
             await self._agent_loop.clear_account_whoami(principal=principal)
-            # Suppress the account UI entirely for a non-Mistral active model;
-            # otherwise surface the usual upgrade prompts.
-            return None, (
-                AccountView(status=AccountStatus.UNAVAILABLE)
-                if not self._agent_loop.config.is_active_model_mistral()
-                else AccountView(
-                    status=AccountStatus.UNAUTHORIZED,
-                    plan_offer=_upgrade_offer(vibe_base_url),
-                    rate_limit_action=upgrade,
-                )
+            oidc_recovery = await self._oidc_recovery_for_unauthorized(
+                config=self._agent_loop.config,
+                provider=mistral.provider,
+                credentials=mistral.credentials,
+                cached_whoami=metadata,
+                recorded_recovery=recorded_recovery,
+            )
+            self._agent_loop.record_oidc_recovery_eligibility(
+                principal=principal, recovery=oidc_recovery
+            )
+            # Suppress the account UI entirely for a non-Mistral active model.
+            # Otherwise offer no plan, since the user must fix the key, not buy
+            # one; the rate-limit action still opens the key page.
+            if not self._agent_loop.config.is_active_model_mistral():
+                return None, AccountView(status=AccountStatus.UNAVAILABLE)
+            return None, AccountView(
+                status=AccountStatus.UNAUTHORIZED,
+                rate_limit_action=upgrade,
+                oidc_recovery=oidc_recovery,
             )
         except AccountGatewayUnavailable as exc:
             logger.warning(
@@ -373,13 +446,33 @@ class AccountController:
             console_base_url=console_base_url, principal=principal, whoami=result
         )
 
-        plan = _Plan.from_result(result)
-        # Only a Vibe key's chat plan is the one billing describes.
-        reads = (
-            await _settled(billing)
-            if plan.kind is AccountPlanKind.CHAT
-            else BillingRead()
+        # Evaluate OIDC migration eligibility before waiting on billing so
+        # forced-mode prompts are never stalled behind slow billing reads.
+        # Runs against the configured public Mistral SaaS provider even when
+        # active_model is on another provider (e.g. a gateway or third-party
+        # provider), so dual-configured users holding a stored Vibe API key can
+        # still migrate it without disturbing their active non-Mistral provider.
+        oidc_migration_mode = (
+            await self._oidc_migration_mode(
+                config=self._agent_loop.config, provider=mistral.provider, whoami=result
+            )
+            if api_key is not None
+            else None
         )
+        offer_oidc_migration = oidc_migration_mode is not None
+
+        plan = _Plan.from_result(result)
+        # Only a Vibe key's chat plan is the one billing describes. Forced
+        # migration blocks the session until OIDC completes (which triggers a
+        # fresh account read), so take an already-finished billing read without
+        # waiting for the grace period.
+        if plan.kind is not AccountPlanKind.CHAT:
+            reads = BillingRead()
+        elif oidc_migration_mode == "forced" and not self._initial_forced_read_done:
+            self._initial_forced_read_done = True
+            reads = _done_billing(billing)
+        else:
+            reads = await _settled(billing)
         plan_view = AccountPlanView(
             kind=plan.kind, name=plan.name, title=plan.title(reads.subscription)
         )
@@ -388,7 +481,7 @@ class AccountController:
             if api_key is None
             else AccountApiKeyView(
                 preview=_key_preview(api_key),
-                scope=_KEY_SCOPES[plan.kind],
+                scope=_api_key_display_scope(result, plan.kind),
                 access_scope=(
                     "personal_and_shared"
                     if result.can_access_private_resources
@@ -409,7 +502,15 @@ class AccountController:
 
         if not self._agent_loop.config.is_active_model_mistral():
             return tenant_update, AccountView(
-                status=AccountStatus.UNAVAILABLE, plan=plan_view, api_key=api_key_view
+                status=AccountStatus.UNAVAILABLE,
+                plan=plan_view,
+                api_key=api_key_view,
+                offer_oidc_migration=offer_oidc_migration,
+                oidc_migration_mode=oidc_migration_mode,
+                organization_id=result.organization_id,
+                organization_name=result.organization_name,
+                workspace_id=result.workspace_id,
+                workspace_name=result.workspace_name,
             )
 
         switch_key = _account_action(AccountActionKind.SWITCH_API_KEY, vibe_base_url)
@@ -426,6 +527,197 @@ class AccountController:
             rate_limit_action=(upgrade if plan.rate_limit_upgrade_available else None),
             api_key=api_key_view,
             budget=_budget_view(reads),
+            offer_oidc_migration=offer_oidc_migration,
+            oidc_migration_mode=oidc_migration_mode,
+            organization_id=result.organization_id,
+            organization_name=result.organization_name,
+            workspace_id=result.workspace_id,
+            workspace_name=result.workspace_name,
+        )
+
+    async def _resolve_verified_whoami(
+        self, console_base_url: str, credentials: PlatformCredentialProvider
+    ) -> WhoAmIResult | None:
+        from vibe.setup.auth.whoami import SharedAccountGateway
+
+        if isinstance(self._gateway, SharedAccountGateway):
+            return await self._gateway.resolve_cached(
+                base_url=console_base_url, credentials=credentials, timeout=5.0
+            )
+        try:
+            return await self._gateway.read(
+                base_url=console_base_url, credentials=credentials, timeout=5.0
+            )
+        except (
+            AccountGatewayForbidden,
+            AccountGatewayUnauthorized,
+            AccountGatewayUnavailable,
+        ):
+            return None
+
+    async def _oidc_migration_mode(
+        self,
+        *,
+        config: VibeConfigSchema,
+        provider: ProviderConfig,
+        whoami: WhoAmIResult,
+        credential_source: ProviderCredentialSourceKind | None = None,
+    ) -> OidcMigrationMode | None:
+        if self._client_entrypoint is None or self._client_entrypoint() != "cli":
+            return None
+        from vibe.setup.auth._auth_mechanism import AuthMechanism
+        from vibe.setup.auth._oidc_config import oidc_enabled
+
+        if not oidc_enabled():
+            return None
+        from vibe.setup.auth._oidc_migration import evaluate_oidc_migration_mode
+
+        return await evaluate_oidc_migration_mode(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            whoami=whoami,
+            auth_mechanism=AuthMechanism.API_KEY,
+            credential_source=credential_source,
+            orchestrator=self._agent_loop.config_orchestrator,
+            environ=_client_environ(),
+        )
+
+    async def _prepare_unauthorized_recovery_evidence(
+        self, *, console_base_url: str, principal: str | None
+    ) -> tuple[
+        WhoAmIResult | ApiKeyScopeClassification | None, OidcRecoveryKind | None
+    ]:
+        if principal is None:
+            return None, None
+        cached_whoami = self._agent_loop.peek_account_whoami(
+            console_base_url=console_base_url, principal=principal
+        ) or load_cached_whoami(principal)
+        scope_classification = (
+            load_api_key_scope(principal) if cached_whoami is None else None
+        )
+        stale_scope = (
+            load_stale_whoami_api_key_scope(principal)
+            if cached_whoami is None and scope_classification is None
+            else None
+        )
+        metadata = cached_whoami or scope_classification or stale_scope
+        if metadata is not None and scope_classification is None:
+            # Backfill api_key_scope.json before clear_account_whoami removes
+            # whoami_cache.json so upgrading users (pre-PR whoami_cache.json)
+            # and concurrent turn 401s while awaiting experiments init keep
+            # key-scope evidence across launches without retaining stale plan.
+            await asyncio.to_thread(store_api_key_scope, principal, metadata)
+        if metadata is not None:
+            return metadata, None
+        return None, self._agent_loop.peek_oidc_recovery_eligibility(
+            principal=principal
+        )
+
+    async def _oidc_recovery_for_unauthorized(
+        self,
+        *,
+        config: VibeConfigSchema,
+        provider: ProviderConfig,
+        credentials: PlatformCredentialProvider,
+        cached_whoami: WhoAmIResult | ApiKeyScopeClassification | None,
+        recorded_recovery: OidcRecoveryKind | None = None,
+    ) -> OidcRecoveryKind | None:
+        if self._client_entrypoint is None or self._client_entrypoint() != "cli":
+            return None
+        from vibe.setup.auth._cli_oidc_platform_credentials import (
+            CliOidcPlatformCredentialProvider,
+        )
+        from vibe.setup.auth._oidc_recovery import evaluate_oidc_recovery_eligibility
+
+        return await evaluate_oidc_recovery_eligibility(
+            client_entrypoint="cli",
+            config=config,
+            provider=provider,
+            uses_cli_oidc=isinstance(credentials, CliOidcPlatformCredentialProvider),
+            whoami=cached_whoami,
+            recorded_recovery=recorded_recovery,
+            orchestrator=self._agent_loop.config_orchestrator,
+            environ=_client_environ(),
+        )
+
+    async def check_oidc_migration_eligibility(self) -> OidcMigrationEligibility:
+        """Re-evaluate OIDC migration eligibility against current session state."""
+        from vibe.app_server._provider_auth import active_credential_source
+        from vibe.setup.auth._oidc_config import oidc_enabled
+        from vibe.setup.auth._oidc_migration import (
+            OidcMigrationEligibility,
+            oidc_migration_rollout_enabled,
+        )
+
+        ineligible = OidcMigrationEligibility(eligible=False)
+        runtime_config = self._agent_loop.config
+        if (
+            self._client_entrypoint is None
+            or self._client_entrypoint() != "cli"
+            or not oidc_enabled()
+            or not oidc_migration_rollout_enabled(
+                self._agent_loop.config_orchestrator, environ=_client_environ()
+            )
+        ):
+            return ineligible
+        mistral = await asyncio.to_thread(
+            mistral_credentials, runtime_config, self._credentials
+        )
+        console_base_url = runtime_config.console_base_url
+        if (
+            mistral is None
+            or await _api_key(mistral.credentials, console_base_url) is None
+        ):
+            return ineligible
+        whoami = await self._resolve_verified_whoami(
+            console_base_url, mistral.credentials
+        )
+        if whoami is None:
+            return ineligible
+        source = await active_credential_source(mistral.provider, uses_cli_oidc=False)
+        if (
+            await self._oidc_migration_mode(
+                config=runtime_config,
+                provider=mistral.provider,
+                whoami=whoami,
+                credential_source=source,
+            )
+            is None
+        ):
+            return ineligible
+        customer_id = (whoami.customer_id or "").strip() or None
+        expected_organization_id: str | None = None
+        expected_workspace_id: str | None = None
+        if self._identity_cache is not None:
+            try:
+                identity = await self._identity_cache.resolve(
+                    base_url=mistral.provider.api_base,
+                    credentials=mistral.credentials,
+                    gateway=self._identity_gateway,
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Could not resolve identity for OIDC migration tenant suggestion (%s)",
+                    type(exc).__name__,
+                )
+                identity = None
+            if identity is not None:
+                if identity.organization is not None:
+                    expected_organization_id = (
+                        identity.organization.id or ""
+                    ).strip() or None
+                if identity.workspace is not None:
+                    expected_workspace_id = (
+                        identity.workspace.id or ""
+                    ).strip() or None
+        return OidcMigrationEligibility(
+            eligible=True,
+            expected_customer_id=customer_id,
+            expected_organization_id=expected_organization_id,
+            expected_workspace_id=expected_workspace_id,
+            is_process_env=source is ProviderCredentialSourceKind.PROCESS_ENV,
         )
 
     async def _read_billing(
@@ -444,6 +736,13 @@ class AccountController:
         except Exception as exc:
             logger.warning("Billing read failed (%s)", type(exc).__name__, exc_info=exc)
             return BillingRead()
+
+
+def _done_billing(billing: asyncio.Task[BillingRead]) -> BillingRead:
+    """Return an already-completed billing read without waiting."""
+    if billing.done() and not billing.cancelled() and billing.exception() is None:
+        return billing.result()
+    return BillingRead()
 
 
 async def _settled(billing: asyncio.Task[BillingRead]) -> BillingRead:
@@ -486,6 +785,19 @@ async def _api_key(credentials: PlatformCredentialProvider, url: str) -> str | N
     return value.removeprefix("Bearer ")
 
 
+def _api_key_display_scope(result: WhoAmIResult, plan_kind: AccountPlanKind) -> str:
+    """Resolve the display scope label for ``/whoami`` (never used for eligibility)."""
+    if result.is_vibe_api_key is True:
+        return "vibe"
+    if (
+        result.api_key_scope
+        and result.api_key_scope != UNKNOWN_API_KEY_SCOPE
+        and not (result.is_vibe_api_key is False and result.api_key_scope == "vibe")
+    ):
+        return result.api_key_scope
+    return _KEY_SCOPES[plan_kind]
+
+
 def _key_preview(api_key: str) -> str:
     # Match Studio: mask everything but the last few characters.
     suffix = (
@@ -502,8 +814,8 @@ def _account_action(kind: AccountActionKind, vibe_base_url: str) -> AccountActio
     )
 
 
-def _upgrade_offer(vibe_base_url: str) -> AccountAction:
-    # The plans page only sells Mistral's own Vibe: tenants keep their key page.
+def _upgrade_offer(vibe_base_url: str) -> AccountAction | None:
+    # The plans page only sells Mistral's own Vibe; a tenant's plan is Enterprise.
     if vibe_base_url.rstrip("/") != DEFAULT_VIBE_BASE_URL:
-        return _account_action(AccountActionKind.UPGRADE_TO_PRO, vibe_base_url)
+        return None
     return AccountAction(kind=AccountActionKind.UPGRADE_TO_PRO, url=_UPGRADE_PLANS_URL)

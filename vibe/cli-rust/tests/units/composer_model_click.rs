@@ -145,7 +145,7 @@ fn a_click_on_the_model_opens_the_picker_while_a_turn_or_a_shell_command_runs() 
 #[test]
 fn the_model_is_neither_clickable_nor_hovered_while_a_compaction_runs() {
     let (mut app, at) = composer();
-    app.compacting = true;
+    crate::support::compacting(&mut app);
 
     assert_inert(&mut app, at);
 }
@@ -166,7 +166,7 @@ fn the_model_shows_the_link_style_and_pointer_hand_once_ready() {
     hover(&mut app, (x + 2, y));
     let buffer = redraw(&mut app);
 
-    assert_eq!(pointer::shape(&app), Shape::Pointer);
+    assert_eq!(pointer::shape(&mut app), Shape::Pointer);
     assert_ne!(buffer[(x + 2, y)].style(), plain);
 }
 

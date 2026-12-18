@@ -4,13 +4,14 @@ use std::cmp::Ordering;
 
 use ratatui::style::Color;
 use ratatui::text::{Line, Span};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::super::markdown::{self, LinkedLines};
 use super::super::super::{pulse, theme};
 use crate::selection::{fold, Fold};
 use crate::server::CheckpointEntry;
 use crate::transcript::grouping::{
-    compaction_failed, paints_compaction, paints_resumed, RELOCATION,
+    compaction_failed, paints_compaction, paints_resumed, RELOCATION, SUMMARY,
 };
 use crate::utils::clean;
 
@@ -84,17 +85,24 @@ pub(super) fn push_command_error(lines: &mut LinkedLines, text: &str, width: u16
 
 /// A client checkpoint and a resumed turn settle as a status message; a server
 /// compaction paints as a compact status row; a move to another folder paints
-/// as a status naming both folders; other server checkpoints paint nothing.
+/// as a status naming both folders; a summary paints as a row that unfolds its
+/// summary; other server checkpoints paint nothing.
 pub(super) fn push_checkpoint(
     lines: &mut LinkedLines,
     checkpoint: &CheckpointEntry,
     width: u16,
-    local: bool,
+    (local, expanded): (bool, bool),
     in_progress: bool,
     pulse_frame: usize,
 ) {
     let message = checkpoint.message.as_deref().unwrap_or(&checkpoint.kind);
-    if local || paints_resumed(checkpoint) {
+    if !local && checkpoint.kind == SUMMARY {
+        let summary = checkpoint
+            .details
+            .get("summary")
+            .and_then(|value| value.as_str());
+        push_summary(lines, message, summary.unwrap_or_default(), expanded, width);
+    } else if local || paints_resumed(checkpoint) {
         push_settled(lines, message);
     } else if checkpoint.kind == RELOCATION {
         // Markdown like a command's status row: the folders show as code.
@@ -103,6 +111,26 @@ pub(super) fn push_checkpoint(
     } else if paints_compaction(checkpoint) {
         let failed = compaction_failed(checkpoint);
         push_compact_status(lines, message, in_progress, failed, pulse_frame);
+    }
+}
+
+/// The `⏵ Conversation summarized` row; unfolded, the summary below it.
+fn push_summary(lines: &mut LinkedLines, message: &str, summary: &str, expanded: bool, width: u16) {
+    let style = theme::muted_style();
+    lines.push_gap();
+    lines.push(Line::from(vec![
+        Span::styled(format!("{} ", super::expand_marker(expanded)), style),
+        Span::styled(message.to_owned(), style),
+    ]));
+    if !expanded {
+        return;
+    }
+    let body_width = width.saturating_sub(4) as usize;
+    for line in summary.lines() {
+        for (row, gap) in fold::wrap_hard(line, body_width) {
+            let row = Line::from(Span::styled(format!("  {row}"), style));
+            lines.push_folded(row, Fold::hung(gap, 2));
+        }
     }
 }
 
@@ -131,3 +159,63 @@ fn push_settled(lines: &mut LinkedLines, message: &str) {
 
 #[cfg(test)]
 mod tests;
+
+/// A `/btw` row: folded `⏵` in the main chat, unfolded `⏷` as an open side chat's divider; a click toggles it.
+pub(super) fn push_side_chat(
+    lines: &mut LinkedLines,
+    text: &str,
+    width: u16,
+    thread: Option<usize>,
+    unfolded: bool,
+) {
+    let link = thread.map(|thread| lines.link(thread.to_string(), markdown::LinkKind::SideChat));
+    let mark = theme::text(theme::primary()).add_modifier(ratatui::style::Modifier::BOLD);
+    let body = theme::muted_style();
+    let lead = format!("{} ", super::expand_marker(unfolded));
+    // Cells, not chars: a wide character must not wrap the row out of its one clickable line.
+    let room = usize::from(width).saturating_sub(lead.width() + "btw".width());
+    let tail = crate::utils::text::ellipsize(&format!(" {text}"), room);
+    let chars = lead.chars().map(|c| (c, body));
+    let chars = chars.chain("btw".chars().map(|c| (c, mark)));
+    let chars = chars.chain(tail.chars().map(|c| (c, body)));
+    let row: Vec<markdown::Sc> = chars.map(|(c, style)| (c, style, link)).collect();
+    lines.push_gap();
+    lines.push_row(Vec::new(), &row);
+}
+
+const SIDE_INPUT_PLACEHOLDER: &str = "Ask a follow-up";
+
+/// A `/btw` thread's input box: the draft between two rules, its caret and `Esc back` while it has the keyboard; a click focuses it.
+pub(super) fn push_side_input(
+    lines: &mut LinkedLines,
+    blocks: &[&str],
+    width: u16,
+    thread: Option<usize>,
+) {
+    let (text, caret) = match blocks {
+        [before, after] => (format!("{before}{after}"), Some(before.len())),
+        _ => (blocks.concat(), None),
+    };
+    let link = thread.map(|thread| lines.link(thread.to_string(), markdown::LinkKind::SideInput));
+    let rule = |width: usize| Span::styled("─".repeat(width), theme::border_style());
+    let hint = match caret {
+        Some(_) => crate::ui::composer_title::border_hint(&[crate::hints::BACK]).spans,
+        None => Vec::new(),
+    };
+    let hint_width: usize = hint.iter().map(Span::width).sum();
+    let mut bottom = vec![rule(usize::from(width).saturating_sub(hint_width))];
+    bottom.extend(hint);
+    let body = crate::ui::chat_input::inline_rows(&text, caret, width, SIDE_INPUT_PLACEHOLDER);
+    lines.push_gap();
+    let rows = std::iter::once(Line::from(rule(usize::from(width))))
+        .chain(body)
+        .chain(std::iter::once(Line::from(bottom)));
+    for line in rows {
+        let row: Vec<markdown::Sc> = line
+            .spans
+            .iter()
+            .flat_map(|span| span.content.chars().map(move |c| (c, span.style, link)))
+            .collect();
+        lines.push_row(Vec::new(), &row);
+    }
+}

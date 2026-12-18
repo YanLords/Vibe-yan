@@ -2,58 +2,38 @@
 
 use std::sync::Arc;
 
-use crate::app::{App, Status};
+use crate::app::App;
 use crate::commands::CommandEvent;
 use crate::server::{method, Client, SessionShellCommandParams, ShellCommandAction};
 
 use super::submission::{clear_and_remember, new_message_id};
 
-pub struct PendingShell {
-    command: String,
-}
-
+/// Run `command` now: the gate in `submit` let it through.
 pub fn run(app: &mut App, client: &Arc<Client>, command: String, value: &str) {
-    if matches!(app.session.status, Status::Starting) {
-        if app.session.pending_shell.is_none() {
-            clear_and_remember(app, value);
-            app.session.pending_shell = Some(PendingShell { command });
-        }
-        return;
-    }
-    if !matches!(app.session.status, Status::Ready) || !can_start(app) {
+    if !can_start(app) {
         return;
     }
     clear_and_remember(app, value);
     start(app, client, command);
 }
 
-pub fn flush_pending(app: &mut App, client: &Arc<Client>) {
-    let Some(pending) = app.session.pending_shell.take() else {
-        return;
-    };
-    if !can_start(app) {
-        app.session.pending_shell = Some(pending);
-        return;
-    }
-    start(app, client, pending.command);
-}
-
-fn can_start(app: &App) -> bool {
+pub(super) fn can_start(app: &App) -> bool {
     app.session.session_id.is_some() && app.command_tx.is_some()
 }
 
-fn start(app: &mut App, client: &Arc<Client>, command: String) {
+pub(super) fn start(app: &mut App, client: &Arc<Client>, command: String) {
     let (Some(session_id), Some(tx)) = (app.session.session_id.clone(), app.command_tx.clone())
     else {
         return;
     };
-    app.begin_command_loading();
+    app.begin_command_loading(crate::ui::loading::COMMAND_LOADING_STATUS);
     app.terminal_notifier.clear_outcome();
     let operation_id = new_message_id();
     app.session.shell_operation_id = Some(operation_id.clone());
     app.session.shell_started_at = Some(crate::clock::now());
     app.session.shell_request_started = false;
     app.session.shell_rpc_completed = false;
+    app.session.shell_entry_left_out = false;
     app.session.shell_interrupt_requested = false;
     app.view
         .loading

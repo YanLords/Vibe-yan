@@ -1,13 +1,13 @@
 //! Client-owned transcript messages preserved until the server supersedes them.
 
+mod anchors;
 mod fork;
 mod interrupt;
-mod positions;
 
+pub(super) use anchors::{anchor, preserve_file_image_links, reanchor};
+pub use anchors::{preserve, restore};
 pub use fork::add_rewind_fork;
 pub use interrupt::{add_interrupt, is_interrupt, set_interrupt_retryable};
-pub(super) use positions::preserve_file_image_links;
-pub use positions::{preserve, restore, restore_positions};
 
 use serde_json::Value;
 
@@ -80,6 +80,39 @@ pub fn add_prompt(
 /// Mount a queued user prompt.
 pub fn add_pending_prompt(transcript: &mut Transcript, id: &str, text: &str) {
     add_prompt(transcript, id, text, &[], true);
+}
+
+/// Drop sent prompts the server never echoed, once their turn was skipped unseen,
+/// with the lines the pre-agent hooks of `turn_id` left on them.
+pub fn drop_unconfirmed_prompts(transcript: &mut Transcript, turn_id: Option<&str>) {
+    let mut head_local = false;
+    let mut ids = Vec::new();
+    for stored in &transcript.entries {
+        if stored.pending || !is_user_message(&stored.typed) {
+            continue;
+        }
+        if !stored.follows_user {
+            head_local = stored.local;
+        }
+        if head_local && stored.local {
+            ids.push(stored.id.clone());
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    // The same lines the runtime's projection drops from history on a hidden
+    // message (`_is_pre_agent_hook_line`), which reached the screen before it.
+    let hook_lines = transcript.entries.iter().filter(|stored| {
+        turn_id.is_some()
+            && stored.raw["turnId"].as_str() == turn_id
+            && super::prompt_hooks::pre_agent_notice(&stored.typed)
+                .is_some_and(|detail| detail.kind.as_deref() == Some("hook_completed"))
+    });
+    ids.extend(hook_lines.map(|stored| stored.id.clone()));
+    for id in ids {
+        transcript.remove(&id);
+    }
 }
 
 /// Promote one merged queue run while keeping its prompts visually packed.

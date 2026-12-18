@@ -53,6 +53,38 @@ struct CheckpointVersionProbe {
     checkpoint_version: u64,
 }
 
+/// The `checkpoint_version` of the saved checkpoint `value` when a newer build
+/// saved it, in a version this build does not restore, so a Runtime can tell it
+/// from a damaged one before it restores it. `None` for any other value: one
+/// this build restores, an older or a damaged one, which `decode_checkpoint`
+/// refuses as before.
+pub(crate) fn checkpoint_requires_newer_reader(value: &str) -> Option<u64> {
+    let version = serde_json::from_str::<CheckpointVersionProbe>(value)
+        .ok()?
+        .checkpoint_version;
+    (version > u64::from(v1::CHECKPOINT_VERSION)).then_some(version)
+}
+
+/// `checkpoint_requires_newer_reader` for the checkpoint JSON that `reader` yields, which is not
+/// kept: the version it holds when it is newer, `None` for any other checkpoint, including one
+/// that is damaged as JSON, and the error of a read that failed, which says nothing about the
+/// checkpoint.
+pub(crate) fn checkpoint_requires_newer_reader_from<R: std::io::Read>(
+    reader: R,
+) -> std::io::Result<Option<u64>> {
+    let mut probe = serde_json::Deserializer::from_reader(reader);
+    let version = match CheckpointVersionProbe::deserialize(&mut probe) {
+        Ok(found) => match probe.end() {
+            Ok(()) => Some(found.checkpoint_version),
+            Err(error) if error.is_io() => return Err(error.into()),
+            Err(_) => None,
+        },
+        Err(error) if error.is_io() => return Err(error.into()),
+        Err(_) => None,
+    };
+    Ok(version.filter(|version| *version > u64::from(v1::CHECKPOINT_VERSION)))
+}
+
 pub(crate) fn decode_checkpoint(value: &str) -> Result<Checkpoint, String> {
     let version: CheckpointVersionProbe = serde_json::from_str(value)
         .map_err(|error| format!("invalid session checkpoint JSON: {error}"))?;

@@ -7,6 +7,7 @@ from vibe.core.git.errors import (
     GitError,
     GitRepositoryError,
     GitRepositoryUnsupportedError,
+    GitUnavailableError,
 )
 from vibe.core.git.remote import (
     GitHubRemoteInfo,
@@ -14,12 +15,13 @@ from vibe.core.git.remote import (
     parse_github_url,
     to_https_url,
 )
-from vibe.core.git.repo import GitRepo
+from vibe.core.git.repo import GitRepo, _git_python
 from vibe.core.utils import AsyncExecutor
 from vibe.utils.platform import (
     configure_git_python_executable,
     git_python_import_environment,
 )
+from vibe.utils.session_environment import fallback_cwd
 
 _GIT_EXECUTABLE = configure_git_python_executable()
 if _GIT_EXECUTABLE is None:
@@ -60,7 +62,7 @@ class GitRepoInfo:
 
 class GitRepository:
     def __init__(self, workdir: Path | None = None) -> None:
-        self._workdir = workdir or Path.cwd()
+        self._workdir = workdir or fallback_cwd()
         self._repo: Repo | None = None
         self._executor = AsyncExecutor(max_workers=2, timeout=60.0, name="git")
 
@@ -107,7 +109,12 @@ class GitRepository:
     def _repo_or_raise(self) -> Repo:
         if self._repo is None:
             try:
-                self._repo = Repo(self._workdir, search_parent_directories=True)
+                # The git of the session running here, not the process's pin.
+                session_repo = _git_python(self._workdir).repo
+            except GitUnavailableError as e:
+                raise GitRepositoryError(str(e)) from e
+            try:
+                self._repo = session_repo(self._workdir, search_parent_directories=True)
             except (InvalidGitRepositoryError, NoSuchPathError) as e:
                 # NoSuchPathError: the workdir was moved/deleted between the
                 # picker selecting it and this call. Surface it as an ineligible
@@ -154,7 +161,7 @@ def _current_branch(repo: Repo) -> str | None:
 def _remote_ref_branch_name(ref: str | None, remote: str) -> str | None:
     if ref is None:
         return None
-    prefix = f"{remote}/"
+    prefix = f"refs/remotes/{remote}/"
     if ref.startswith(prefix):
         return ref.removeprefix(prefix)
     return ref

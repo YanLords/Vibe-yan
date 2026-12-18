@@ -10,6 +10,7 @@ from pydantic import BeforeValidator, Field, JsonValue, TypeAdapter, model_valid
 from vibe.agents import AgentSafety, AgentType
 from vibe.app_server._effect_models import (
     MANUAL_SHELL_TOOL_NAME as MANUAL_SHELL_TOOL_NAME,
+    AnyMcpAppReference as AnyMcpAppReference,
     EffectDetail as EffectDetail,
     FileEditEffectBatchInput as FileEditEffectBatchInput,
     FileEditEffectChange as FileEditEffectChange,
@@ -67,6 +68,7 @@ from vibe.app_server._effect_models import (
     effect_input_json as effect_input_json,
 )
 from vibe.app_server._model import ProtocolModel
+from vibe.app_server._session_capabilities import SessionCapabilities
 from vibe.app_server._vibe_annotations import USER_DISPLAY_CONTENT
 from vibe.config_values import ThinkingLevel
 from vibe.permissions import PathGrantScope, RequiredPermission
@@ -130,6 +132,13 @@ class AccountBudgetView(ProtocolModel):
     payg_enabled: bool = False
 
 
+class OidcRecoveryKind(StrEnum):
+    """Server-owned 401 -> OIDC sign-in recovery reason (ADR 0002 / ADR 0014)."""
+
+    STORED_API_KEY = auto()
+    EXPIRED_SIGN_IN = auto()
+
+
 class AccountView(ProtocolModel):
     status: AccountStatus
     plan: AccountPlanView | None = None
@@ -137,6 +146,27 @@ class AccountView(ProtocolModel):
     rate_limit_action: AccountAction | None = None
     api_key: AccountApiKeyView | None = None
     budget: AccountBudgetView | None = None
+    offer_oidc_migration: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
+    oidc_migration_mode: Literal["soft", "forced"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    oidc_recovery: OidcRecoveryKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    organization_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    organization_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    workspace_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    workspace_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class IdentityEntityView(ProtocolModel):
@@ -486,12 +516,25 @@ class TurnErrorCode(StrEnum):
     # The sign-in could not be checked, as while the computer sleeps, so no
     # request was sent. The same request may pass once it can be.
     CREDENTIAL_UNAVAILABLE = auto()
+    # The active Mistral account sign-in (CLI OIDC) expired or was revoked.
+    SIGN_IN_EXPIRED = auto()
 
 
 class PublicError(ProtocolModel):
     message: str
     code: str | None = None
     details: JsonValue = None
+    # Server-owned 401 -> OIDC recovery eligibility (ADR 0002 / ADR 0014);
+    # omitted when not applicable.
+    oidc_recovery: OidcRecoveryKind | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    def http_status(self) -> int | None:
+        """Extract an HTTP status code from ``details["httpStatus"]``, if present."""
+        details = self.details if isinstance(self.details, dict) else {}
+        value = details.get("httpStatus")
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 class TokenUsage(ProtocolModel):
@@ -1083,6 +1126,29 @@ type GoalNoticeEvent = Literal[
 ]
 
 
+class GoalModelCost(ProtocolModel):
+    """One model's share of a goal's estimated cost."""
+
+    # The model's display name, else its alias.
+    model: str
+    # None when the model has no configured rates: its usage is not counted.
+    amount_usd: float | None = None
+
+
+class GoalCost(ProtocolModel):
+    """A goal's estimated cost, from the configured rates of the models it used.
+
+    Only present once a model with configured rates was used: a goal that only
+    used unpriced models has no cost rather than a misleading $0.
+    """
+
+    amount_usd: float
+    # Some model used has no configured rates: its usage is not counted.
+    is_partial: bool = False
+    # Every model used, priced or not, in first-used order.
+    models: list[GoalModelCost] = Field(default_factory=list)
+
+
 class GoalNoticeDetail(ProtocolModel):
     """A goal event the transcript shows where it happened."""
 
@@ -1105,6 +1171,27 @@ class GoalNoticeDetail(ProtocolModel):
     # notice entry itself stays without a turn, placed by its time; the user's
     # own changes name no turn.
     turn_id: str | None = None
+    # On the goal's first ``continued``: ``session/rewind`` can take the
+    # goal's ``set`` notice, to go back to before the goal.
+    starts_goal: bool | None = None
+    # The goal's estimated cost at this point, when it has one.
+    cost: GoalCost | None = Field(default=None, exclude_if=lambda value: value is None)
+    cost_budget_usd: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # As in ``PublicGoal``, at this point.
+    reached_budget: GoalBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class UnreadableEntryNoticeDetail(ProtocolModel):
+    """Stands in for a history entry the app server could not project, under
+    its ID, so the rest of the Session still reads.
+    """
+
+    kind: Literal["unreadable_entry"] = "unreadable_entry"
+    entry_type: str | None = None
 
 
 NoticeDetail = Annotated[
@@ -1113,7 +1200,8 @@ NoticeDetail = Annotated[
     | SessionTitleUpdatedNoticeDetail
     | WaitingForInputNoticeDetail
     | ScheduledLoopFiredNoticeDetail
-    | GoalNoticeDetail,
+    | GoalNoticeDetail
+    | UnreadableEntryNoticeDetail,
     Field(discriminator="kind"),
 ]
 
@@ -1318,6 +1406,13 @@ class PublicSession(ProtocolModel):
     # Set when the session can be read and forked here but takes no turn;
     # omitted otherwise so old clients and old servers keep working (ADR 0014).
     read_only_reason: ReadOnlyReason | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # What the session supports, whichever runtime runs it. Carried by the
+    # states a session is opened or read with, not by listing rows; omitted
+    # otherwise so old clients and old servers keep working (ADR 0014): a client
+    # without it gates nothing and lets the server refuse.
+    capabilities: SessionCapabilities | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -1553,6 +1648,13 @@ class GoalStatus(StrEnum):
     USAGE_LIMITED = auto()
 
 
+class GoalBudget(StrEnum):
+    """The budget that stopped a ``budget_limited`` goal."""
+
+    TOKEN = auto()
+    COST = auto()
+
+
 class GoalStatusReason(StrEnum):
     """Why a goal left ``active``; ``None`` on a goal the user set active."""
 
@@ -1579,3 +1681,15 @@ class PublicGoal(ProtocolModel):
     time_used_seconds: int = 0
     created_at: int
     updated_at: int
+    # Estimated from the configured rates of the models the goal used; omitted
+    # until one of them has rates.
+    cost: GoalCost | None = Field(default=None, exclude_if=lambda value: value is None)
+    # The spend limit in US dollars, checked against ``cost``; omitted when unset.
+    cost_budget_usd: float | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # On a ``budget_limited`` goal, the budget that stopped it, recorded when
+    # it stopped: the token budget when it reached both. Omitted otherwise.
+    reached_budget: GoalBudget | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )

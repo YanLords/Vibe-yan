@@ -32,6 +32,7 @@ pub(super) use rendered::{RenderedEntry, RenderedParts};
 use status::push_checkpoint;
 pub(super) use turn_details::{DetailsView, INDENT as DETAILS_INDENT};
 use user::push_queue_header;
+pub(super) use user::queue_header_line;
 pub(super) use user_text::sticky;
 pub(super) use view::{ExpansionView, QueueView};
 
@@ -41,10 +42,15 @@ pub(super) fn render(
     width: u16,
     expansion: ExpansionView<'_>,
     pulse_frame: usize,
-    queue: QueueView,
+    queue: QueueView<'_>,
     rewind: bool,
     cache: Option<&mut markdown::MarkdownCache>,
 ) -> RenderedEntry {
+    if crate::side_question::in_thread(entry.id) {
+        return side_thread(width, |inner| {
+            render_entry(entry, inner, expansion, pulse_frame, (queue, rewind), cache)
+        });
+    }
     let Some(details) = expansion.details else {
         return render_entry(entry, width, expansion, pulse_frame, (queue, rewind), cache);
     };
@@ -58,7 +64,7 @@ fn render_entry(
     width: u16,
     expansion: ExpansionView<'_>,
     pulse_frame: usize,
-    (queue, rewind): (QueueView, bool),
+    (queue, rewind): (QueueView<'_>, bool),
     cache: Option<&mut markdown::MarkdownCache>,
 ) -> RenderedEntry {
     use crate::server::HistoryEntry as H;
@@ -67,12 +73,13 @@ fn render_entry(
         let view = message::MessageView {
             selected,
             expanded,
+            pastes: expansion.pastes,
             raw: expansion.raw,
         };
         let mut rendered = message::render(entry, value, width, view, pulse_frame, cache);
         if entry.queue_header {
             let mut header = LinkedLines::default();
-            push_queue_header(&mut header, width, queue.paused, queue.hints);
+            push_queue_header(&mut header, width, queue);
             rendered.prepend(header);
         }
         return rendered;
@@ -126,7 +133,6 @@ fn render_entry(
                     in_progress,
                     local: entry.local,
                     expanded: expansion.entry,
-                    stream_delta: entry.stream_delta,
                 },
                 entry.attached_output,
                 pulse_frame,
@@ -140,14 +146,14 @@ fn render_entry(
             &mut content,
             notice,
             content_width,
-            entry.local,
+            (entry.local, rewind),
             entry.group.is_some(),
         ),
         H::Checkpoint(checkpoint) => push_checkpoint(
             &mut content,
             checkpoint,
             content_width,
-            entry.local,
+            (entry.local, expansion.entry),
             in_progress,
             pulse_frame,
         ),
@@ -159,6 +165,24 @@ fn render_entry(
     }
     lines.append(content);
     RenderedEntry::owned(lines)
+}
+
+/// Columns the bar down a `/btw` side thread takes.
+const SIDE_BAR_WIDTH: u16 = 2;
+
+/// A side thread's question or answer behind a bar, so it reads apart from the conversation around it.
+fn side_thread(width: u16, render: impl FnOnce(u16) -> RenderedEntry) -> RenderedEntry {
+    let inner = render(width.saturating_sub(SIDE_BAR_WIDTH));
+    let mut cells = inner.table_cells().to_vec();
+    for cell in &mut cells {
+        cell.area.x += SIDE_BAR_WIDTH;
+        for span in &mut cell.spans {
+            (span.x0, span.x1) = (span.x0 + SIDE_BAR_WIDTH, span.x1 + SIDE_BAR_WIDTH);
+        }
+    }
+    let mut body = inner.into_linked();
+    body.prefix(|_| Span::styled("│ ", theme::text(theme::primary())));
+    RenderedEntry::owned(body).with_cells(cells)
 }
 
 /// Whether this entry paints a `/raw` agent message.

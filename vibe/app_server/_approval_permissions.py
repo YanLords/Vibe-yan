@@ -1,15 +1,16 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path, PurePath
 import unicodedata
 
-from vibe.app_server._effect_models import ShellEffectInput
+from vibe.app_server._effect_models import ShellEffectInput, ToolEffectKind
 from vibe.app_server.models import (
     ApprovalCallbackDetail,
     ApprovalDecision,
     ApprovalDecisionType,
     ApprovalGate,
+    EffectDetail,
     GrantScope,
     GrantScopeKind,
 )
@@ -62,12 +63,29 @@ _READ_TOOLS = frozenset({"file_system.read_file"})
 _SHELL_TOOLS = frozenset({"file_system.bash", "process.start"})
 
 _EDIT_TOOLS = frozenset({"file_system.edit", "file_system.write_file"})
+_WEB_FETCH_TOOLS = frozenset({"web_fetch", "vibe.web_fetch"})
 # Builtins whose answer with nothing attached the Host records nothing for.
 UNRECORDED_WHEN_UNSCOPED = frozenset({
     "file_system.bash",
     "process.start",
     "process.write",
 })
+# Projected semantic effects put per-call arguments into ``display.summary``
+# (e.g. ``"Searching the web: 'query'"``). Tool-wide grants use the tool's
+# stable noun instead so ``every <subject> call`` reads naturally and accurately.
+_TOOL_GRANT_SUBJECTS_BY_KIND: Mapping[ToolEffectKind, str] = {
+    ToolEffectKind.WEB_SEARCH: "web search",
+    ToolEffectKind.WEB_FETCH: "web fetch",
+    ToolEffectKind.FILE_READ: "file read",
+    ToolEffectKind.FILE_SEARCH: "file search",
+    ToolEffectKind.SKILL: "skill",
+    ToolEffectKind.TODO: "todo",
+    ToolEffectKind.SCRATCHPAD: "scratchpad",
+}
+_TOOL_GRANT_SUBJECTS_BY_NAME: Mapping[str, str] = {
+    "vibe.web_search": "web search",
+    "web_search": "web search",
+}
 
 
 def available_path_scopes(
@@ -93,7 +111,11 @@ def available_path_scopes(
 
 
 def with_grant_scope(
-    detail: ApprovalCallbackDetail, *, home: Path, fold_case: bool = FOLDS_CASE
+    detail: ApprovalCallbackDetail,
+    *,
+    home: Path,
+    fold_case: bool = FOLDS_CASE,
+    call_scoped_tools: Collection[str] = (),
 ) -> ApprovalCallbackDetail:
     """Settle what remembering this approval covers, and say it.
 
@@ -103,8 +125,8 @@ def with_grant_scope(
     no approval of their own. Writes, "always" answers, and prompts without the
     classifier behind them keep the exact path. A smart prompt that reaches a
     credential store, or any prompt naming a secret-bearing file, is answered
-    for this call only; a command that may read secret files it never names is
-    never kept for good.
+    for this call only; a command that may read secret files it never names, or
+    an edit with nothing to scope it to, is never kept for good.
     """
     widens = _widens(detail)
     required = detail.required_permissions
@@ -112,20 +134,22 @@ def with_grant_scope(
     if widens:
         required = [_widened(permission, home, fold_case) for permission in required]
     smart = detail.gate in {ApprovalGate.CLASSIFY, ApprovalGate.GUARD}
+    has_secret = any(
+        permission.secret and permission.scope is not PermissionScope.COMMAND_PATTERN
+        for permission in required
+    )
+    touches_creds = smart and any(
+        _touches_credentials(permission, home, fold_case) for permission in required
+    )
+    unscoped_call_scoped = (
+        detail.effect.tool_name in _WEB_FETCH_TOOLS
+        or detail.effect.tool_name in call_scoped_tools
+    ) and not required
     if (
         detail.gate is ApprovalGate.UNKNOWN
-        or any(
-            permission.secret
-            and permission.scope is not PermissionScope.COMMAND_PATTERN
-            for permission in required
-        )
-        or (
-            smart
-            and any(
-                _touches_credentials(permission, home, fold_case)
-                for permission in required
-            )
-        )
+        or unscoped_call_scoped
+        or has_secret
+        or touches_creds
     ):
         choices = [choice for choice in choices if not _remembers(choice)]
     elif any(permission.secret for permission in required):
@@ -136,7 +160,11 @@ def with_grant_scope(
             if choice is not ApprovalDecisionType.APPROVE_PERMANENTLY
         ]
     unscoped_shell = detail.effect.tool_name in _SHELL_TOOLS and not required
-    if any(_unpersistable_command(permission) for permission in required) or (
+    # Saved, an unscoped edit grant would be accept-edits in every project.
+    never_saved = grants_every_workspace_edit(detail.effect.tool_name, required) or any(
+        _unpersistable_command(permission) for permission in required
+    )
+    if never_saved or (
         smart
         and (
             _exact_call_only(detail)
@@ -200,7 +228,10 @@ def approval_grant_permissions(
 
 
 def granted_scope_kinds(
-    detail: ApprovalCallbackDetail, decision: ApprovalDecision
+    detail: ApprovalCallbackDetail,
+    decision: ApprovalDecision,
+    *,
+    call_scoped_tools: Collection[str] = (),
 ) -> list[GrantScopeKind]:
     """The kinds of call a remembering answer granted, as the prompt words them.
 
@@ -212,9 +243,10 @@ def granted_scope_kinds(
         return []
     if _exact_call_only(detail):
         return [GrantScopeKind.EXACT_CALL]
-    if detail.effect.tool_name in UNRECORDED_WHEN_UNSCOPED and not (
-        approval_grant_permissions(detail, decision)
-    ):
+    if (
+        detail.effect.tool_name in (UNRECORDED_WHEN_UNSCOPED | _WEB_FETCH_TOOLS)
+        or detail.effect.tool_name in call_scoped_tools
+    ) and not approval_grant_permissions(detail, decision):
         if detail.gate is ApprovalGate.CLASSIFY:
             return [GrantScopeKind.EXACT_CALL]
         return []
@@ -443,15 +475,25 @@ def _grant_scopes(
             return [GrantScope(kind=kind)]
         return [
             GrantScope(
-                kind=kind,
-                subject=escaped_subject(
-                    detail.effect.display.summary or detail.effect.tool_name
-                ),
+                kind=kind, subject=escaped_subject(_tool_grant_subject(detail.effect))
             )
         ]
     scopes: list[GrantScope] = []
+    command = _shell_command(detail.effect.input)
     for permission in granted:
         scope = _permission_scope(permission, reads=reads, home=home)
+        if scope.kind is GrantScopeKind.EXACT_COMMAND:
+            exact = next(
+                (i for i, s in enumerate(scopes) if s.kind is scope.kind), None
+            )
+            if exact is not None:
+                # Clients word every exact command alike: list the call's
+                # command once.
+                if command is not None:
+                    scopes[exact] = GrantScope(
+                        kind=scope.kind, subject=escaped_subject(command)
+                    )
+                continue
         if scope not in scopes:
             scopes.append(scope)
     return scopes
@@ -518,11 +560,26 @@ def exact_call_scopes(
     return [GrantScope(kind=GrantScopeKind.TOOL)]
 
 
+def grants_every_workspace_edit(
+    tool_name: str, granted: Sequence[RequiredPermission]
+) -> bool:
+    """Whether a grant covers every workspace edit: saved, it is accept-edits."""
+    return tool_name in _EDIT_TOOLS and not granted
+
+
 def tool_grant_kind(tool_name: str) -> GrantScopeKind:
     """The kind of call a tool-wide grant covers, as its prompt worded it."""
     if tool_name in _EDIT_TOOLS:
         return GrantScopeKind.WORKSPACE_EDITS
     return GrantScopeKind.TOOL
+
+
+def _tool_grant_subject(effect: EffectDetail) -> str:
+    if subject := _TOOL_GRANT_SUBJECTS_BY_KIND.get(effect.kind):
+        return subject
+    if subject := _TOOL_GRANT_SUBJECTS_BY_NAME.get(effect.tool_name):
+        return subject
+    return effect.display.summary or effect.tool_name
 
 
 def remembered_scope_kind(rule: ApprovedRule) -> GrantScopeKind:

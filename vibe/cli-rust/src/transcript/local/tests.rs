@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use super::{add_pending_prompt, promote_prompts};
+use super::{add_message, add_pending_prompt, drop_unconfirmed_prompts, promote_prompts};
 use crate::server::{HistoryEntry, MessageContent, PublicSessionState};
 use crate::transcript::Transcript;
 
@@ -169,7 +169,7 @@ fn interrupt_marker_stays_above_the_next_prompt_when_a_snapshot_drops_rows() {
 }
 
 #[test]
-fn a_row_whose_next_anchor_is_gone_goes_right_below_the_server_row_above_it() {
+fn a_row_stays_under_its_anchor_when_the_row_below_it_is_gone() {
     let mut transcript = Transcript::default();
     transcript.add(&server("a", "user"));
     super::add_interrupt(&mut transcript, "marker");
@@ -189,7 +189,7 @@ fn a_row_whose_next_anchor_is_gone_goes_right_below_the_server_row_above_it() {
 }
 
 #[test]
-fn a_row_without_both_anchors_stays_below_the_rows_restored_before_it() {
+fn a_row_whose_anchor_is_gone_goes_above_the_next_server_row_kept() {
     let mut transcript = Transcript::default();
     transcript.add(&server("a", "user"));
     super::add_interrupt(&mut transcript, "marker");
@@ -208,4 +208,96 @@ fn a_row_without_both_anchors_stays_below_the_rows_restored_before_it() {
 
     let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
     assert_eq!(ids, ["p1", "p2", "p3", "p4", "marker", "b", "status"]);
+}
+
+#[test]
+fn a_hidden_prompt_is_dropped_but_queued_and_echoed_ones_stay() {
+    let mut transcript = Transcript::default();
+    transcript.add(&server("old", "user"));
+    add_message(&mut transcript, "hidden", "user", "secret");
+    add_pending_prompt(&mut transcript, "next", "later prompt");
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["old", "next"]);
+}
+
+#[test]
+fn a_btw_question_is_no_unconfirmed_prompt() {
+    let mut transcript = Transcript::default();
+    transcript.add(&server("old", "user"));
+    add_message(
+        &mut transcript,
+        "btw-q-0-0",
+        crate::side_question::QUESTION_ROLE,
+        "why?",
+    );
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["old", "btw-q-0-0"]);
+}
+
+#[test]
+fn a_merged_follow_up_of_an_echoed_head_stays() {
+    let mut transcript = promoted_merged_run();
+    transcript.add(&server("queued", "user"));
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["old", "queued", "merged"]);
+}
+
+#[test]
+fn a_hidden_merged_run_is_dropped_whole() {
+    let mut transcript = promoted_merged_run();
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript.lines().map(|entry| entry.id).collect();
+    assert_eq!(ids, ["old"]);
+}
+
+fn hook_line(id: &str, turn_id: &str) -> Value {
+    json!({"entry": {"id": id, "type": "notice", "turnId": turn_id, "level": "info",
+        "message": "", "generationStatus": "completed",
+        "detail": {"kind": "hook_completed", "scope": "pre_agent", "hookName": "rewriter",
+            "status": "ok", "content": "Rewrote your message"}}})
+}
+
+#[test]
+fn a_hidden_prompt_takes_the_hook_lines_of_its_turn_along() {
+    let mut transcript = Transcript::default();
+    transcript.add(&hook_line("earlier-line", "turn-0"));
+    transcript.add(&server("old", "user"));
+    transcript.add(&hook_line("hidden-line", "turn-hidden"));
+    add_message(&mut transcript, "hidden", "user", "secret");
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript
+        .entries
+        .iter()
+        .map(|stored| stored.id.as_str())
+        .collect();
+    assert_eq!(ids, ["earlier-line", "old"]);
+}
+
+#[test]
+fn an_echoed_prompt_keeps_the_hook_lines_of_its_turn() {
+    let mut transcript = Transcript::default();
+    transcript.add(&hook_line("line", "turn-hidden"));
+    transcript.add(&server("denied", "user"));
+
+    drop_unconfirmed_prompts(&mut transcript, Some("turn-hidden"));
+
+    let ids: Vec<&str> = transcript
+        .entries
+        .iter()
+        .map(|stored| stored.id.as_str())
+        .collect();
+    assert_eq!(ids, ["line", "denied"]);
 }

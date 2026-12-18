@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from e2e.app_server.config import ROWS
 from e2e.app_server.scenario import Timeline
 
 env = {"SSH_TTY": "/dev/pts/0"}
@@ -11,14 +12,13 @@ handshake = {
     "runtime/read": {"runtime": {"config": {"autocopyToClipboard": False}}},
 }
 
-# The bottom bar is the last terminal row (40); "workdir" sits at columns 20-26
-# of "← sessions · /test/workdir", so a click at column 22 lands inside the word.
-_ROW = 40
-_CLICK = f"\x1b[<0;22;{_ROW}M\x1b[<0;22;{_ROW}m"
+# The cwd, sessions hint and gauges are buttons, so the word comes from the quit hint a first Ctrl+C shows.
+_COLUMN = len("Press Ctrl+C ") + 2
+_CLICK = f"\x1b[<0;{_COLUMN};{ROWS}M\x1b[<0;{_COLUMN};{ROWS}m"
 _DOUBLE_CLICK = _CLICK * 2
 _COMMAND_C = "\x1b[99;9u"
 
-clipboard_contains = ("workdir",)
-clipboard_excludes = ("/test",)
+clipboard_contains = ("again",)
+clipboard_excludes = ("Ctrl", "quit")
 
-timeline: Timeline = [_DOUBLE_CLICK, _COMMAND_C]
+timeline: Timeline = ["\x03", _DOUBLE_CLICK, _COMMAND_C]
