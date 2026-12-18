@@ -60,4 +60,10 @@ extend-exclude = [
   "client-e2e/goldens/**/*.svg",
   # Third-party sources, kept byte-identical to upstream.
   "vibe/cli-rust/vendor/**",
+  # Fork notes, planning and architecture docs are written in French, which
+  # typos reads as English and flags common French words.
+  ".pi/**",
+  "PLAN.md",
+  "agent.md",
+  "analyse.md",
 ]

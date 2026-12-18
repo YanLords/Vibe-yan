@@ -75,9 +75,7 @@ pub fn session_resume_message(
             text.push_str(&format!(
                 "To continue this session, run: {code}vibeyan --continue{RESET}\n"
             ));
-            text.push_str(&format!(
-                "Or: {code}vibeyan --resume {session_id}{RESET}\n"
-            ));
+            text.push_str(&format!("Or: {code}vibeyan --resume {session_id}{RESET}\n"));
         }
         None => {
             text.push_str("To continue this session, run: vibeyan --continue\n");

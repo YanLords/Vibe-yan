@@ -261,7 +261,7 @@ def _run_turn(root: Path, url: str, stack_size: str | None) -> None:
     _CompletionStub.requests.clear()
     with subprocess.Popen(
         [
-            str(scripts / "vibe"),
+            str(scripts / "vibeyan"),
             "-p",
             "Reply 42.",
             "--max-turns",

@@ -50,6 +50,12 @@ repos:
         exclude: |
           (?x)^(
             client-e2e/goldens/.*\.svg$
+            # Fork notes, planning and architecture docs are written in French:
+            # typos reads them as English and flags common French words.
+            |\.pi/.*$
+            |PLAN\.md$
+            |agent\.md$
+            |analyse\.md$
           )
 
   # The Buildkite vibe-rust-cli-tests step gates `vibe/cli-rust` on

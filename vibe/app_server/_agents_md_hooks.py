@@ -334,8 +334,7 @@ def agents_md_hook(harness_files: HarnessFilesManager) -> PostToolCallHookHandle
             if shown_in_full(doc.file, AGENTS_MD_MAX_BYTES)
         )
         text = nested_block(
-            [section(doc.file.path, doc.text) for doc in docs],
-            tag=VIBE_WARNING_TAG,
+            [section(doc.file.path, doc.text) for doc in docs], tag=VIBE_WARNING_TAG
         )
         return RustPostToolCallHookResult(
             output=RustPostToolCallOutput(
